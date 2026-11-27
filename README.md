@@ -2,6 +2,8 @@
 
 `forever360` lets you play **Katamari Forever**, the PlayStation 3 game, on an **Xbox 360** as homebrew. It isn't an emulator or a remake. The game's own PowerPC program runs on the Xbox 360's CPU.
 
+As far as we know, this is a world first: the first commercial PS3 game recompiled to run on the Xbox 360.
+
 Nothing from the game is included here. You build the console files from your own copy of the game.
 
 ## Status
@@ -43,13 +45,5 @@ There is no installer or release yet, and building is still a developer's job. T
 7. Copy everything to the console, for example as `E:\Apps\forever360`: `f360.xex`, `EBOOT.elf`, `rehost.bin`, and the game's `PS3_GAME` folder (with the converted movies) under `disc\`. Then start `f360.xex`.
 
 `docs/PLAN.md` describes the design. `docs/NOTES.md` records every console run and what changed after it, newest first.
-
-## Acknowledgements
-
-- ps3recomp: the PS3 runtime, the SPU translator and the RSX draw engine and Vulkan backend this port builds on.
-- xsdk and vulkan4xenon (xenosworks): the toolchain, the console runtime and the Vulkan driver, plus xost.
-- RPCS3: EBOOT decryption, and the reference for how the PS3 behaves.
-- glslang, pl_mpeg and FFmpeg.
-- Namco Bandai Games, for Katamari Forever.
 
 Never share your `f360.xex`, `EBOOT.elf`, `rehost.bin` or `disc` folder: they are made from your copy of the game. This project isn't affiliated with or endorsed by Bandai Namco or Microsoft.
