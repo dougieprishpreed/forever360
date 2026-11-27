@@ -1,0 +1,2061 @@
+# forever360: notes and decisions
+
+Newest first.
+
+## 2026-11-26: hw34 (replaces hw33, not run): the backend on its own thread, vertices as the guest's arrays, three slots
+
+The user, after hw33 was staged: do all three big renderer jobs before the next console run. hw33's log ring and
+diagnostics-off defaults are in hw34. Every change below has an F360_HW34_OFF bit (rsx_draw_engine.c rsx_hw34_off).
+
+**From hw31's level log (flips 2400-3000):** vulkan4xenon's own replay was cheap (3.7 us a draw, ~2 ms a present).
+Each game frame flips twice. The second flip, ~22 ms after the first submitted the frame's big batch (27 ms of GPU
+work), switched back to that slot and waited for it: "waits for the slot to record into: 768, 3.7 s", 593 at the
+present. "Descriptors and uniforms" 3.2 s, the vertices' conversion 5.0 s (~50,000 a frame, VMX-bound by memory).
+
+**Changed for hw34:**
+- **Three batch slots** (1; rsx_vulkan_backend.c s_eb.slot[3], vk_eb_switch round the ring, vk_eb_wait_other all
+  others). Rings per slot 8+4+1+3 MB (48 MB for the three; two took 44): the PC tutorial's batch peaks were vertices
+  6.8 MB (native) or 8.8 (float4), indices 2.9, uniforms 0.3, staging 1.2. The every-600-flips line gives the peaks
+  (vk_eb_report); F360_VK_RINGS=<v,i,u,s> MB sets them.
+- **Kept descriptor sets and blocks** (2): both constant blocks are UNIFORM_BUFFER_DYNAMIC in Xenos mode (every set of
+  the guest and split layouts bound with two offsets, the legacy path's 0). A batched draw whose units, samplers and
+  block sizes equal the set it last wrote binds it again at its own offsets (s_setm; s_res_gen moves on every object
+  released); a vertex or fragment block equal to the last one put in the ring takes its slice (s_ubm). PC tutorial:
+  sets kept 76% of draws, fragment blocks 90%, vertex blocks 10%.
+- **Commands not repeated** (4): pipeline, viewport, scissor, stencil reference, depth bounds and the set (with its
+  offsets) only when they differ from the last recorded in the pass; every command again at each pass begun and after
+  each clear inside one (vulkan4xenon may draw a clear with its own state). PC: ~4.9 a draw not recorded.
+- **Vertices as the guest's arrays** (8): a draw whose references are one run of vertices (fused or consecutive) and
+  whose attributes are ordinary per-vertex arrays in a native format (float 1-4, half 2/4, ubyte4 norm/scaled,
+  short2/4 norm/scaled), 4-byte aligned, mapped for the run, is copied as the guest's records: up to four streams
+  (attributes within one stride of each other share one), no float4 conversion (rsx_draw_engine.c dc_native_layout,
+  backend draw_native and its per-pipeline native variants, rsx_draw_engine.h rsx_be_vlayout). The console copies; the
+  PC swaps each component on the way. A layout the backend refuses (a fifth layout for a pipeline, a format the device
+  lacks) is converted after all. PC tutorial: 89% of draws, none refused; frames identical to the converted run's.
+- **The backend on its own thread** (16; rsx_be_thread.c): the per-draw calls (binds, dynamic state, draws, clears)
+  go into a 6 MB queue with copies of what they point at (the vertex block gathered for the bound pipeline, the
+  vertices or the guest's streams, the indices), made in order by a worker; every other call waits for the queue to
+  empty and is made directly, as are the console's keep-alive and present-finish. Full fences between each side's
+  publish and its read of the other's sleep flag, and 2 ms timed waits as a backstop: the first PC run without them
+  hung at 65 s (a lost wake-up, x86's store-load reordering). On the console the worker goes on hardware thread 3
+  (F360_BE_HW=<n>), the default priority, above the job worker there.
+- xsdk log ring (patch 0008) and screen traces and captures off, from hw33.
+
+**Checked:** PC tutorial runs (work/pc34.ps1; work/run/pc34a all off, b the backend changes, c with native vertices,
+e with the thread): every one draws the tutorial and its pause screen right; c against a matches but for an animated
+object and the prince's outline (the pause caught a moment apart); e ran the 150 s through flip 9000 with the engine
+waiting for the queue ~2.6 times a frame (66 ms in 600 flips). The walk on the PC 1.8-1.9 s per 600 flips all off,
+1.4-1.6 with everything. Tests: work/vmx/be_thread_test.c (374,303 random calls through the queue against a mock
+backend: every call made, in order, with the same bytes; every direct call after its queue), log_ring_test.c (hw33).
+vulkan4xenon reports VERTEX_BUFFER for all twelve native formats and takes stride and offsets in 4s, 16 streams.
+Not checked: the console (its BE reads of the 8- and 16-bit formats rest on vulkan4xenon's table), the level.
+Patch 0007 regenerated with rsx_be_thread.c (the old one in work/0007-...-before-hw34.patch); all ten reverse-apply.
+The final build's PC run (pc34f) went the 150 s too: the worker busy 0.7 s in 600 flips, the engine waiting 28 ms.
+**Staged:** hw34, E:\Apps\forever360\f360.xex, SHA-1 F6ABC58B (work/hw34_f360.xex); hw33 (36E09B80) was never run.
+
+## 2026-11-26: thirty-second hardware run (hw32): the Village Square and the Cosmos right; level 1 stopped by the log
+
+hw32 (9638D267). work/hw32. "The Village Square and RoboKing's Cosmos both work now but there were some long loading
+hitches this time. And then when reaching the end of the loading screen for level 1 it just froze the console and I
+powered off manually." ~317 s, 4,144 flips. The console's clock is unset (every boot starts 2005-11-22 12:00), so the
+files' times across runs say nothing.
+
+**The screens:** right, by the user; the 2D split (hw31's finding: inline transfers writing NV4097's alpha-test words)
+is the change that touches them. No new shader miss (work/shaders/misses32: hw31's 17).
+**The stop:** flip 4144, the level's first frame (~150 passes of 1-12 draws, its textures' first uploads closing
+passes), never ended. From <=250 s the beats show flips 4144 and drains 92,700 standing, ~5 draws and 2.5 passes a
+second. The watch's last 16 records (313.6-316.7 s): every pulse going, the mixer and audio going, the log 200 writes
+a second, and the renderer (role 2) holding the log's lock in all 16; the flusher's 177 flushes standing, its "busy"
+rising. The log on the drive ends at 300 s, its size as last flushed. Cause: screen 7 (the loading screen, steady 40
+frames at frame 4143) armed the pass lines for flips 4144-4146. A "pass:" line is a fprintf to newlib's unbuffered
+stderr, written a piece at a time (~80 pieces), and xsdk wrote each piece to the USB synchronously under the log's
+lock (~5 ms each while the level streamed): ~400 ms a pass line. Nothing froze; the renderer crawled.
+**The hitches:** ~2 s at flips 800 and 1500 (the periodic captures, written from the renderer's thread), and each
+traced screen: its pass lines (~400 ms each), its capture (vulkan4xenon's timeline: submits of 216-219 ms, the
+1280x720 read-backs) and its half-size pass images.
+**Speed:** no level numbers (the level never passed its first frame); flips 3000-3600 (Village Square, Cosmos) are
+mostly the traces. Kept from the draw before there: render state 13,260 of 34,202 draws, texture units 17,050 of
+32,785 binds, indices straight to the range 24,790 draws.
+
+**Changed for hw33:**
+- **The log through a ring** (xsdk patch 0008, tools/xsdk/patches/0008-log-ring.patch): once the title calls
+  xsdk_log_ring_start (f360_watch_start, 2 MB), write_line copies into the ring under the log's lock and
+  xsdk_log_pump writes it to the file in pieces of up to 256 KB outside that lock, under its own (taken before the
+  log's, never after). The watch's flusher pumps (every 100 ms for 3 minutes, then every second) and flushes;
+  xsdk_log_flush, xsdk_log_try_flush and xsdk_log_close pump too, and the fault handler flushes before it ends the
+  title. A full ring drops lines and says how many. No thread that logs waits on the drive.
+- F360_SCREEN_TRACE and F360_CAPTURE off (both still work when set).
+- tools/xsdk/build_console.sh: ninja -j6 (JOBS).
+
+**Checked:** the ring's logic (work/vmx/log_ring_test.c, copied from the patch with the kernel's calls stubbed): four
+producers, 800,000 numbered lines of 20-500 bytes through xsdk_log_write and the stderr path, a pump on its own
+thread: a 64 KB ring with a slow pump (734,158 dropped, all counted, every line in the file whole and in order), 256 KB
+and 2 MB rings (all 800,000, the ring wrapping ~850 and ~110 times). The console build links the ring (f360 after libxsdk.a); the
+renderer and its PC frames are unchanged this round, and the test host has no xsdk log, so no PC or test-host run.
+**Staged:** hw33, E:\Apps\forever360\f360.xex, SHA-1 36E09B80 (work/hw33_f360.xex).
+
+## 2026-11-26: thirty-first hardware run (hw31): no crash; the Village Square still black, RoboKing's Cosmos streaked
+
+hw31 (59901A2E). work/hw31. "The Village Square scene is still all black, and the RoboKing Cosmos looks like black
+with pink patches everywhere." ~270 s, ~3,280 flips; the first RoboKing level played to the end of the run.
+
+**Memory:** free 33-46 MB in the level (hw30 3 MB before its crash); 1,049 low-memory texture releases by flip 3000, no
+emergency age-out, no fault.
+**The screens:** the capture at flip 800 is black at all three stages; flip 1500 (RoboKing's Cosmos stage select) has
+the menu and text right and the purple faceted background only at the left edge and in horizontal streaks over black.
+A PC run from the console's save (work/hw31/gamedata; work/run/vs1-vs6) reaches the Village Square and draws it right:
+three passes a frame (93 draws into the 1280x720 target at 0x02C70000 and its zeta, mostly DXT5 under one pipeline; a
+320x180 copy; a full-screen copy into the display buffer). Its programs are all in the pack but 99164A87, and the pack's
+SPIR-V matches the PC's byte for byte but the cache header's build date. With depth lost at every pass start
+(F360_SIM_ZLOSS=1, rsx_vulkan_backend.c) the PC still draws it right, so depth across passes isn't it: the cause is in
+what vulkan4xenon does with these passes, which hw32 traces.
+**Shaders:** four new misses: 99164A87, F9AD090C, 56AB06E6 (in hw32's pack) and 9EBBEF1F, which divides a texture
+coordinate by gl_FragCoord.w: xost refuses it (a Xenos pixel shader has no fragment depth), so it stays out
+(work/shaders/xenos_refused) until the vertex programs carry w in an interpolant.
+**Speed** (the level, flips 2400-3000): 8.3 flips a second, 120 ms a flip. The walk 82.7 ms: 758 draws at 77 us
+(vertex fetch 18.8 ms, pipeline 11.2, textures 8.5 -- hashing 5.6, 1.85 MB a frame --, the backend 12.0, the rest 6.5)
+and 24.3 ms outside the draws over ~88,000 method words. The game's render thread waits on its flip ~80% of the time;
+SPU jobs ~8.6 s of work every 10 s over four runners; the GPU ~30 ms a present.
+**Found:** the walker handed the 2D objects' words (subchannels 2-6) to the draw engine's one register file by
+method & 0x1FFC: each inline transfer's POINT, SIZE_OUT, SIZE_IN and NV3062 offset (0x0300-0x030C) landed on NV4097's
+dither, alpha test enable, function and reference, ~1,450 transfers a frame in the level.
+
+**Changed for hw32:**
+- **Screen traces** (F360_SCREEN_TRACE=16 on the console, rsx_draw_engine.c st_present): each new pass layout (pass
+  sizes, target counts, zeta or not, draws or none, and the pipelines drawn with) steady for 40 frames, up to 16:
+  vulkan4xenon's pass trace re-armed (tools/xsdk/patches-v4x/0001-trace-arm.patch, applied by build_console.sh), the
+  pass lines for three flips, a capture, and 12 frames on one frame's passes at half size (f360_passes.txt,
+  f360_scrNN_pass*.ppm/.pgm, ~1-4 MB a screen). PC: the Village Square is screen 6 (st2).
+- **Shader pack 44**: the 41 and 99164A87, F9AD090C, 56AB06E6 (work/make_pack_hw32.sh; hw31's set in
+  work/shaders/console_hw31_staged).
+- **Kept from the draw before** (rsx_dispatch.c state_epoch: a write that changes a state register's value, not the
+  data methods): the render state and the pipeline lookup while nothing they read changed; each texture unit's bind
+  while its nine registers, the frame and the cache's and surfaces' generations are the same. PC tutorial: 90% of draws,
+  88% of binds.
+- **Indices straight to the whole range** (dc_fused_index_run): an indexed draw whose batches run end to end, one pass
+  over the guest indices for the range, then the remap's table from them; no references array, no remap pass, no plan
+  scan (rsx_vertex_fetch_plan.refs_consecutive). PC tutorial: 232,200 of 244,200 draws.
+- **The walk**: runs of 3D state words with no effect beyond the register file in one call (rsx_dispatch_plain_run);
+  2D words to gcm_2d_method only; NV308A colour words copied as a run (gcm_2d_inline_run).
+- **The texture hash in four lanes.** A first try seeded the two extra lanes from the running state and lost nearly
+  every change (the tutorial's 1024x1024 glyph cache was never uploaded again: text in fragments); they start from
+  constants each line (work/vmx/hash4_test.c).
+- F360_HW32_OFF=<mask> turns each off for a bisect: 1 the 2D split, 2 kept render state and pipeline, 4 kept texture
+  units, 8 the fused indices, 16 the plain runs, 32 the old hash.
+
+**Checked:** PC tutorial frames identical to hw31's at flips 4700 and 5100 with the kept work and the fused indices
+(fe32pc2); with the walker's runs the game reaches those flips sooner (the pause screen's toy in another pose), the
+help dialog and pause text right after the hash fix (hashC: the glyph cache uploaded 87 times, as before); the Village
+Square from the console's save right, traced as screen 6 (vs6). Tests: plain runs against word-by-word dispatch
+(work/vmx/plain_run_test.c, 400,000 runs, 0 failures), constant runs (0), fetch and remap on the big-endian test host
+with the consecutive hint (62 million checks, 0), the hash (2,000 single-byte changes, all seen). The 240 s test-host
+run was stopped: its build has no draw engine (no "[rsx engine]" line in hw31q1), so nothing this round changed runs
+there; since hw13 it has come back clean every round. Patches 0006 and 0007 regenerated (old ones in
+work/*-before-hw32.patch); all ten reverse-apply, every changed file in one.
+**Staged:** hw32, E:\Apps\forever360\f360.xex, SHA-1 9638D267 (work/hw32_f360.xex), profiling vulkan4xenon with the
+trace patch.
+
+## 2026-11-26: thirtieth hardware run (hw30): the tutorial finished; the map screen black; out of memory in a level
+
+hw30 (61CB0F46). work/hw30. "I completed the tutorial and loaded into the first RoboKing level. It crashed to
+dashboard while playing the level. Also the map screen (the picture book etc) is showing as all black." ~440 s,
+~6,100 flips.
+
+**The end:** free memory (the heartbeat's MmQueryStatistics) ~56 MB through the tutorial, then 37 MB at 370 s, 6 MB at
+400 s and 3 MB at 430 s, as the level loaded; from line 8601 vulkan4xenon's "GPU memory not allocated"
+(MmAllocatePhysicalMemoryEx 64-384 KB failing, 156 lines), then "[fault] code C0000005 at 000AA400 ... write to
+18B90000" on hardware thread 0: a guest page the handler could not commit, and the title ended. Demand commits grew
+only ~10 MB (2,412 -> 2,567); the rest was the renderer's: the engine's texture cache (1,024 entries) evicts only when
+full, so every tutorial texture's image was still held when the level's ~260 new ones came (each texture lives twice:
+in guest memory and as a vulkan4xenon image).
+**The map screen:** shader_misses.txt (cumulative on the USB) grew from 4 programs to 13: six missed between 340 and
+360 s (the map screen: vertex A2BD3D45, C29866B3, 557F5E60; fragment 310BFB9E, 8066A820, 192EDDFC), three at the
+level (278EA85B, C1FC8B38, 7C28CF60); a program the pack lacks draws nothing. The four older ones (60A4C1E1,
+AC119471, 4F47B7E0, 6CA24995) missed in the tutorial since hw14.
+**The walk** (tutorial, flips 2400-3000, 11.1 a second, 542 draws): 68.7 ms a frame, ~100 us a draw (hw29 126); the
+remap still ~11 us a draw, ~40 ns a reference.
+
+**Changed for hw31:**
+- **The 13 programs in the pack**: tools/misses_split.py cuts shader_misses.txt into one HLSL file a program (each
+  checked against its logged hash); tools/hlsl_cache (built by its build.cmd: ps3recomp's rsx_shader_spirv.cpp and the
+  PC's glslang) translates them in Xenos mode into a PS3RECOMP_SPIRV_CACHE folder, work/shaders/xspirv7, as a PC run
+  over those scenes would; work/make_pack_hw31.sh remakes the pack (41: the 28 old ones byte for byte, + 13) and the
+  bundle (--optimize, 41). xost takes all 13. The old set is in work/shaders/console_hw30.
+- **Idle textures give their images back** (rsx_draw_engine.c eng_textures_age_out): every 32 frames, those not bound
+  for F360_TEX_IDLE_FRAMES (300) frames are released and dropped from the cache; with the console's free memory under
+  40 MB (g_rsx_free_mb_fn, rehost_main.c rh_title_free_mb), those idle 30 frames too; under 24 MB before a new image,
+  and when an image can't be made (then tried once more), those idle 8 frames are released in place. The entry being
+  uploaded is protected. PC (F360_TEX_IDLE_FRAMES=60): 109 released and re-uploaded on use, frames right.
+- **The remap's first pass without branches** (flags by OR, bounds by masks), and counters of the path each draw took:
+  "[rsx engine] flips N: remap paths (draws/references): consecutive, whole range, direct table, hashed; textures
+  cached, idle and low-memory releases, emergency age-outs". On the PC nearly every reference takes the whole range.
+
+**Checked:** PC tutorial frames right (fe31pc, fe31pc3); the test host 240 s clean (hw31q1, 4,095 flips); the fetch and
+remap tests (63 million lanes, 3,000 remap cases, 0 failures). Patch 0007 regenerated (old one in
+work/0007-*-before-hw31.patch); all ten reverse-apply. **Staged:** hw31, E:\Apps\forever360\f360.xex, SHA-1 59901A2E
+(work/hw31_f360.xex).
+
+## 2026-11-26: twenty-ninth hardware run (hw29): 11.3 flips a second, the walk 70 ms; the parts named
+
+hw29 (D466D1F4). work/hw29. "Done, check the USB": ~235 s, ~2,800 flips, no fault loop, no stop.
+
+**The walk** (flips 1800-2400, 53.1 s, 11.3 a second; hw28 8.6): 41.9 s (79%), 70 ms a flip (hw28 87), 515 draws:
+vertex fetch 24.5 ms a flip (hw28 34.7: references 2.6, remap 5.9, plan 4.9, vertices 11.1; ~70,000 vertices from
+~120,000 references), program and pipeline 7.7 (9.7; every fragment program's constants now from a known structure),
+textures 4.8 (12.0: uploads 0.17 s in 600 flips against 4.3), the backend's draw 8.5 (copies into its rings 1.9,
+descriptors and uniforms 3.9), the rest 5.2; outside draws 18.2 ms (~59,000 method words, 0.31 us each).
+**The walk by command** (F360_WALK_PROF, per 600 flips): 0x1EFC transform constants 1.86 s (1,989 headers and 22,600
+words a flip), 0x0400 615 ms, 0x1808 begin/end 472 ms (outside the draws), jumps 449 ms (~1,930 a flip), 0x0304 434,
+0x030C 329, 0x0300 325 (0x0300-0x0400 on subchannels 2-5: NV3062 surface set-ups and NV308A inline transfers, ~450 a
+flip, through the walker's per-word loop), then 3D state methods at 0.4-1 us a header. The profile's own timebase
+reads (three a header) cost ~2-3 ms a flip; outside draws grew from hw28's 14.3 with them.
+
+**Changed for hw30:**
+- **The remap's shortcuts** (rsx_vertex_remap_build): consecutive references (draws from arrays) are their own
+  vertices; a draw whose range holds fewer vertices than references fetches the whole range in order (index = vertex
+  - lo), no table. The table's read-after-write stalls on strips' repeated vertices went with it.
+- **The fetch plan for the layout's attributes only** (rsx_vertex_fetch_plan_init_layout; ~9 us a draw for all 16).
+- **Transform constants in one call** (rsx_dispatch_const_run through rsx_draw_engine_const_run): an incrementing run
+  in 0x1EFC-0x1F7C from the walker's engine-only run path. Checked against the per-word dispatch: 200,000 random runs,
+  register file, write counts, constants and dirty range equal (work/vmx/const_run_test.c).
+- **Subchannels 2-6 on the engine-only run path** (cellGcmSys.c): each word to the engine and then gcm_2d_method, as
+  the per-word loop routes it, without that loop's per-word address translation and diagnostic tests.
+- **Xenos-mode descriptors** (rsx_vulkan_backend.c vk_eng_write_descriptors_to): the unused separate image/sampler
+  arrays (every unit's view and sampler looked up) no longer built each draw.
+- **The walk profile**: one 32-bit timebase read a header (rsx_engine_ticks32). **New timers** in "the rest":
+  "the rest: state, indices, constants, after the draw".
+- Tests: work/vmx/vfetch_many_test.c now checks the remap by meaning (each occurrence's slot holds its reference, the
+  slots distinct, no more than the references) over all four paths: 3,000 cases, 0 failures; the fetch 63 million
+  lanes, 0 differences.
+
+**Checked:** the PC build renders the tutorial (work/run/fe30pc; there 0x1EFC 35 -> 16 ms in 600 flips, remap and plan
+halved); the test host 240 s clean (hw30q1, 4,152 flips, no fault loop); the tests above; all ten ps3recomp patches
+reverse-apply (0006, 0007 regenerated; the old ones in work/*-before-hw30.patch). **Staged:** hw30,
+E:\Apps\forever360\f360.xex, SHA-1 61CB0F46 (work/hw30_f360.xex).
+
+## 2026-11-26: twenty-eighth hardware run (hw28): no stop; 8.6 flips a second, the walk 87 ms a frame
+
+hw28 (8C689B6B). work/hw28. "Done, check the USB": ~290 s, 3,428 flips, no fault loop, no stop. The callback stub was
+made ("[rehost] the GCM buffer-full callback: a stub at 0x83de8320"); the demand commits stayed at ~2,410 from the
+level on. The freeze of hw24-hw27 is gone.
+
+**The walk** (flips 1800-2400, 69.9 s, 8.6 a second): 52.3 s (75%), 579 draws a flip at 126 us: vertex fetch 34.7 ms a
+flip (~89,000 vertices from ~152,000 references, 0.39 us a vertex), program and pipeline 9.7, textures 12.0 (uploads
+7.2, checks 3.6), the backend's draw 9.5, the rest 6.0; outside draws 14.3 ms (~66,000 method words, 0.22 us each).
+The GPU ~25-33 ms a present (vulkan4xenon's 10 s lines). The game's threads wait on the walk: t11 polls labels with
+usleep (87% of it), t1 waits on a semaphore 48% (sc 92) beside cellSpursRunJobChain 36%.
+- **Texture uploads, ~120-170 ms each** (35 in 600 flips, 129 in the 600 before; the backend's own part 0.1 s in all):
+  F360_TEX_LOG=2 (on in f360_defaults.h since hw12's DXT noise) hashed every changed texture byte by byte with a
+  64-bit FNV (a dozen instructions a byte on the 32-bit ABI), decoded it a second time into a malloc'd copy, hashed that
+  and wrote a log line. 79 of the 252 [texhash] lines are one texture: 0x00B40400, B8 1024x1024, new contents every
+  ~17 flips (the PC re-uploads it as often, <1 ms each).
+- **The vertex remap** (rsx_vertex_compact.c rsx_vertex_remap_build) probed every draw's references over the largest
+  table any draw had needed (mask = the table's capacity): a 260-reference draw spread over megabytes, a cache miss
+  to memory a reference on the console (~0.2 us at Xenon's latency; ~150,000 a frame).
+- **NOP words**: the walker skips a run of NOPs in one step only with no word diagnostic on, and the draw engine turns
+  gcm_word_diag on: every NOP word went through the whole decode on the console.
+- **The pipeline key**: ~200 bytes a draw through a byte-serial 64-bit FNV; a fragment program whose inline constants
+  changed between draws missed hw26's byte-exact memo and was structurally hashed again.
+
+**Changed for hw29:**
+- F360_TEX_LOG off on the console; F360_CAPTURE down to four points (1, 800, 1500, 2600; ~0.5 s of USB writes each).
+- **The remap** probes a power of two sized to the draw; a draw whose references share one base and span at most four
+  times their count (+64) takes a direct table indexed by place in that range (no hash).
+- **The vertex fetch, vertex-major** (rsx_vertex_fetch_many, VMX): every attribute plain and in a vector type, one pass
+  a vertex writing its slots in order, the source of the vertex 8 on prefetched (dcbt), one prefetch an array.
+  Checked on the test host against rsx_vertex_fetch_one: 63 million lanes, 3,000 random layouts, 0 differences
+  (work/vmx/vfetch_many_test.c); the remap's two tables against a naive one, 3,000 cases.
+- **NOP runs skipped** with only the draw engine word-wise (cellGcmSys.c gcm_word_diag_engine_only).
+- **eng_fnv1a** two 32-bit lanes a word (the pipeline key and the vertex program's hash).
+- **The fragment program memo** matches on the instructions alone (32 kept) and collects the constants in the same pass
+  (rsx_fp_same_structure_collect); the full hash only for a structure not seen.
+- **Timers for the parts still unexplained:** "[rsx engine] flips N: vertex fetch parts: references, remap, plan,
+  vertices; fragment constants from a known structure / hashed; the backend's draw: copies into its rings,
+  descriptors and uniforms"; and F360_WALK_PROF=1 (on in the console defaults): "[rsx engine] the walk outside the
+  draws by command: <method> ms (headers, words, us each); ..." -- the 14 costliest, NOP runs, jumps, lv1 flips.
+
+**Checked:** the PC build renders the tutorial (work/run/fe29pc; the new lines print); the test host 240 s clean
+(hw29q1, 4,115 flips, no fault loop); the vertex fetch and remap tests above; all ten ps3recomp patches reverse-apply
+(0006 and 0007 regenerated; 0007 now also carries rsx_draw_engine.h, rsx_fp_decompiler.h, rsx_vertex_compact.h;
+the old ones in work/*-before-hw29.patch). **Staged:** hw29, E:\Apps\forever360\f360.xex, SHA-1 D466D1F4 (work/hw29_f360.xex).
+
+## 2026-11-26: twenty-seventh hardware run (hw27): the loop report names the stop -- the GCM buffer-full callback
+
+hw27 (63F95B1C). work/hw27. "Crashed to dashboard at end of loading screen for tutorial" (~95 s, flip ~1,076).
+
+**The stop, named:** hw27's new loop report fired: "a read of 1F802F00 at 1F802F00 ... instruction 00000000 ...
+faulted 4096 times running", r3 = 0x0F800000 (the GCM context), r4 = 14 (the words wanted), lr guest 0x3FD1EC. An
+instruction fetch at ps3recomp's GCM command-buffer-full callback sentinel (VM_HLE_INJECT_BASE + 0x2F00): the page is
+committed read/write and not executable, so the fetch faulted, the handler's commit "succeeded", and the fetch
+faulted again -- hw24-hw26's endless demand commits. The title then ended as the report path does (the dashboard).
+The PC's lifted dispatcher routes that address to hle_gcm_callback (ppu_register_function); the re-host runs the
+game's code natively, and its ppu_register_function is a no-op. The game calls the callback only when its ring reaches
+its end before the runtime wraps it at a flip, i.e. when the walker is behind (the flip-time wrap needs the walker
+128 KB past the ring's start): the console's slow walk got there at random times in play, hw27 during the load.
+The flips stopped ~2 s before the report (flip 1,075 at 91-94 s): no 600-flip walk report this run.
+
+**Changed for hw28:**
+- **The callback gets native code** (console/rehost/rehost.c): an 8-word stub after the platform rewrites, as an import
+  stub but without the TOC store (the game's indirect call saved its own and loaded the descriptor's): r0 = 0xF360CB01,
+  a NID ppu_sysprx.cpp registers for hle_gcm_callback, then rh_hle_thunk. cellGcmSys.c puts the stub's address in the
+  context's callback descriptor (g_gcm_fifo_callback_entry) and still counts the ring as the runtime's for the
+  flip-time wrap. The PC keeps the sentinel.
+- **F360_NO_FLIP_WRAP=1** (cellGcmSys.c): no flip-time wrap, every wrap through the game's callback -- the path
+  qemu and the PC otherwise almost never take.
+
+**Checked:** the test host with F360_NO_FLIP_WRAP=1 (hw28w): 149 wraps through the stub in 150 s, 2,636 flips (hw27q1
+2,637); 240 s clean as usual (hw28q1, 4,153 flips, no watch lines); the PC builds. **Staged:** XEX (SHA-1
+8C689B6B...; work/hw28_f360.xex); patch 0006 regenerated (all ten reverse-apply).
+
+## 2026-11-26: twenty-sixth hardware run (hw26): the stops are one access faulting forever; the walk 139 us a draw
+
+hw26 (267C73EC). work/hw26. Two runs: the first stopped at the tutorial's first screen (f360.prev.log, ~110 s, flip
+1118) and was left through the guide; the second played on (f360.log, ~220 s).
+
+**The stops (hw24, hw25, hw26):** each began with the heartbeat's demand commits climbing ~80,000 a second while free
+memory stayed flat (hw26: 2,406 at 109 s, 52,343 at 110 s, 2.4 million by 152 s; hw24 from ~205 s, hw25 from ~305 s):
+one access faulting over and over, the handler's commit "succeeding" each time on a page that was already there, and
+the instruction running again into the same fault. Hardware thread 1's default-priority pulse ran at half rate from
+then on (a default-priority thread spinning there; the job worker on 1 is at -2). The job watchdog: the main thread's
+walk on a SYNC for 3.8 s and on, one async job queued and none running (head 235, tail 236): the one worker woken for
+it is the one on hardware thread 1. Not found yet which access faults: the handler logged only the first 48 commits.
+The likeliest kind is an unaligned access across a page's end into an uncommitted page, which reports its first
+byte, on the committed page.
+
+**The walk timed on the console** (the second run, flips 1200-1800, ~8 a second): 54.5 s of 72.9 s (75%); 534 draws a
+flip at 139 us each: vertex fetch 55 us, textures 35, program and pipeline 21, the backend's draw 16, the rest 12;
+outside draws 16.5 ms a flip. Against the PC (work/run/fe27pc, the counts below): ~98,600 vertices fetched a frame
+(~0.3 us each on the console), ~1,100 texture binds but only ~36 textures checked a frame (the binds' own work, not
+hashing, was the texture time), ~66,000 method words a frame.
+
+**Changed for hw27:**
+- **A fault on a committed page** (rehost_xsdk.c demand_commit): the page's state asked first (NtQueryVirtualMemory);
+  committed, and within 128 bytes of its end, the next page's 64 KB is committed too ("[fault] an access across a
+  page's end", the first 16 logged). The same instruction faulting on the same address 4,096 times running is
+  reported in full (registers, the instruction word, both pages' state and protection: "[fault] a loop") and the
+  title ends instead of spinning.
+- **Async jobs wake every idle worker** (cellSpurs.c jc_async_submit), not the one that may sit under the game's
+  threads on hardware thread 1.
+- **Per-draw work done once** (rsx_draw_engine.c): each texture unit decoded once a draw (five times before); the
+  programs found once a draw (twice); what the vertex program says (its size, inputs, branch bits, hash) kept until
+  vp[] changes (rsx_dispatch.vp_serial, new on any changed upload word); what the fragment program says (units sampled,
+  gamma and expand units) kept with its structural hash; a texture's span (a mip-chain walk) only for its once-a-frame
+  check or a new entry. Texture hashes prefetch ahead (1 KB on in the full hash, four samples on in the sparse).
+- **Vertex staging 16-byte aligned:** the console's newlib malloc gives 8, and hw26's VMX vertex fetch needs 16 of its
+  output, so it likely never ran on the console.
+- **The FIFO walker's run path with the draw engine on** (cellGcmSys.c): a run of 3D methods in one IO page goes word
+  by word to the engine and then gcm_3d_method, in order, without the per-word loop's address translation and switch
+  tests (the engine had turned that loop on for every word). PC: outside draws 0.03 -> 0.02 us a method.
+- **The report says more:** "[rsx engine] flips N: textures B binds, C checks (F full, M MB hashed) s, U uploads s;
+  binds before the draw s; R vertex references, V fetched (us a fetched vertex); pipeline misses; methods (us each
+  outside draws)".
+
+**Checked:** PC tutorial frames right (work/run/fe27pc, fe27pc2); the test host 240 s clean (hw27q1, 4,077 flips,
+no watch or fault lines). **Staged:** XEX (SHA-1 63F95B1C...; work/hw27_f360.xex); patches 0003, 0006, 0007
+regenerated (all ten reverse-apply).
+
+## 2026-11-26: twenty-fifth hardware run (hw25): the jobs 4-7x faster, the renderer's FIFO walk now the limit; a stop in play, in a job chain
+
+hw25 (85532835). work/hw25. "Started out very slow, improved as I rolled up tutorial's objects. It froze at the end
+again."
+
+**Frame rate:** 1-2.4 a second at the start of play (140-150 s; the main thread once waited over 6 s on its render
+thread there), then 5-10 (flips 1800 -> 2979 by ~310 s), and stopped at flip 2979.
+
+**The jobs** (approximate floats, the MFC lookup cache, tail calls: 3 transfers a job now): image 5 1.3-2.7 ms a job
+(8-11 in hw24), image 2 0.36-0.45 (3.3), image 8 0.5-0.6 (2.9), image 7 0.2 (0.7); ~3.9 s of job time per 10 s (~14).
+
+**The limit moved to the renderer:** the main thread 49-60% in its render thread's semaphore (0x2CBFC), the render
+thread (t11) 82-91% polling its label (0x36B654), so waiting for the FIFO walk to reach it; the heartbeat found the
+renderer in the walk 12 times of 15. The Vulkan side (recording 5.6 s, submits 1.4 s per 600 flips) is ~12 ms of a
+145 ms frame, the GPU ~29 ms: the walk's own work is the rest. On the PC (work/run/fe26pc, the new report) the walk
+is ~25% of the wall at ~450 draws a flip: vertex fetch ~30% of it, the backend's draw ~25%, method parsing ~25%,
+program and pipeline ~13%, textures ~8% -- ~10 us a draw, at the console's usual 10-15x some 40-75 ms a frame.
+
+**The stop:** the main thread's last calls were the kick of its render thread (sem post at 0x2CE54) and
+cellSpursRunJobChain (from 0x3D7190), its render thread idle waiting for the next kick; the walk's every-1000 log
+stopped at walk 78000. So the main thread is inside a job chain walk that never returns (SPURS_JC_SYNC walks on the
+caller). hw24 stopped at the same place. Not found yet which command: a SYNC waiting for the jobs sent off, a list,
+a guard or a job.
+
+**Changed for hw26:**
+- **The walk timed** (rsx_draw_engine.c rsx_draw_engine_time_report, every 600 flips: "[rsx engine] flips N: the FIFO
+  walk ... its draws: vertex fetch, program and pipeline, textures, the backend's draw, the rest; outside draws"), by
+  the timebase (mftb) on the console.
+- **Vertex fetch in VMX on the console** (rsx_vertex_compact.c): an element's bytes loaded into a vector register
+  (a second block only where it spans one), four lanes converted at once, the defaults by a select, one aligned store
+  -- no integer-to-float move through memory per component. work/vmx/vfetch_test.c (qemu): 19.2 million checks,
+  floats, halves and integers bit-exact, the normalised forms within 1 ulp.
+- **Constants:** only the slots written since the last draw are copied into the engine's block (rsx_dispatch's dirty
+  range; all 468 every draw before), and the Vulkan backend gathers the program's from that block in Xenos mode
+  instead of copying it again (7.5 KB a draw each).
+- **Hashes for 32-bit hosts:** the fragment program's structural hash by words (a quarter of the 64-bit multiplies)
+  and memoized while its bytes are unchanged; the vertex dedupe table's slot by a 32-bit mix; texture change checks in
+  two 32-bit FNV lanes. All runtime-only keys (the shader pack is keyed by the shader text).
+- **Each texture unit's state decoded once a draw** in the pipeline lookup (three times before).
+- **A stuck job chain names itself** (cellSpurs.c): each runner's job and since when, each walk's chain and command;
+  a SYNC's or a list's wait in 1 s slices, the state logged past 3 s; the console's heartbeat calls cellSpurs_watch
+  every second ("[cellSpurs] watch ...").
+- PC: work/pad_roll.txt (the menu presses, the last START dropped) with PAD_STICK holding both sticks up from 76 s.
+
+**Checked:** PC tutorial frames right (fe26pc, wd26pc: no watch lines in play); the test host 240 s clean (hw26q1,
+~4,180 flips). **Staged:** XEX (SHA-1 267C73EC...; work/hw26_f360.xex); patches 0003, 0006, 0007 regenerated (rsx_dispatch.c/.h,
+rsx_fp_decompiler.c and rsx_vertex_compact.c join 0007; all ten reverse-apply, every changed file in one).
+
+## 2026-11-26: twenty-fourth hardware run (hw24): the GPU as planned, the jobs 4x slower side by side; a hang in play
+
+(hw25's changes below: the MFC lookup cache, semaphore waits in slices, approximate SPU floats, shufb, GCC tail calls.)
+
+hw24 (1CFA795E). work/hw24. The game stopped in play (flip 1903, ~205 s; not the tutorial's end: the end of the log)
+and was left through the guide.
+
+**Frame rate:** ~7 a second in play (flips 1421 -> 1845 over 140-200 s, with captures), no faster than hw22.
+
+**The GPU did what was planned:** vulkan4xenon's pass trace, a frame ~30 ms: the first two-colour pass takes target
+62's clear as its load op (9.2 ms, 397 draws), the 640x360 passes 0.45 ms without their loads (from 0.52), target 64's
+pass 3.6 (3.9), the display buffer's 1.8 (2.0); 601 clears held per 600 flips, every one a pass's clear.
+
+**The jobs are the limit, and slower side by side:** image 5 8.2-11.5 ms a job on the three workers (2.4 on the walker
+alone in hw22), image 2 3.0-3.6 ms on every runner, the walker too (0.44 in hw20, no workers), image 8 2.8-3.1
+(0.58). ~14 s of job time per 10 s; the main thread 56-78% in the job chain's call, waiting for the workers. Not core
+sharing alone (that would be ~2x, and the walker shares its core with a worker only on 1). Every MFC channel access
+(several a DMA, by the sound engine ~54,000 DMAs a second and every job) took the MFC registry's reader-writer lock
+(spu_channels.c mfc_for), which on xsdk is a pthread mutex taken twice plus a condition broadcast on each unlock: the
+lock's lines moving between three cores, and a worker at priority -2 preempted while holding its mutex stalls every
+other SPU thread. The lookup cache that skips it is default-off upstream ("under 1% of a thread" on the PC in hw22).
+Also seen: 466 transfers through the drain a job (image 5) against the PC's 3, as SPU_DIRECT's tail calls need
+clang's musttail and the console's GCC takes the trampoline; ~1-2% of a job.
+
+**The hang:** the main thread waits in its render thread's semaphore (0x2CBF8, obj+5872), the render thread in the
+main thread's (0x2CD2C, obj+5864), and neither returned again. The game posts each before it waits for the other at
+every one of its five kick/finish pairs (0x14400...), and the render thread's exit path posts too, so its own logic
+balances; the semaphores' code (count under the mutex, a condition wait in a loop) and xsdk's condition variables
+read right. Not found yet.
+
+**Changed for hw25:**
+- **SPU_MFC_LOOKUP_CACHE=1** (f360_defaults.h, every build): each SPU thread finds its MFC engine through its own last
+  hit. PC tutorial normal (work/run/mfc25pc).
+- **Unbounded semaphore waits in 2 s slices** (sys_semaphore.c, the pthread path: console and test host), the count
+  checked after each: a lost wake-up costs a slice and is logged ("a post's wake-up never came"), a wait past 6 s logs
+  its count (once a semaphore: idle workers wait for minutes), and a post refused at its maximum logs its thread.
+  sys_semaphore.c joins patch 0006.
+
+- **Approximate SPU floats on the console** (spu_helpers_vmx.h `SPU_VMX_APPROX_FLOAT`, on for the console's lifted
+  SPU code in console/CMakeLists.txt; `-DF360_SPU_EXACT_FLOAT=ON` builds the exact forms): fa/fs/fm/fma/fms/fnms one
+  VMX instruction each, the compares the host's, frest/frsqest the VMX estimate and one Newton step (a zero gives the
+  largest float), fi passing it on -- RPCS3's default ("approximate xfloat"). The exact forms cost 10-25 instructions
+  and a branch to an out-of-line fix-up each, and GCC spilled the vector registers around those calls: image 5's hot
+  function (0xB78) compiled to 2,306 instructions and its loop to ~700 a pass, now 549 and ~120. Console code: image 2
+  855 -> 253 KB, image 8 181 -> 99, image 7 119 -> 61, image 5 119 -> 91, the sound engine 1.85 -> 1.38 MB.
+  work/vmx/spu_vmxa_test.c (qemu): 17.6 million checks, fa/fs/fm within 1 ulp of the exact forms, the fused ones and
+  the compares equal, a reciprocal step 1 ulp and a reciprocal square root step 2. PC (`tools\build_pc.cmd approx`,
+  SSE forms, SPU sources only; the plain build is exact): image 5 0.23 -> 0.08 ms a job; the tutorial rolls, the
+  katamari meets the wall and "Roll up & over" lights (work/run/roll_apx, sticks held by PAD_STICK).
+- **shufb** looks its special selectors up by the high nibble (one table, two splat immediates) instead of three
+  compares against constants loaded from memory; spu_vmx_test.c still bit-exact (8.47 million checks).
+- **SPU_DIRECT's tail calls with GCC 15** (spu_context.h): the console's compiler has musttail (a plain branch in its
+  32-bit ABI), so lifted transfers no longer return to the drain loop (hw24: 466 a job of image 5, each an emutls call
+  and an indirect call). The test host's GCC 14 has none and keeps the trampoline.
+- PC measuring: with `PS3_VERBOSE=0` (every job wrote two lines on the PC, 38 MB in two minutes, 13-20% of the
+  threads in WriteFile; the console logs none). The trampoline costs the PC nothing (PS3_SPU_DIRECT=0: 0.23 ms either
+  way), so the PC can't rank Xenon costs: the console's compiled code (objdump of build-xsdk's objects) can.
+
+**Checked:** PC tutorial with the lookup cache (mfc25pc) and with approximate floats (apx25pc, roll_apx); the test host
+240 s clean twice with 3 workers (hw25q1, hw25q2 with the floats: ~4,140 flips, from ~3,860).
+**Staged:** XEX (SHA-1 85532835...; work/hw25_f360.xex); patches 0006 and 0007 regenerated (all ten reverse-apply,
+every changed file in one).
+
+## 2026-11-25: hw24 staged (hw23 not run): the colour clear held, loads skipped, no present blit, a third worker
+
+**What hw22's own logs said, read again:**
+- **vulkan4xenon's pass trace** (V4X_PROFILE, "vulkan4xenon: profile, pass N: ... GPU N us", one present's passes):
+  a game frame's passes take ~31.9 ms of GPU. The two tiled two-colour passes 9.7 and 7.1 ms; four one-draw 1280x720
+  passes 1.8, 2.1, 3.9 and 2.0 (each drawing its target back in first); three 640x360 passes ~0.5; the depth read
+  0.9; the present 0.6-0.8, twice a frame (keep-alives). The vk_gt timer's ~40 ms has waits in it: its TOP_OF_PIPE
+  stamps don't wait for the passes before them.
+- **The renderer's replay:** command type 16 (vkCmdClearColorImage) took 1.8 ms of vkQueueSubmit a present. vulkan4xenon
+  clears a colour image on the CPU, every texel through write-combined memory, after waiting for the GPU to be done
+  with it (its transfer.c v4x_transfer_clear): the game's one colour clear a frame (the scene's first target, just
+  before its first pass) made each frame's submission wait for the GPU. Type 12 (copies out, 4.2 ms a present) was
+  F360_CAPTURE's reads in that window alone.
+- **The jobs' kinds** (PC, F360_PRESENT_SLEEP_MS=100 from flip 4300, work/run/slow24b): images 1, 2, 7 and 8 ran as
+  many a flip at 10 flips a second as at 31; images 4, 5 and 9 as many a second. The game paces play to two vblanks
+  (0x36B690 waits until its vblank count reaches its r4; the PC plays at 31 flips a second and runs the menus at
+  62.5): 30 frames a second is its own rate, one game step a frame.
+- **Images 2 and 8** were 0.4-0.6 ms a job in hw17-hw20 and 2.0-2.2 in hw22, with the second worker on hardware
+  thread 1 beside the game's threads.
+
+**Changed for hw24:**
+- **Colour clears held** (rsx_vulkan_backend.c vk_eng_clear_color, Xenos mode): the next pass that draws the target
+  loads it as its clear (VK_LD_CLEAR; in a tiled pass the bands' resolves clear for free); a clear between two draws
+  of an open pass is a vkCmdClearAttachments; anything else that uses the image (sampled by a draw, read back,
+  written, copied, flipped) makes the image clear first. F360_HOLD_COLOR_CLEAR=0 turns it off.
+- **Loads skipped** (VK_LD_DONT, vk_eng_first_draw_covers): a pass whose first draw is an opaque quad over the whole
+  target (six vertices at most; no blending, alpha test, stencil, depth test or bounds; no discard; every channel;
+  viewport and scissor the whole target) doesn't draw the target back. In the tutorial: the three 640x360 passes,
+  target 64's one-draw pass and the display buffer's; the blended ones load. F360_DONTCARE=0 turns it off. A render
+  pass for each set of load ops (vk_eng_render_pass_ld), compatible with the one the framebuffers and pipelines use.
+- **Three job workers** on hardware threads 3, 4 and 1 (f360_defaults.h, rehost_xsdk.c k_job_hw), all at -2.
+- **The present draws from the flipped surface** (vk_eng_present, F360_PRESENT_DIRECT): no blit into the present's
+  own target first (on vulkan4xenon a pass of its own: a full-screen draw and a resolve). Where the surface isn't the
+  present's size, frames are read back, or a capture wants the target stage, the blit as before; keep-alives show
+  the last flip. =2 forces it on the PC. PC check: the present stage drawn this way is pixel for pixel the blitted
+  target (work/run/pd24pc5, flips 3911/3912).
+- The every-600-flips line counts held clears and skipped loads. A PC check, F360_DONTCARE_POISON=1: a skipped load
+  clears to magenta instead and the target is read back after its pass.
+- F360_CAPTURE: with no window the capture makes the drawn present itself (its stage was "set-up failed" on the PC),
+  and the point before the last no longer ends the captures (hw22's console lost its last point).
+
+**Checked:** PC: 7,089 poison checks in the tutorial, none with a pixel left (work/run/poison24); held clears 300-580
+per 600 flips, all but a few at start-up taken as a pass's clear; frames right (work/run/ld24pc, flip 4800). PC
+timings this session are not comparable (the machine was busy). The test host: 240 s clean with 3 workers (hw24q1,
+~3,860 flips). **Staged:** XEX (SHA-1 1CFA795E...; work/hw24_f360.xex)
+with the profiling vulkan4xenon; patch 0007 regenerated (all ten reverse-apply).
+
+**The budget for 30 frames a second (33.3 ms), from hw22's measurements:**
+- GPU: 31.9 ms of passes, less the keep-alive's present (0.6), the loads skipped (~0.9) and the blit (~0.4-0.5):
+  ~30 ms. The clear's CPU fill no longer leaves the GPU idle in the middle of each frame's submission.
+- The renderer: ~3.3 ms recording and ~3 ms of replay a frame once the clear's 1.8 ms a present (and its wait for the
+  GPU) is gone.
+- The main thread (hw22's last [time] window: 84 frames in 10 s, 119 ms each): the job chain 70.5 ms (images 5, 4
+  and 9 ~53 of it, the lists' share and waits the rest), the flip wait 18.2, the render thread's semaphore 16.7, its
+  own code 13.5. At 30: its code 13.5; image 9 ~1.7; images 5 and 4 on the workers (13.5 ms of a core's time a frame,
+  time-driven); the lists (~24 ms of a core's time a frame at hw17-hw20's job times) split with three workers, each
+  on a core with a busy thread (the renderer, the sound engine, the main thread's own core) and so near half speed:
+  ~8-10 ms waited; the two renderer waits a few ms with the clear and the 16 ms tick gone. ~25-30 ms.
+Both under 33.3 ms with ~10% to spare; a heavier stretch than hw22's traced frame would run past it.
+
+## 2026-11-25: twenty-second hardware run (hw22): shaders 3x faster on the GPU; the main thread waits on the renderer
+
+hw22 (50208682: the optimised bundle, the new placement, the 1 ms renderer loop, stereo output). work/hw22.
+
+**The GPU:** the two-colour 3D passes 30.2 -> 9.9 ms and 20.8 -> 8.8 ms; ~40 ms of GPU a game frame (from ~75-98);
+vulkan4xenon's GPU time 15.9-19.9 ms a present (from 40.8). The GPU isn't the limit any more.
+
+**The frame:** 6.8-10 game frames a second ([time]), ~82 ms frames in the V4X timeline's stretch. The renderer is idle
+most of each frame. The main thread: the jobs 50-60%, the semaphore its render thread posts 14-26%, the flip wait
+15-26%, its own code 9-11%. t11 ("Mode::Render::RenderThread", prio 1001) is the game's "finish": it writes label
+128 and polls it with usleep(30) until the drain has parsed it, then posts the main thread; the flip completes at the
+first 16 ms vblank tick after the drain reaches it. Both waits are the renderer's parse plus scheduling.
+
+**The jobs:** images 2, 7 and 8 still ~4x their serial times (0.44 -> 2.2 ms), not on the PC. The workers' hardware
+threads: 1 also holds the game's threads, t11 among them, and xsdk's docs say two threads at one priority on a hardware
+thread take turns of 20 ms. On the PC, by runner: images 4, 5 and 9 ran on the main thread alone. The game sends them
+as one-job lists and single JOBs, one or two a kick of the chain (SPURS_JC_TRACE window), and jc_run_list ran a list
+under two jobs on the walker.
+
+**The sound engine** (the PC with debug info, tools/build_pc.cmd prof, tools/thread_sample.py): its busy task thread
+is ~70% in one routine, spu_func_0000BA90, and ~15% the reverb module; not a spin (the rest is a real wait in
+ZwWaitForAlertByThreadId). The stereo-TV setting (PS3_AUDIO_OUT_CHANNELS=2) didn't change its load: the game still
+opens an 8-channel port, and the work is per voice.
+
+**Looked at and left:** the console log (~16 lines a second in play); compiler flags (-O2 -mcpu=cell); the MFC lookup
+cache (under 1% of a thread); the trampoline's emutls (~3 transfers a job, merged lifts and direct calls); spirv-opt
+before xsc (1-3%); the per-draw program and render-state hashing (diffuse, needs write tracking).
+
+**Changed for hw23:**
+- **Job workers at priority -2** (rehost_xsdk.c f360_thread_place): the game's threads preempt them.
+- **Images 5 and 4 off the main thread** (cellSpurs.c `SPURS_JOB_ASYNC`, f360_defaults.h): a JOB or one-job list
+  of those binaries goes to the workers' queue and the walk goes on, as the PS3's SPUs take a chain's jobs (its
+  maxContention 5) while the PPU carries on; a SYNC/LWSYNC waits for them; lists go first on the workers. The game
+  learns of their work through its event flags, which cellSpursEventFlagWait polls. The loader's item copies (image
+  10) stay synchronous. PC: frames match, no flag wait blocked (work/run/ja23pc2).
+- **A flip completes when presented** (rehost_main.c `F360_FLIP_AT_PRESENT`), not at the next 16 ms tick; the
+  vblank count still ticks at 60 Hz for the game's pacing.
+- **Keep-alive presents after 100 ms**, from 50.
+- **SPU_JOBPROF** shows each image's binary, its transfers a job and its average by runner; SPURS_JC_TRACE takes
+  `<from>:<count>` and names each JOB's binary.
+
+**Checked:** PC frames (ja23pc2); the test host 240 s clean with 2 workers and the async jobs (hw23q2a, 4,121 flips,
+the most yet). **Staged:** XEX (SHA-1 8D3D1188...), with the profiling vulkan4xenon; patches 0003, 0006, 0010
+regenerated.
+
+## 2026-11-25: twenty-first hardware run (hw21): a worker beside the sound engine; shaders 3.5x shorter
+
+hw21 (A2F10619: 3 workers, no store clear, the DSP lifted, merged lifts, GPU pass times). work/hw21. The pictures are
+right (flip 1650). No interpreter handoff. Not faster: only ~1200 flips logged, the main thread in the jobs 56-72%.
+
+**The jobs:** image 9 0.15 -> 0.06 ms a job and image 4 0.73 -> 0.55 (no store clear), image 5 unchanged (2.4), but
+image 2 0.44 -> 12.6 ms, image 8 0.57 -> 9.8, image 7 0.17 -> 2.1: a time slice, not slower code. The SPU threads
+went to hardware threads 3-5 in turn, the job workers among them, and the sound engine's task (still ~97% of its
+thread; on the PC "spu job" 77% of a core, ~54,000 DMAs a second: real work, not a spin) shared a hardware thread with
+one worker. The walker waits for a list's last job.
+
+**The main thread's waits, by caller:** sc 141 from 0x36B720 (10-22%): `do usleep(300) while (fn_36AB48())` in the
+game's end-of-frame function 0x36B690, waiting for the last flip; sc 141 from 0x36B6B4 (1-10%): `while (count < n)
+usleep(300)` there, its vblank pacing; sc 92 from 0x2CBFC (2-10%), t11's semaphore.
+
+**GPU passes on the console** (flips 600-1200): the two two-colour 3D passes 30.2 ms (457 draws) and 20.8 ms (315
+draws), ~66 us a draw (two bands); a one-draw 1280x720 pass ~2.5 ms (draw-back and resolve), a 320x180 one 0.27 ms.
+The 48-key table filled with the loading screens' passes before the level's.
+
+**Why the passes are slow: the shaders.** The bundle's fragment programs ran 85-267 Xenos instructions where the RSX
+programs are ~10-40 (frag 0021: 37 RSX instructions, 8 fetches, 267 Xenos): nearly all `max rX, a, a` moves, zero
+initialisers copied twice, each swizzle its own move. work/make_pack_hw10.sh built the bundle without xost's
+optimiser; vulkan4xenon's tools/build_shaders.py has `--optimize` ("fewer instructions, the same results"; its own
+runtime compiles with it on). With it: 3,044 -> 865 instructions for the 28 programs, frag 0021 267 -> 57, 0026
+210 -> 46, 0007 185 -> 39. spirv-opt -O before xsc saved 1-3% (work/spvopt_test.sh): the moves are xsc's lowering.
+
+**Changed for hw22:**
+- **Bundle built with `--optimize`** (work/make_pack_hw22.sh; work/shaders/console_hw21 kept).
+- **Thread placement** (rehost_xsdk.c f360_thread_place): every SPU thread on hardware thread 5; the job list
+  workers a role of their own (F360_HW_JOB, cellSpurs.c jc_pool_worker) on 3 and 1; `SPURS_JOB_WORKERS=2`.
+- **The renderer's loop sleeps 1 ms, from 4** (rehost_main.c frame_clock): the flip the main thread waits on and the
+  labels are parsed sooner.
+- **GPU pass report**: 160 keys, the 24 busiest by total time.
+
+**Staged:** XEX (SHA-1 2AA12E06...), with the profiling vulkan4xenon; patches 0003, 0006, 0007 regenerated.
+
+## 2026-11-23: twentieth hardware run (hw20): 1.5x; the jobs, the sound engine's interpreter, GPU pass times
+
+hw20 played the training level with the depth clears held for the next pass. work/hw20.
+
+**Faster:** 600 flips in 92.7 s (154 ms a flip; hw19 229, hw17 196), with more drawn a flip (584 draws); the game's
+frames 6.1-7.4 a second (sc 92 count; hw19 ~4.4). vkQueueSubmit back to ~3.5 s a 600 flips, no replay waits for the
+GPU, no slot waits. The GPU: ~40.8 ms a present over ~15 presents a second (flips and keep-alives), 63% busy, ~98 ms
+a game frame. The captures show the outlines right.
+
+**Where the main thread's frame goes now:** cellSpursRunJobChain (the jobs, run on it) 52-66%, the semaphore t11
+posts 12-25%, usleep 10-25% (the caller wasn't recorded), its own code 7-10%. Jobs per 10 s: image 5 994 x 2.7 ms,
+image 4 1463 x 0.75, image 1 5153 x 0.17, images 7, 8, 9 and 2 the rest: ~5.5 s. The sound engine's task still works
+9.5-9.8 s of every 10 s on its SPU thread.
+
+**Changed for hw21:**
+- **SPU job lists on 3 workers** (f360_defaults.h `SPURS_JOB_WORKERS=3`, cellSpurs.c jc_run_list). The test host ran
+  240 s clean with 2 workers twice since hw15 and with 3 (hw21q3w, 3690 flips; hw21q3k with the next change, 3707),
+  verbose logging off, where hw12's runs had crashed.
+- **No local store clear per job** (spu_context_init_keep_ls, spurs_job.c): the SPURS job manager doesn't clear an
+  SPU's store between jobs, and clearing 256 KB was a fixed cost of each of ~10,600 jobs a 10 s. `SPU_JOB_CLEAR_LS=1`
+  restores it. PC: 600 flips in 19-21 s from 24-26 s (with 3 workers too); frames match.
+- **The sound engine's DSP lifted.** Its allocator (LS 0x14E20) and every DSP module of the table at LS 0x1AC60
+  (COMP 0x7D70, DLAY 0x8800, DPL2 0x8B88, LHPF 0x8D98, MIX 0x8E98, MONO 0x8EF8, MUX 0x8F78, PTCH 0x8FF0, VOLP 0x91F8,
+  REVB 0x93C8) are reached only through pointers the function finder can't follow, so every call ran in the SPU
+  interpreter: the saturated thread and the distorted sound. Lifted as extra entries (pc/CMakeLists.txt
+  `PS3RECOMP_SPU_EXTRA_FUNCS`, PS3RecompSPU.cmake passes them as `--extra-funcs`; work/spu_elf re-lifted, the other
+  image byte-identical, the registry unchanged). The handoff log now names each address once (spu_channels.c); the
+  first 8 handoffs, all the allocator, had hidden the rest. PC: no handoff left.
+- **Lifted with merged chunks** (`--merge-chunks`: tools/lift_spu_jobs.py by default, pc/CMakeLists.txt
+  `PS3RECOMP_SPU_MERGE_CHUNKS`): the function finder starts a "function" at every branch target, so every branch, each
+  loop's back edge among them, went back to the trampoline for a lookup and an indirect call (its pointer emutls on
+  xsdk). Merged, each run of chunks between call targets is one C function with gotos; every chunk stays registered.
+  PC: image 5 0.22 -> 0.20 ms, image 4 0.06 -> 0.05 (the PC's trampoline is cheap; the console's isn't). Lifted C 1.6
+  -> 2.6 MB for the jobs. ps3recomp's build_spu_workloads.py printed `extra entries` under `--merge-chunks` and failed
+  without them (KeyError); fixed (patch 0007). Unmerged lifts kept in work/spu_jobs_unmerged_hw20 and
+  work/spu_elf_unmerged_hw21.
+- **GPU time per pass** (rsx_vulkan_backend.c vk_gt_*, asynchronous submission only, `F360_GPU_PASS_TIMES=0` off):
+  a time stamp where each pass begins and before each submission, summed by place and shape, every 600 flips. PC
+  frame: 13 passes, the two-colour 3D passes (465 and 316 draws) most of it.
+- **Syscall time by caller** (rehost_glue.c `RH_SC_KEY`): the `[time]` lines name the guest caller of the three
+  costliest syscalls a thread, to tell the main thread's usleep loop and semaphore wait apart.
+
+**Checked:** PC frames match at each step (work/run/ls21pc, au21pc3, jp21merge, m21pc); the test host ran this tree
+240 s clean (hw21q3m: 3 workers, merged lifts, 3803 flips, no interpreter handoff). **Staged:** XEX (SHA-1
+A2F10619..., 10.3 MB with the merged lifts), with the profiling vulkan4xenon; patches 0005-0007 regenerated.
+
+**For 30 frames a second** (33 ms): hw20's frame was 154 ms, the main thread's jobs ~85 ms of it and the GPU ~98 ms
+a game frame. Next: the GPU pass times (is a pass's time its draw count?), the main thread's waits by caller, and
+the jobs' time with workers.
+
+## 2026-11-23: nineteenth hardware run (hw19): the overlap works, a depth clear ate it
+
+hw19 played the training level with the depth read on the GPU and asynchronous submission. work/hw19.
+
+**What worked:** every batch went out without a wait (600 a 600 flips, one a frame), no slot wait ever blocked (0.0 s),
+one depth conversion a frame, no depth read through guest memory. The captures (flips 1800, 2000) show the outlines
+on the katamari's objects, the Prince and the floor pieces as the PC draws them. Free memory stayed fine.
+
+**What ate the gain:** vkQueueSubmit went from 3.5 s to 59.5 s per 600 flips (137.6 s, ~229 ms a flip). vulkan4xenon's
+profile: "the replay's waits for the GPU ... for what a submission used", 36 ms a present, and command type 26
+(`COMMAND_CLEAR_DEPTH_IMAGE`, src/objects.h) 42.7 ms a present, once a present. A depth image made to be sampled takes
+`vkCmdClearDepthStencilImage` on the CPU at replay, every word of its memory, after the GPU is done with it
+(vulkan4xenon docs/SUPPORT.md, Images); hw18's depth wasn't sampled, so its clear was a value kept for the next pass.
+The game clears its depth once a frame, so each frame's submission blocked ~100 ms waiting out the batch in flight
+and filling 3.7 MB. Timeline: a ~100 ms submit, then ~108 ms waiting for the game's next frame. The main thread: SPU
+jobs ~39%, the semaphore t11 posts ~45%, usleep ~10%, its own code ~6%, ~4.5 game frames a second.
+
+**Fixed:** in Xenos mode every clear of a sampled depth image is held for the next pass with it, which clears it with
+vkCmdClearAttachments on the GPU (the path partial clears already took). A depth read while its clear is still held
+would see the old depth; that's logged once (`a depth read while its clear waits for a pass`), and the PC route never
+does it. PC frame at flip 5400 matches (work/run/hc19pc).
+
+**Still missing on the console:** fragment 60A4C1E1E434CCBF and vertex AC119471EF656525 again, plus vertex programs
+4F47B7E0334A1F17 and 6CA24995969EA5E5 (new in hw19); none in a PC cache.
+
+**Staged:** XEX (SHA-1 48663435...), with the profiling vulkan4xenon; patch 0007 regenerated; shader pack unchanged.
+
+## 2026-11-23: eighteenth hardware run (hw18): the renderer waits; depth read on the GPU, submissions overlap
+
+hw18 played the training level with the profiling vulkan4xenon. work/hw18.
+
+**Where a game frame (~175 ms) goes, from vulkan4xenon's timeline:** the renderer waited on fences for 53.5 + 27.8 +
+~3 ms (the frame's batch, a flush in its middle, the present's two submissions) and spent ~7 ms in vkQueueSubmit; the
+GPU was idle while the renderer parsed and recorded. The main thread waits ~half its frame for a label the renderer
+writes when it parses it, so it waited for those fence waits too. Keep-alive presents (every 50 ms without a flip)
+ran between flips: 1114 against 1568 flips.
+
+**The mid-frame flush was the game's depth read** (PC log, `depth read through guest memory`): once a frame the game
+samples its Z24S8 1280x720 zeta as a linear A8R8G8B8 texture with the zeta still bound (an outline pass). The Vulkan
+backend had no `depth_as_color`, so the engine flushed, waited, read the depth back and stored it to guest memory; on
+the console that readback is D32-only, so the read also found stale bytes.
+
+**Changed (patch 0007):**
+- `vk_eng_depth_as_color` (Xenos mode): the open pass ends, the depth goes to a sampled layout (vulkan4xenon resolves
+  it out of eDRAM at that barrier), and a pass draws its texels into an RGBA8 target: R = depth bits 15..8, G = 7..0,
+  B = 0, A = 23..16, in whole-vector float arithmetic (xost has no bitwise operations). In command order, no wait. One
+  target a depth, refilled; the engine keeps the handle when the same one comes back.
+- Depth targets are made sampled in Xenos mode and rest in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` (render passes, creation,
+  clears through `TRANSFER_DST`), since vulkan4xenon resolves a sampled depth at the end of every pass that leaves it
+  GENERAL, and 7 of a frame's 13 passes keep the zeta (work/run/mrt12pc).
+- **Asynchronous submission** (`F360_VK_ASYNC=0` turns it off): two batch slots (command buffer, fence, rings,
+  descriptor pool). The draw cap, a full ring and the present submit without waiting and switch slots, waiting only
+  for the slot's previous batch; anything that needs all work done (destroys, readbacks, the engine's own sync) waits
+  for both. The present draws the window's image in its own submission and doesn't wait; it is finished at the next
+  present, and a keep-alive is skipped while the GPU still has the last present. Rings for a whole frame (12+4+2+4 MB
+  a slot, 44 MB for both, where one slot took 20; hw18 had 98 MB free) and up to 1024 draws a batch: the index ring had
+  ended the batch at 547 of the tutorial's ~805 draws a frame (work/run/ring19pc).
+
+**Checked on the PC** (Xenos mode, same route): no depth read goes through guest memory (355 conversions per 600
+flips, one a frame); one submission a frame where there were three; the frame at flip 5400 matches the guest-memory
+path (work/run/dc19cap, dc19old, as19pc). The PC's pace is unchanged (its GPU is fast; the console is the test).
+The window present itself runs only on the console (PC runs have no Vulkan window).
+
+**Not yet:** the two programs hw17 and hw18 missed (fragment 60A4C1E1E434CCBF, vertex AC119471EF656525, ~165 s into
+play) are in no PC cache; the PC route doesn't reach them.
+
+**Staged:** XEX (SHA-1 73E64A15...), with the profiling vulkan4xenon; shader pack 28 programs (work/make_pack_hw19.sh,
++ the depth conversion's from work/shaders/xspirv6).
+
+## 2026-11-23: seventeenth hardware run (hw17): where the frame goes
+
+61321EB8: the training level froze while loading twice, at different points; the third load played for a few
+minutes. Only the third run's log survived (each boot overwrote f360.log and f360_watch.txt). work/hw17.
+
+**`[time]`, every 10 s in the level** (window shares):
+- t1, the main thread: inside cellSpursRunJobChain (the SPU jobs) 37-43%, in a blocking syscall 50-60%, its own
+  code 3-8%. Its syscall table had filled with boot-time calls, so the blocking one isn't named; the main thread posts
+  sc 94 (semaphore) once a frame (x51 per 10 s, with ~5 flips a second).
+- t11 waits on that semaphore once a frame (sc 92 x51) and then polls a GCM label with usleep (sc 141, 90% of its
+  time): the game's "GPU done" watcher. So about half the main thread's frame is waiting for the RSX side.
+- The sound engine (taskset 10071900) works 9.5-9.8 s of every 10 s: saturated (the distorted, repeating sound).
+- t7 sits in cellSpursQueuePopBody 94%, t10 (mixer) and t6 in event-queue waits, t0 (ATRAC decoder) in a cond wait.
+
+**The renderer** (flips 1200-1800, gameplay): 600 flips in 117.8 s (196 ms a frame), 275,401 draws (459 a frame) in
+7,034 passes (11.7) and 1,200 submissions (2); recording draws 3.9 s, submits and waits 52.5 s (87 ms a frame).
+vulkan4xenon replays the recorded commands into the GPU's ring at vkQueueSubmit, on the renderer thread, and every
+vk_submit_and_wait then waits for its fence: no CPU/GPU overlap, and the label the main thread waits on comes after.
+
+**For the next run:**
+- the backend's flips line splits every submission into vkQueueSubmit (vulkan4xenon's replay, CPU) and fence waits
+  (GPU); vulkan4xenon is linked as its V4X_PROFILE=1 build (build_console.sh `V4X_PROFILE=1`, build-profile/), which
+  logs the replay's stages, the GPU's time and its waits every 10 s;
+- the accounting tables hold 40 imports and 24 syscalls a thread;
+- the last run's log and watch file are kept as f360.prev.log and f360_watch.prev.txt (xsdk patch 0007 renames the
+  log in xsdk_log_open before creating it; f360_watch.c the watch file), so a freeze survives one reboot.
+
+**Staged:** XEX (SHA-1 15396DF8...), with the profiling vulkan4xenon; patches 0006 and 0007 regenerated.
+
+## 2026-11-23: sixteenth hardware run (hw16): the VMX SPU helpers on hardware
+
+The user's run of FDCC0322 into the tutorial level; game audio distorted and repeating, movie audio fine. Logs and
+captures in work/hw16 (hashes checked, then deleted from the USB).
+- Every host thread's stack is 16-aligned (the new `stack % 16 = 0` lines).
+- SPU jobs per `[jobprof]`: image 5 2.64 ms (hw14: 12.6), image 4 0.62 (5.1), image 1 0.16 (0.62), image 9 0.14:
+  3.1 s of every 10 s in jobs (hw14: 8.2). The level: 269 flips from 130 to 190 s, ~4.5 a second (hw14: ~2.2).
+  The renderer's flips 600-1200: 84.2 s (hw14: 103), submits and waits 19.3 s.
+- Threads (watch file): t1, the main thread, runs the job chains and also waits in cellSpursEventFlagWait (38,150
+  semaphore waits); t11 polls a GCM label with usleep (145,511 sleeps); t10 is the sound mixer.
+- The sound engine is a SPURS task (taskset 0x10071900, image 414828186) on a host thread of its own. Its rounds
+  between WAIT_SIGNALs were ~3 ms and ~130 ms in turn while booting (ran= lines); part of it runs in the SPU
+  interpreter (LS 0x14E30 isn't lifted: `[spu-smc] microstep ... handing to the interpreter`). The distorted,
+  repeating sound is that engine falling behind; not chased (the user's priority is the game's frame rate).
+- About half of each ~220 ms frame was unaccounted for. **Added for the next run:** `[time]` lines every 10 s
+  (rehost_main.c time_report): for each guest thread, the share of the window inside imports (the four costliest
+  NIDs with call counts) and syscalls (the two costliest), and the rest as game code; then each SPURS taskset's
+  work between waits. Timebase ticks counted at rh_hle_entry/rh_sc_entry (outermost calls), and at
+  spu_taskset_wait_signal (f360_task_ran).
+
+**Staged:** XEX (SHA-1 61321EB8...); patch 0006 regenerated.
+
+## 2026-11-23: fifteenth hardware run (hw15): illegal instruction on boot
+
+The 20:13 XEX (A3EACB87...) went back to the dashboard at the first SPU job (image 9, kfjob_00561F80): the fault
+handler logged C000001D (illegal instruction) at 0x824FCEA0, `vsumsws` in spu_vmx_gb. The Xenon's VMX lacks
+AltiVec's integer multiplies and sums -- the vmule/vmulo/vmsum/vsum forms, vmhaddshs, vmladduhm and the pixel packs:
+the list xsdk's tools/xenia_scan.py carries as the instructions Xenia never implemented because no 360 code uses
+them. The build had said so: xenia_scan rose from 561 to 716 flagged instructions; 650 were these, all in lifted
+SPU code and the SPU interpreter (spu_step). qemu's POWER9 has them, so the qemu tests could not see it.
+- mpy/mpyu/mpyh/mpyhh/mpyhhu/mpys/mpyi/mpyui/mpya/mpyhha/mpyhhau and fi's step * y: each 16 x 16 product is two
+  products by 8-bit halves (below 2^24, exact in single precision): vcfux/vcfsx, vmaddfp, vctuxs/vctsxs. gb is an OR
+  across the words, sumb byte-pair adds. spu_vmx_test.c: still bit-exact against the scalar forms.
+- tools/xsdk/build_console.sh now scans the console binary for that set and deletes f360.xex if any is there
+  (`xenon_vmx_check`). This build: none; xenia_scan 85 (ordinary instructions Xenia skips).
+
+**Staged:** XEX (SHA-1 FDCC0322...); patch 0006 regenerated.
+
+## 2026-11-22: fourteenth hardware run (hw14), and the SPU helpers in VMX
+
+The user's run of the 17:27 XEX (D6C9FBF0...): graphics accurate, menus fast, gameplay slow; movies skipped. Logs,
+captures and the console's shader_misses.txt in work/hw14 (hashes checked, then deleted from the USB; the misses
+file stays there). The boot log has the RSX patch at "9 location tests and 1 loader range tests" and 49 record forms.
+
+**Where a level's time goes** (beat lines 130-200 s: 154 flips in 70 s, ~2 a second): SPU jobs 8.2 s of every 10 s
+(`[jobprof]`, all on the main thread): image 5 (kfjob_00547200) ~32 a second at 12.6 ms, image 4 (00541900) ~49 at
+5.1 ms, image 1 (00538D80) ~188 at 0.62 ms. The renderer's submits and waits were 17.8 s of flips 600-1200 (103 s).
+
+**Why the jobs were slow.** spu_helpers.h has SSE/AVX2/NEON forms and plain C on PowerPC. A u128 is a union of
+arrays (8-byte aligned), so each lifted instruction moved its operands through the stack in 64-bit halves and read
+them back as words -- a load-hit-store (~40 cycles on Xenon) per lane -- and fa/fm/fma went lane by lane through
+the FPU (more load-hit-stores). Image 5's hot loop (func 0xC84, 25 SPU instructions) was 915 PowerPC instructions
+and 20 calls.
+
+**The VMX helpers** (runtime/spu/spu_helpers_vmx.h, patch 0006):
+- u128 gets a `__vector unsigned int _v` view on big-endian AltiVec hosts (ps3types.h `PS3_U128_VMX`): 16-byte
+  aligned, one lvx/stvx. On big endian the bytes are already in SPU order, so ~110 helpers are 1-6 VMX instructions
+  (shufb = vperm + the 0x80/0xC0/0xE0 selectors; cg/bg = vaddcuw/vsubcuw; variable byte shifts stay in vector
+  registers; fi/frest/frsqest are bit-field work with vperm tables). Each is spu_vmx_<name>, the lifted code's names
+  are redirected by macro; clz, the int/float conversions and double precision keep the scalar forms.
+- The local store is also an array of vectors inside the context (spu_context.h `ls_vec`): through the ctx->ls
+  pointer every LS store "may alias" ctx->gpr[], and GCC reloaded each register it had just written
+  (work/vmx/exp2.c vs exp3.c). Only a raw SPU repoints ctx->ls (spu_raw.c now warns); this game makes none. The LS
+  debug probes (SPU_LS_LOWREAD and friends) are not in the VMX accessors.
+- Floats: fa/fs/fm exact (the NEON method: one error term says whether round-to-nearest went away from zero; lanes it
+  can't vouch for -- extended range, overflow, tiny terms -- take the scalar exact path). fma/fms/fnms are vmaddfp,
+  rounded to nearest: the SPU truncates, so ~23% of fused results are one step larger in magnitude (VMX has no double
+  precision to do it exactly). The PC stays exact.
+- Heap contexts are 16-byte aligned (spu_context_alloc; xsdk's malloc gives 8). Host thread stacks are 16-aligned on
+  the console (the renderer's and xsdk's shader compiler's vector spills have worked on hardware); the thread
+  placement log now prints each thread's stack % 16.
+- work/vmx/spu_vmx_test.c (qemu, `-mcpu=cell`): every op against the scalar forms, 8.47 million checks with VMX
+  denormals kept and flushed: all bit-exact except the fma family's designed one-step difference.
+- The hot loop is now vector code (1,483 instructions with the cold fix-ups; no per-lane GPR traffic). GCC hoists
+  the loop-invariant shufb masks and spills a few vectors: register pressure is the next thing to look at.
+- The qemu host builds with `-mcpu=cell` now (console/CMakeLists.txt), so it runs the same VMX paths: hw15q1 ran
+  240 s into the level, exit 0, 2,543 flips (the scalar build's hw14q1: 1,935); jobs on qemu image 5 2.4 ms, image 4
+  0.63, image 1 0.12.
+
+**Not done:** the trampoline's thread-local write per lifted cross-function branch (an emutls call on xsdk; GCC has
+no musttail, so every branch out of a function goes through the drain loop); the JOBLIST worker pool (still off: the
+qemu crash with verbose logging off, hw12q6/q7, died before its time limit); the renderer's waits; one fragment
+program missing from the shader pack (shader_misses.txt, 60A4C1E1E434CCBF: draws nothing).
+
+**Staged:** XEX 20:13 (SHA-1 A3EACB87...); EBOOT.elf, rehost.bin and disc unchanged. Patches 0006 (+spurs_policy.c,
++spu_helpers_vmx.h) and 0009 regenerated; all ten reverse-apply.
+
+## 2026-11-22: thirteenth hardware run (hw13): the game's own VRAM test sent textures and vertex arrays to main memory
+
+The user's run of the 14:03 XEX (26472490...). Logs, watch file and 15 captures in work/hw13 (hashes checked, then
+deleted from the USB).
+
+**vulkan4xenon is right.** The boot card's DXT check passed at all three sizes: every block read back as written and
+every texel sampled right (525,312 of 525,312 at 864x608), none matching the byte-swapped decode.
+
+**The textures were wrong in guest memory.** `[texhash]` against the PC's (tex12pc), per offset, format and size:
+65 of the 68 file textures that differ were bound on the console as **main** memory (format word location 2) where
+the PC binds the same offsets as local; 2 match, 1 is a render target. Many were all zero. The game picks the
+location itself, beside each cellGcmAddressToOffset call: `cmplw addr,0xBFFFFFFF; bgt` = local (0x370B74, 0x4A6E78
+and seven more in its texture and vertex-array binders; work/besweep/a2o*.sh). RSX local memory is at 0xC0000000 on
+the PS3 and the PC, and at 0x20000000 on the console (vm.h: the title's 4 KB space ends at 0x2FFF0000), so on the
+console every texture and vertex array went to the RSX as main memory at its local offset, and the renderer read
+whatever IO-mapped main memory sat there: the garbled and blank textures, and most likely the black ground and the
+missing Prince (vertex arrays). The file loader asks the same question another way (0x1A91E0:
+`dst + 0x40000000 <= 0x0FFFFFFF`) to inflate a local-memory destination into a buffer and copy it over (the PC's
+write watch: inflate 0x3ED4E8 into 0x11F22470, then memcpy 0x43BBF4 into 0xC3480000); the console took the direct
+path. qemu never showed it: the linux64 host keeps local memory at 0xC0000000.
+- Fix (rehost_xsdk.c `rh_platform_patch`): the 9 `lis rA,0xBFFF` (+ `ori rA,rA,0xFFFF`) become 0x1FFF (everything the
+  guest has below 0x20000000 is main memory, stacks and the HLE window), and the loader's `addis +0x4000` becomes
+  -0x2000. Checked offline over the EBOOT (work/besweep/scan_rsx.sh): exactly those 9 and 1; the 0xBFFFFFE4 at
+  0x415A18 is left. Nothing else tests 0xC0000000 (no `lis 0xC000`, no top-nibble test, no such constant in the
+  lifted SPU jobs); 0x15EDB4's `xoris 0xC000` is a magic number. The boot logs the counts (9 and 1 expected).
+- The platform scan now stops at the end of .text: over the whole segment it took 6,579 data words for record forms
+  (hw13 logged 6,628; 49 are real). Harmless (the game reads its data at its own addresses, never in the pool) but
+  106 KB of trampolines.
+
+**Movies: 3 frames a second.** GetFrame decoded every frame due since its last call on the game's thread, then
+converted the newest: 16.6 ms a decode, 13.2 ms a conversion, ~170 ms a call, so the game drew 3 frames a second and
+each call had ~9 frames to catch up on (48 calls in 15.4 s, 453 decoded). Now one host thread per player decodes
+against the movie's clock (cellSail.c `sail_decoder`, hardware thread 5 on the console) and converts a frame once it
+has caught up (frames it is behind on are dropped unconverted, at least every 4th converted) into one of two host
+pictures; GetFrame copies the newest into the game's next frame buffer. `F360_SAIL_SYNC=1` keeps the old way. PC
+(mov13pc2, OPENING to the end): 1,888 calls in 61.4 s, 1,841 decoded, 1,822 converted, 1,711 shown; decode 1.9 ms,
+convert 1.5 ms, copy 0.2 ms. On the console decode + convert is ~30 ms of the 33 ms frame: about one hardware thread.
+
+**Renderer:** the title's flips 600-1200 took 34.4 s, 10.3 s of it in submits and waits.
+
+qemu (hw14q1): lvlx 353 sites (the whole-segment scan had 356: 3 data words); both movies ran on the decoder thread.
+hw14q1 (240 s, verbose) and hw14q2 (330 s, with a core) ran to their time limits (1,935 and 2,566 flips) and then
+"crashed" with exit 139: the watchdog's end-of-run memory report (rehost_main.c `report_memory_use`) faulting on the
+0xC0000000 region, while the main thread sat in an SPU job (image 5, spu_shufb), which is what the core's current
+thread showed. The scan now skips pages it can't read (a pipe write gets EFAULT): hw14q3 exits 0 with every region
+reported. Before calling a qemu 139 a crash, look for `[rehost] time limit` in its log.
+
+**Staged:** XEX 17:27 (SHA-1 D6C9FBF0...); EBOOT.elf, rehost.bin and disc unchanged. ps3recomp patches 0006 (the
+F360_WATCH_EA probes in spu_dma.h, ppu_fs.cpp), 0008 (movie thread) and 0010 (sys_fs.c probe) regenerated; all ten
+reverse-apply.
+
+## 2026-11-22: twelfth hardware run (hw12): DXT noise, SPU jobs 40-90x slower than the PC, the level's frame mapped
+
+The user's run of the 12:31 XEX (DC6F2C04...): textures badly corrupted, the colour bars still showing at start-up,
+the playfield reached but extremely slow, the ground black and the Prince missing; the katamari showed after a while
+and could be rolled; left through the guide. Logs, watch file and 21 captures in work/hw12 (hashes checked, then
+deleted from the USB).
+
+**What the log showed**
+- Memory on first touch now works: the self-test passed (read F360F360 FC6FFC6F), ~307 MB left to first touch, the
+  level kept ~100 MB free; no allocation failed. `DXT textures: on`.
+- Level: ~1,600 draws a second (250 in hw11) in ~10 passes and ~2 submissions a frame, at ~2 frames a second.
+- The captures: every DXT texture is per-texel colour noise in the texture's own palette (the loading flower, the
+  spinner, the Prince's face); flat-coloured parts and uncompressed art (fonts, sprites) are right.
+- `[jobprof]` in the level: SPU jobs took 8.2 s of every 10 s (~410 ms of each ~500 ms frame), all on the main
+  thread (SPURS_JC_SYNC).
+
+**The textures: not the game's data.** `F360_TEX_LOG=2` (rsx_texture_layout.c `rsx_texture_hash_log`) hashes each
+texture's guest bytes and decode once. The PC's draw engine and the big-endian test host (qemu; a backend that only
+takes texture binds, `rsx_texlog_backend_install`) agree on all 100 textures both saw (hw12q1 vs tex12pc; only a
+1280x720 render target differed), DXT1/3/5 included. vulkan4xenon's own DXT test is 8x8 (one tile); the game's are
+up to 976x608 and mostly not powers of two. Its code (transfer.c `upload_blocks`, xsdk texture.c's whole-tile VMX
+path, xsdk_tiled_2d from Xenia) reads right. So the next run settles it: the boot card now also runs a **DXT check**
+(rsx_vulkan_backend.c `vk_dxt_check`): DXT3 at 864x608, 120x120 and 64x64 through the game's own texture path,
+batched, its blocks read back (vulkan4xenon uploads whole tiles by one routine and reads blocks back by another) and
+the texture drawn 1:1 by the present's pass and compared texel by texel, also against the decode with each 16-bit
+word's bytes swapped. PC (with F360_VK_PRESENT_TEST): every block and every texel right at all three sizes. The
+console also logs `[texhash]` lines, to compare with the PC's.
+
+**The bars:** still checked and read back, then the target is cleared to black before any present.
+
+**The slowness: SPU jobs.** PC per job (job12pc, SPU_JOBPROF): image 1 0.02 ms, 4 0.06, 5 0.22; console: 0.82, 5.5,
+13.3: 40-90x. Causes found so far:
+- spu_helpers.h has SSE4.1/AVX2/NEON paths for the vector and float ops, and plain scalar per-lane code on PowerPC
+  (no __ALTIVEC__ path, though the console builds with -mcpu=cell). A VMX path for the hot helpers is the deep fix.
+- Every SPU_THREAD_LOCAL (g_spu_trampoline_fn and others, read on each cross-function transfer) is emutls on xsdk.
+- Each job moved ~1 MB: a 256 KB calloc'd store, a 256 KB stack context zeroed by spu_context_init, a copy between
+  them and a 256 KB copy out afterwards. Small jobs (image 1: 110 a frame) were mostly this. Now (spurs_job.c) the
+  working set is built straight in the stack context's store, and the copy out happens only once a title has polled
+  the store (sys_spu_thread_read_LS): one 256 KB clear a job instead of four 256 KB passes. A context kept per thread
+  on the heap was tried first and dropped while chasing the qemu crash below.
+- **JOBLIST jobs in parallel** (cellSpurs.c `jc_run_list`, `SPURS_JOB_WORKERS=n`): a list's jobs on n workers and
+  the walking thread, the walk going on once all have finished; each worker its own SPU number. The level's chains run
+  65,970 jobs in lists to 8,530 single JOB commands (jctr12, SPURS_JC_TRACE), the per-frame lists of 13. PC with 3
+  workers: frames 300-1200 match, the level plays. Built, and **off** on the console (SPURS_JOB_WORKERS=0 in
+  f360_defaults.h): qemu with 2 workers crashed (exit 139, in job image 4, kfjob_00541900 func 0x1428, a store to
+  the main thread's stack) in 2 of 3 runs. The same
+  crash shows with no workers and every SPURS change of this round reverted, once verbose logging is off (hw12q7,
+  ~150 s; cores read with gdb-multiarch after `ulimit -c unlimited` and `F360_NO_FAULT_HANDLER=1`), and never in
+  serial runs with verbose logging (hw12q1 360 s, hw10q5 300 s). So it predates this round and depends on timing;
+  the console didn't hit it in hw12 (214 s, 100 s in the level). It is the next thing to find, then the pool goes on.
+- Renderer timing: the every-600-flips line now adds the time recording draws, in submits and waits, and in texture
+  uploads. PC level: 1.0 s, 1.1 s and 0.1 s per 21 s.
+
+**The level's frame, mapped on the PC** (`F360_PASS_LOG=<flip>`, `F360_SURF_DUMP=<flip>`): clear 62 and depth 63; the
+3D scene into 62 and 64 at once (two 720p colours + 720p depth, 468 draws, nearly all writing both); three 640x360
+blur passes; 62; 62+64 again (316 draws); the outline pass into 112 with its own 720p depth (13): white with black
+edges, hw11's "white screens with outlines"; 64; a 320x180 pass; the UI into 64; the composite into the display
+buffer. On vulkan4xenon the two-colour passes are past eDRAM and drawn in bands, but it keeps their depth whole at the
+top of eDRAM (SUPPORT.md, tiled passes), so the later 3D pass finds it. The outline pass's own depth evicts it, and
+the next pass (one draw into 64) is what loads it lost: hw12's one "depth attachment was loaded after eDRAM lost it".
+So the black ground and the missing Prince aren't explained by depth: the next run's captures cover the level
+(F360_CAPTURE to flip 2600).
+
+**Movies:** the decode timing line now also prints when a movie is stopped (hw12's were skipped before its first).
+
+**Staged:** XEX 14:03 (SHA-1 26472490...); EBOOT.elf, rehost.bin and disc unchanged. ps3recomp patches 0001, 0003,
+0006, 0007, 0008 and 0009 regenerated (rsx_texture_layout.h joins 0009); all ten reverse-apply and every changed file
+is in one. PC (fin12pc, Xenos mode, batching): frames 300-1200 match pdtest3, the level plays, the DXT check right at
+all three sizes. Next run: the `DXT check` lines (vulkan4xenon or the data), the `[texhash]` lines against tex12pc's,
+no bars on screen, the level captures (black ground, the Prince), the renderer timing and `[jobprof]` lines.
+
+## 2026-11-22: eleventh hardware run (hw11): the first picture; pink textures, out of memory, a draw at a time
+
+The user's run of the 22:54 XEX (CEBD5233...): the colour bars showed, then the game drew for the first time. The
+movies played with the right colours but slowly; menus and the loading screen were white with solid pink shapes; the
+tutorial's playfield wasn't visible and it ran extremely slowly, so the user left through the guide. Logs, watch file
+and 21 captures in work/hw11 (hashes checked, then deleted from the USB).
+
+**What the log showed**
+- Boot card: both read-backs 8 of 8, and the bars on screen: the path to the display works. The game's first flip at
+  5 s, its first draws at 27 s; every draw that reached the backend was drawn (no refusals, no vulkan4xenon "not
+  supported" lines). Shader pack: no misses.
+- 32-bit mode: the 49 record forms and the carry site (0x457C78) patched.
+- `memory on first touch: self-test FAILED (1 demand commit)`, so everything was committed up front again.
+- In the tutorial (from 108 s) memory ran out: free 1 MB, 52 `MmAllocatePhysicalMemoryEx(3801088 bytes) failed`,
+  49 `vkAllocateMemory(image) failed`, 50 `sbrk ... 0xC0000017`.
+- Speed: ~250 draws a second in the tutorial at 0.3 flips a second (~800 draws a frame, ~4 ms a draw); movies at
+  14-17 flips a second with 4 draws a flip.
+
+**The pink: every DXT texture was refused.** The magenta is the backend's 1x1 "nothing bound" image. vulkan4xenon
+leaves `textureCompressionBC` false, as the feature also promises BC4 to BC7, and gives BC1 to BC3 their sampled
+format features instead (its physical_device.c, SUPPORT.md's format table). The backend created a DXT texture only with
+the feature, so on the console every DXT texture (the title's logo and copyright line, the loading flower, most of the
+game) sampled magenta; the PC's GPU has the feature. Now `bc_ok` also comes from BC1/BC2/BC3's
+`VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, and init logs `DXT textures: on`. The replay transcripts' 14 BC2 uploads hash the
+same on x86-64 and ppc64 (bytes), so the data handed to vulkan4xenon is right on the console.
+
+**Out of memory: a wrong constant in the self-test.** It stored 0xF360F360 XOR 0x0F0F0F0F and compared with 0xFF6FFF6F;
+the XOR is 0xFC6FFC6F. The fault handler had committed the page on hardware and both stores landed (1 demand commit),
+so memory on first touch works, but the failed check committed the game's 186 MB heap and the 110 MB of RSX spans whole
+(free 81 MB at 3 s, 41 MB by 13 s). Fixed in rehost_xsdk.c; the beat line's "reserved to first touch" shows it.
+
+**The speed: a render pass, a submission and a wait for every draw.** vulkan4xenon resolves a pass's colour out of
+eDRAM at each pass's end, and every engine draw was its own pass and its own submit-and-wait (xsdk's fence wait looks
+between 1 ms sleeps). Now, on the console (`VK_DRAW_BATCH=1` in f360_defaults.h):
+- Batching (VK_DRAW_BATCH): up to 512 draws a submission, from rings of 8+2+2+8 MB in Xenos mode (64+16+32+64 MB
+  elsewhere, most of the console's free memory). Uniform slices stay 256-aligned, which vulkan4xenon loads straight.
+- **One render pass across draws** (rsx_vulkan_backend.c `s_ep`, `vk_eng_pass_close`): a batched draw whose render pass
+  and framebuffer are the open pass's records into it, without the barriers; anything else recorded into the batch
+  (a clear, an upload, a snapshot, a texture's layout barrier), the flush, and every fresh command buffer end it.
+- A new texture's layout barrier joins the batch instead of a submission and wait of its own.
+- The beat line adds `N passes, M submits`; the backend logs `flips N: the last 600 drew D draws in P batched passes
+  and S submissions`. "last skip" no longer keeps the "buffers or descriptors" label after a draw that was drawn.
+- PC check (sw3pc2, Xenos mode, batching, vk1's pad script, 90 s): frames 300-1200 match pdtest3 byte for byte, and
+  the later frames (title, loading, RoboKing, the first level, pause menu) draw correctly by eye.
+
+**Slow loading:** the SPU task on taskset 0x10071900 ran 740-1000 ms a round during the load (0-16 ms on the PC), but
+it waits on a queue the game fills once a frame: its rounds are the frame time. The game loads a little a frame, so
+the load followed the frame rate.
+
+**Movies:** cellSail decodes against the clock and shows the newest frame, so a slow decoder makes the picture choppy
+rather than slow. GetFrame now logs `[cellSail] video: N calls in T s, D decoded, S shown; decode X ms a frame,
+convert Y ms` every 300 calls and at the end: on the next run it says whether pl_mpeg keeps up at 960x544 on Xenon.
+
+**Staged:** XEX 12:31 (SHA-1 DC6F2C04...; the self-test now logs the two words it read); EBOOT.elf, rehost.bin and
+disc unchanged. ps3recomp patches 0007 and 0008
+regenerated; all ten reverse-apply and every changed file is in one. linux64 builds; qemu not rerun (the renderer,
+rehost_xsdk.c and the defaults are console-only; cellSail gained timing lines). Next run: the title's logo and the
+loading flower in colour, `DXT textures: on`, the self-test passing with ~300 MB reserved to first touch, the beat
+line's passes and submits, the frame rate in the tutorial, and the movie's `video:` lines.
+
+## 2026-11-21: a second sweep: why the screen has stayed black, and traps only the console has
+
+The user asked for another sweep of xSDK and ps3recomp traps not yet considered, above all why every run has been
+black while the audio played. Nothing has ever reached the console's screen: each run lost the picture at another
+layer (the renderer's set-up hw01-02, the swapchain blit vulkan4xenon refuses hw03, the vblanks hw05, every draw
+dropped by the `vm_base` check hw08, every vertex program read byte-swapped hw10, so every draw fell back to built-in
+programs the shader pack lacks). In hw10 no draw reached vulkan4xenon at all.
+
+**The picture, step by step**
+- **The shader pack, end to end** (work/besweep/pack_check.sh, rsx_replay.c `-DPACK_CHECK`): each pipeline of the
+  8-window capture rewritten for Xenos as the console's backend does, then looked up in the console's pack by its key:
+  all 14 pipelines (28 programs) are in the pack, on x86-64 and on ppc64. With hw10's fix the game's own programs come
+  through and the pack holds them.
+- **Colour bars at start-up** (`F360_BOOT_CARD`, on in the console's defaults; rsx_vulkan_backend.c
+  `rsx_vulkan_backend_boot_card`, called by init): the target the presents sample takes eight colour bars over a grey
+  ramp before the game starts, and the keep-alive presents show them until the game's first flip (about 5 s in hw10).
+  Two read-backs log which steps work (`boot card:` lines): the target after the upload, and the present's own pass
+  drawn into an image of the swapchain's format, each bar's centre checked. PC (Xenos mode, `F360_VK_PRESENT_TEST`):
+  8 of 8 in both. On the console: bars on the screen prove the present; both read-backs right and a black screen would
+  put the loss after the drawn present (the swapchain's image to the display).
+- **Draw counts in the beat line:** the draws that reached the Vulkan backend, those recorded for vulkan4xenon, and why
+  the last one that wasn't stopped (no pipeline, vkCreateGraphicsPipelines, framebuffer, depth, ...).
+- **A refusal found:** draws with no zeta of their target's size take a scratch depth, which was reused at any larger
+  size; vulkan4xenon refuses a depth attachment of another size than the framebuffer (its render_pass.c,
+  `subpass_images`), so every draw into a smaller target after a bigger one would have been lost. The PC run draws a
+  320x180 target that way. Xenos mode now keeps a scratch depth per size (four).
+- **Checked against vulkan4xenon's 75 refusal messages:** samplers (transparent-black border, no comparison,
+  anisotropy, bias or mirror-clamp), copies (staging offsets 0), the set layout (two uniform blocks and 16 combined
+  samplers, fragment only; the game samples no vertex textures), strides (256 bytes at most), topologies, dynamic state
+  (depth bounds off), staging memory (type 1, cached and coherent). Each refusal is logged as `vulkan4xenon: not
+  supported:`.
+- **Batching** (`VK_DRAW_BATCH`) stays off: every draw is its own submission and wait, slow on the console once draws
+  work. PC sw2pc4b (Xenos mode, `VK_DRAW_BATCH=1`, 90 s): up to 512 draws a submission, the captures at flips 150
+  and 400 identical to the unbatched run's and the same at 800 (later frames drift with timing, as runs do). The next
+  step once the console shows draws; untested on vulkan4xenon, so not in this run.
+
+**32-bit mode, all of it** (qemu-ppc64 runs the re-hosted code in 64-bit mode; only the console runs it in 32)
+- Record forms: work/besweep/record_forms.py over the whole .text: the game has 49 integer record forms (37 `subf.`, 12
+  `addic.`), the ones patched since 11-18, and no others.
+- Carries (taken from bit 32 in 32-bit mode): 662 producers (461 `subfic`, 185 `addze`, 15 `addic`, 1 `subfe`);
+  work/besweep/carry_sites.py finds one whose carry is read: `addic r9,r0,-1; subfe r0,r9,r0` at 0x457C78, the
+  64-bit `!=` of the game's script interpreter (its neighbours are `sld`/`srd`/`srad`/`cmpd` cases). On the console it
+  compared the low words alone. `rh_platform_patch` now branches its `subfe` to `cntlzd; srdi 6; xori 1` (encodings
+  checked against the assembler, the sequence run on qemu); the matcher finds exactly that site (carry_match.py). The
+  rest are shift arithmetic, or `srawi`/`sradi` + `addze` division, whose carry is the same in both modes.
+- No `dcbz` (the Cell zeroes 128 bytes, Xenon 32) and no timebase reads (79.8 against 49.875 MHz): the game times
+  through syscalls.
+
+**Memory on first touch and the kernel:** the kernel's own write into a reserved, uncommitted page fails the call
+instead of faulting into `demand_commit`. Last round committed cellFs's and sys_fs's buffers, but left every other
+fread into guest memory exposed: cellSail's movie headers, save data, fonts, game data, the image decoders. xsdk patch
+0006 (src/file.c) calls a weak `xsdk_file_buffer_hook` with each read's and write's buffer, and rehost_xsdk.c's touches
+a byte a page in the guest window (a read: a write-back could undo another thread's store). qemu and the PC can't show
+this class: their memory is committed.
+
+**Checks:** PC sw2pc1 and sw2pc3 (90 s, Xenos mode): the bars uploaded and read back 8 of 8, the same 32 pipeline
+lines and captures as before, the 320x180 scratch-depth line. PC sw2pc2 (`F360_VK_PRESENT_TEST`): the drawn present 8
+of 8. qemu not rerun: nothing this round changes the linux64 build's behaviour (the backend, rehost_xsdk.c and the
+console defaults are console-only); linux64 builds.
+
+**Staged:** XEX 22:54 (SHA-1 CEBD5233...), replacing last round's unrun 162DB7F1; EBOOT.elf, rehost.bin and disc
+unchanged. ps3recomp patch 0007 regenerated (rsx_vulkan_backend.h joins it); all ten reverse-apply and every changed
+file is in one. xsdk patch 0006 new. On the run: watch the screen in the first seconds for the bars; copy f360.log,
+f360_watch.txt, the captures and shader_misses.txt.
+
+## 2026-11-21: the sweep before the next console run (byte order, memory, threads, platform, runner, timing, ATRAC)
+
+The user asked for a sweep of every class of problem met so far, before the next hardware run, and for ATRAC
+streaming. What was checked, what was found, and what each finding changed:
+
+**Byte order**
+- **ps3recomp's own tests on both byte orders** (work/besweep/extract.py pulls the 36 portable C tests out of the Linux
+  CI; run.sh builds each for x86-64 and ppc64 and runs the second under qemu). 32 behaved the same. The rest:
+  - test_texture_layout and test_rsx_draw_engine wrote their expectations little-endian (host-order texel values, and
+    vertex program words packed as bytes for the old `rd_le`): made byte-order neutral (rsx_test_programs.h,
+    test_texture_layout.c). Both now pass on ppc64.
+  - **test_win32_compat found a real bug:** win32_compat.h's `LARGE_INTEGER`/`ULARGE_INTEGER` put `LowPart` first on
+    every host, so on a big-endian one it overlaid `QuadPart`'s high half: cellSaveData's file list reported each
+    file's size << 32. Fixed (halves in memory order). Its other 8 are Linux-on-ppc64 thread-context and module-name
+    features the console stubs.
+  - test_spu_helpers writes `_u8[SPU_W(i)]` directly; the runtime routes every byte index through `SPU_B8` on a
+    big-endian host. A test convention; the lifted SPU code is proven on qemu by the game.
+- **The renderer on the game's own data** (work/besweep/rsx_replay.c, libs/video/rsx_replay_capture.h):
+  `RSX_REPLAY_CAPTURE=<file>` records every input the draw engine takes on the PC (methods, display buffers, flips, tiles,
+  2D-transfer coherence) and, inside `RSX_REPLAY_FLIPS` windows, the guest bytes behind each memory read, each content
+  once. rsx_replay drives the engine with it against a recording backend that writes values, not bytes. A capture over
+  8 windows of a 150 s run (823 MB, work/besweep/cap2.bin): 68 M methods, 7,375 draws, 14 pipelines, 17 uploads, every
+  read inside the windows served. **x86-64 and ppc64 transcripts identical.** With hw10's old vertex-program read on
+  ppc64, 34,979 lines differ: the replay would have found hw10's black screen on the PC.
+- **The ATRAC3plus decoder** (third_party/at3_standalone) had FFmpeg's big-endian branch cut from intreadwrite.h:
+  `AV_RB32` was a native read plus a swap, so its bit reader read every word swapped on a big-endian host
+  (compat.h's `av_be2ne32` too). Fixed. work/besweep/at3_test.cpp decodes a game track (BGM.nub offset 0x18C4B0, the
+  first stream's 2,345,128 bytes) on x86-64 and ppc64: 2,290 frames, 0 bad, the same sample hash.
+
+**Memory layout**
+- `vm_base` checks swept again over everything the console builds: hw08's sweep had missed runtime/ppu. cellFs's
+  `fs_prefault` returned at once on the re-host, and `_sys_spu_image_import` too (unused). Fixed.
+- **Memory on first touch:** the title had ~43 MB free before drawing anything; the game's 186 MB heap and 110 MB of
+  RSX spans were committed whole, while qemu runs see ~87 MB of main memory ever written. Now `sys_memory_allocate`
+  leaves big ranges reserved (vm.h `vm_commit_lazy`, no zeroing memset) and the fault handler commits each 64 KB where
+  code first touches it; freed ranges are decommitted. The RSX spans are lazy too. That path had never fired on
+  hardware, so `rh_memory_init` tests it first on a page of its own and otherwise commits everything as before (the
+  log says which). Stacks and buffers the kernel reads or writes stay committed: cellFs and sys_fs reads and writes
+  prefault their buffers. The beat lines show the MB left to first touch and the demand-commit count.
+
+**Thread rules**
+- The SPURS policy-module workers and kernel threads (CreateThread from the main thread) sat on hardware thread 0 with
+  the game's main thread: now placed on 3-5 first thing (before any SPU run's setjmp).
+- hw10's r13 rule checked for every setjmp in the XEX: the SPU runs' setjmps are on threads that never move.
+
+**Console platform**
+- The fault handler passed on any fault below 0x82000000 (hw10's change): a call through a null pointer faults at
+  address 0 and was taken for the kernel's. Now only 0x80000000-0x81FFFFFF (kernel, XAM) is passed on.
+- vulkan4xenon, against its source: all 92 Vulkan commands the backend calls exist; every image format it creates is
+  in V4X's table; write-combined writes are memcpy (byte/aligned-word stores) or 64-bit stores at 16/256-aligned
+  offsets; depth bounds stay off (V4X reports none); blending into a format V4X can't blend is turned off, not
+  refused. Fixed: the vtable path's depth-only clear (V4X refuses one aspect alone and fails the whole command buffer),
+  and a target over a larger zeta now draws with a scratch depth of its size in Xenos mode (V4X refuses a depth
+  attachment of another size; the draw was lost). Depth readback and snapshots are D32-only and return 0 on D24S8.
+- No game file is over 2 GB (the largest, kdp_ps3_os.DAT, is 717 MB); the game opens 5 files in 145 s.
+- The shader pack, rebuilt from xspirv4 and this round's 240 s PC cache (xspirv5): still 27 programs, as the PC
+  compiled none new from boot to the first level.
+
+**Missing runner behaviour**
+- **The console dropped every syscall result but r3** (rehost_glue.c `rh_sc_entry`): lv2 returns
+  sys_event_queue_receive's whole event in r4-r7, and the game reads them straight after its sc. Every event loop on
+  the console read stale registers. Found when the real ATRAC decoder went in: the sound engine's decoder server
+  (0x412D78) dispatched a zero "handle" that matched an empty slot and called a null callback (qemu exit 139, caught
+  under gdb). Now r3-r10 come back (both platforms' trampolines reload r3-r11 from the save area).
+- Imports: the PC's `lv2_syscall` switch cases (352, 330, 337, 403/988) are all in the shared table too; no import
+  handler returns anything past r4/f1.
+
+**Timing**
+- `PS3_PRIO_START=1` (f360_defaults.h, every build): a thread created at a higher priority runs until it blocks, as on
+  lv2. Each sound stream's thread (prio 900) makes its decoder thread (prio 0) and polls its handle; the PC run shows no
+  creator ever waited the 200 ms limit.
+- `PS3_HLE_ERRTRACE=<n>` (ppu_hle.cpp, off by default): every import that returns a negative s32, with its thread. On
+  the PC an s32 comes back zero-extended in the 64-bit register, so a guest compare on the whole register reads an
+  error as success; the console and qemu sign-extend, as a PS3 does. This is how the sound streams' restarts were found.
+
+**ATRAC streaming** (cellAtrac.c, patch 0010)
+- The game streams every music and voice track (176,400 of ~2 MB handed over, then the rest), with the seven
+  streaming imports all unresolved. Now implemented: GetStreamDataInfo/AddStreamData/GetVacantSize over the title's
+  ring, a host image of the file the frames decode from (so the ring's wrap and loops need nothing special),
+  -2/-3 "all stream data on memory" once the file is in, no trailer second buffer needed, GetInternalErrorInfo.
+- **The console and qemu restarted every stream** (hw08's "tiny distorted sound effects with pauses"; ~600 starts in
+  hw10's 145 s, 1,012 in a 300 s qemu run): their build linked ps3recomp's decoder stub, which fails every open, so
+  cellAtracCreateDecoderExt failed and the game started again. The console now links the real decoder (as the PC).
+- **Checked:** PC 240 s: the title track streamed 4 adds, 296 frames, 0 bad; the level track looped to the end of
+  the run; the mix measures as music (spectral flatness 0.006-0.05, peaks ~0.3, from 30 s on).
+  qemu (hw10q5, 300 s, big-endian): 2,568 flips (hw08q: 2,385), no fault, 2 streams instead of 1,012 starts, the title
+  track 3 adds, 25 frames, 0 bad (stopped by the pad script's skip, as on the PC), the level track playing at the end.
+  PC with PS3_PRIO_START (hw10pc2, 150 s): boots into the level, 346 frames 0 bad, no creator hit the 200 ms limit.
+
+**Also:** cellL10n `SJISstoUCS2s` (28 calls) and `UCS2stoUTF8s` (2) were unresolved (the NID generator registers only
+cell/sys/sce names): implemented against guest memory with a cp932 table (work/besweep/gen_sjis_table.py) and
+registered by name. The chain-walk END line is rate-limited (hw10). build_console.sh records applied xsdk patches.
+- **Staged:** XEX 22:19 build (SHA-1 162DB7F1...) on E:\Apps\forever360; EBOOT.elf, rehost.bin and disc unchanged. ps3recomp
+  patches regenerated (0002, 0003, 0006, 0007, new 0010), all ten reverse-apply. Not run on hardware: first run checks the
+  log for "memory on first touch: self-test passed", draws ("guest vp" pipelines -> ok), shader_misses.txt, and music.
+
+## 2026-11-21: tenth hardware run (hw10): the watch caught the freeze (r13 after longjmp); every draw on built-ins
+
+The user's run of the 21:58 XEX: black throughout; crackles at first, then the audio, the movie's sound, more
+crackles, the game's own start sounds; then the Guide stopped answering and the console froze. Copied to work/hw10:
+f360.log (3,778 lines, 145 s), f360_watch.txt, shader_misses.txt and the 21 captures.
+- **The freeze (145 s):** the log's last lines are a `[fault]` the old logs never kept: a read of 0x0000000D at
+  0x82610294 on hardware thread 1, r1 on a host stack, frames back to the kernel's thread start. addr2line:
+  `ppu_host_thread_proc`'s "unwound out of sys_ppu_thread_exit" line; `__getreent()` had returned 1. Then "ending the
+  title", no dashboard, and the watch's next record counts one exception passed on, C0000005 at 0x80077028 in the
+  kernel; the watch's last record is 0.2 s later. So the whole console stopped (the watch stopped with the log).
+- **Why:** setjmp saves r13, and on the console r13 is the processor control region of the hardware thread the code is
+  on (xsdk thread.c; newlib's ppc setjmp stores r1, r2, r13-r31). `ppu_host_thread_proc` armed its exit jump
+  (`setjmp(s_exit_jmp)`) on the creator's hardware thread, and the thread moved to hardware thread 1 only after, in
+  `rh_thread_entry`. `sys_ppu_thread_exit`'s longjmp then gave the thread the creator's r13 on hardware thread 1:
+  newlib's per-thread state (KeTlsGetValue reads through r13) came from another processor, and the title-ending call
+  from that thread faulted in the kernel. Only threads made from another hardware thread than 1 were exposed, and only
+  when the stale state was read at the wrong moment: 86 exits went through before this one (hw08: 134, and its freeze
+  at ~150 s amid the same sound-thread churn was surely this). **Fix:** the thread moves first thing in
+  `ppu_host_thread_proc`, before its setjmp (patch 0006); `rh_thread_entry` no longer moves it. The SPU runs' setjmps
+  (spu_channels.c, spu_drain.c) are on threads that never move.
+- **The black screen:** draws now reach pipelines (hw08's fix held), and all 33 logged were `built-in vp 1, fp 1` and
+  FAILED: the built-in programs aren't in the console's shader pack (shader_misses.txt has the built-in vertex
+  program). `eng_guest_programs` falls back to them when the vertex program's size reads 0: rsx_vp_decompiler.c read
+  the register file's words (host u32s, rsx_dispatch.c) through a little-endian byte read, so on the console every
+  word was byte-swapped and D3's end bit never seen. **Fix:** the read is the host's own order; rsx_commands.c's state
+  copy (stored as little-endian bytes for that read) now stores host order too (patch 0009). Identical on a PC.
+  - **Checked:** work/vpbe/vp_endian_test.c decompiles 20,000 random programs (known opcodes, 1-24 instructions) as
+    u32 words on x86-64 and on ppc64 under qemu: size, input analysis, branch bits and both HLSL forms identical, all
+    20,000. The old read on ppc64 differs on all 20,000 (the control).
+- **The log's lock:** the flusher found it busy on 1,022 of 1,167 tries, held mostly by the main thread:
+  `[cellSpurs] chain ... END after N job(s)` was 1,320 of the 3,778 lines, one per chain walk, each a write to the USB.
+  Now the first 16 walks and every 1000th, numbered (patch 0003).
+- **The 8 s stop didn't come** (hw10 passed the sound engine's start; 3 runs of 6 stopped there). The watch stays.
+- **Audio:** 24,356 frames played, 120 silent (the crackles); the music still decodes garbage (cellAtrac streaming).
+- **Build:** build_console.sh now records applied xsdk patches (name + SHA-1) in the checkout's
+  `.forever360-patches`: 0004 stopped reverse-applying alone once 0005 changed its context, and the build stopped.
+- **Staged:** XEX 21:09 build (SHA-1 5583D78E…); EBOOT.elf, rehost.bin and disc unchanged. hw10's files removed from
+  the USB after the copies were checked. linux64 builds. Not run on qemu or the PC this round (both changes are the
+  identity on a little-endian host; the console-only move has no test host).
+
+## 2026-11-20: ninth hardware run (hw09): froze about 8 s in again, at the sound engine's start; a watch added
+
+The user's run of the 20:03 XEX: "it froze and the guide was not able to be opened pretty soon after launching".
+Copied to work/hw09: f360.log (293 lines) and the one capture (flip 1's surface, black as always at flip 1).
+- **The same stop as hw07:** the log ends between the 8 s beat and where the 9 s beat would be, less than a second
+  after cellAudio's start: `cellAudio Init`, the console's render driver opened, the mixer placed on hardware thread
+  4, the sound taskset and its two queues, `AttributeInitialize(nSpus=1)`. hw07 ended a few lines further on, at
+  `bnusCoreDecoderServerThread`'s creation. hw05, hw06 and hw08 went through this point, so it is a race: two of the
+  last five runs. No `[fault]` line, no vulkan4xenon refusal, 77 MB free. The lines after the 8 s beat's flush are in
+  the file, so the drive's cache was still being written after them.
+- **What the log can't tell:** whether the console stopped whole (a stack overflow does that, with or without a fault
+  handler: xsdk HARDWARE.md, milestone 40's probe; so does a fault while r1 points at nothing) or the title stopped
+  logging and swapping (the Guide draws through the title's swaps, so a renderer stuck behind a lock looks the same).
+  Both early stops were at a host thread being made (the SPURS instance's two threads, a guest thread), hw08's late one
+  right after a guest thread ended.
+- **Looked at and ruled out by reading:** the guest stacks are committed at creation (vm_stack_allocate) and every
+  thread the game made is 0x84000 or more; SRW locks and mutexes wait in the kernel (no spin); no chain walk runs near
+  8 s (the second is at ~70 s); thread priorities from the guest are ignored on the console except xsdk's +1 for the
+  audio feeder; xsdk's audio callback touches nothing of ours.
+- **One risk removed:** the fault handler is the whole title's, and it ended the title for any exception at all, on
+  any thread, logging first. Exceptions the kernel or XAM raise for themselves (a probe of a buffer, a thread name, a
+  debug print) are theirs to take; logging there can re-enter the log's own write, and ending the title inside a
+  kernel call can stop the console. Now it handles only fault codes raised in the title's code (the XEX image,
+  0x82000000 up); anything else is counted (`exceptions passed on N (last code at address)` in the beat) and passed
+  on, apart from demand commits of guest pages, which still happen wherever the access was.
+- **The watch** (console/platform/f360_watch.c, xsdk patch 0005-log-watch, ps3recomp patch 0006 regenerated): every
+  200 ms a watcher on hardware thread 5 at +4 writes a 1 KB record into a ring of 16 in `f360_watch.txt` beside the XEX
+  and flushes it, without going through the log: the time, a pulse count per hardware thread at the default priority
+  and at +4 (a default one that stops while the +4 one runs is a starved hardware thread), the log's line count and its
+  lock's owner, the renderer's counts, the mixer's blocks and stage, the kernel's audio counts (played, silent), host
+  threads being made (and which), guest threads started and ended, each guest thread's last call, exceptions passed
+  on, demand commits. After the ring, the kernel thread objects it can name (main, roles, guest ids, CreateThread
+  functions, pulses). A flusher puts the log on the drive every 100 ms for 3 minutes, never waiting for its lock. If the
+  watch runs on after the log stops, the console was alive and the title stuck; if both stop together, the console
+  stopped, and the last record says what was in flight. `F360_WATCH=0` turns it off.
+- **Staged:** XEX 21:58 build (SHA-1 59CBD716…); EBOOT.elf, rehost.bin and disc unchanged. hw09's log and capture
+  removed from the USB after the copies were checked. Copy `f360_watch.txt` with the log next time.
+
+## 2026-11-20: eighth hardware run (hw08): the black screen found, every draw dropped; a frame a second in the level
+
+The user's run of the 15:12 XEX: silent black until A was pressed, then minutes of black with "repeating tiny
+distorted sound effects with pauses between them" (Guide still opened), then the audio stopped and the console froze.
+Copied to work/hw08: f360.log (467 KB, 150 s) and 21 captures (flips 1-1302).
+- **Every capture is black at every stage, the flipped surface included** (flips 150, 400, 800, 1300; the PC shows the
+  autosave notice and the loading screen at such flips). So the game's own drawing produced nothing, not the present.
+  And the log has none of the engine's `[rsx engine] pipeline ... -> ok|FAILED` lines, which it prints for its first
+  32 pipelines whatever happens: no draw ever got as far as a pipeline.
+- **Why:** `eng_guest_ptr` (rsx_draw_engine.c), through which every vertex, index and texture fetch goes, began
+  `if (!vm_base) return NULL;`. The re-host identity-maps guest memory, so `vm_base` is NULL there by design and
+  `ppu_vm_size` (0xFFFFFFFF) says the VM is up (vm.h `VM_READY`): every fetch failed and `sink_end` dropped every draw
+  in silence. The SPU DMA guard had the same bug in hw01.
+  - **Swept the runtime for the class** (`!vm_base` as "no guest memory", in files the console builds; work/
+    fix_vm_base.py): the draw engine, `rsx_fetch_attrib` (rsx_vertex_fetch.c), the Vulkan backend's vtable texture and
+    program paths, cellFs's guest-pointer helpers, cellMsgDialog's text, the GIF/JPEG/PNG decoders, SPU reservation-
+    lost events (`spu_resv_lost_poll`: an SPU waiting on a lock line's change never woke), lifted jobs' and tasks'
+    r3..r6 arguments (spu_lifted_job.h), lifted SPU threads, raw SPU images and lv2_register.c's SPU-thread and TTY
+    syscalls (the game's own TTY lines, "[FS] file not found.", never showed on the re-host). Diagnostics left alone.
+  - **And the little-endian-only code the console had never reached** (draws never ran): `rsx_rd_bef` loaded a word
+    and swapped it (every float attribute scrambled on a big-endian host), `rsx_process_vp_run` byte-swapped vertex
+    program words and constants with `__builtin_bswap32`, `eng_row_convert`'s ARGB<->RGBA rotations assumed the load
+    order, and `swap_components` swapped 16/32-bit texel components that a big-endian host (and vulkan4xenon, which
+    takes each component in the CPU's byte order) already has right. Each now reads bytes in order or switches on
+    `__BYTE_ORDER__`. The fetch plan (rsx_vertex_compact.c), decode_texel and the fragment program reader were already
+    byte-wise.
+  - ps3recomp patches 0005 and 0007 regenerated, new 0009-big-endian-identity-vm-host (12 files).
+- **The level at a frame a second:** from 76 s the main thread (t1) sat in `RunJobChain` (from 0x3D7190), ~60 chain
+  walks and ~180 SPU jobs a second, flips ~1 a second. With `SPURS_JC_SYNC` every job runs on the main thread (before,
+  the per-run walker threads ran on the same hardware thread anyway). Which jobs cost what is unknown, so the console
+  now logs `SPU_JOBPROF=10` (f360_defaults.h): each job image's count and time every 10 s. Next: run a JOBLIST's jobs
+  on the SPU hardware threads (3-5) in parallel and wait, and cut the per-job 256 KB calloc and LS copy-back.
+- **Memory:** free fell from 283 MB (1 s) to 53 MB (16 s, the game's 186 MB heap touched) and 36 MB from 91 s.
+  Draws will now allocate textures in vulkan4xenon's memory on top; watch `free` in the beat lines.
+- **The freeze:** the log ends ~150-160 s (beats every 10 s past 120 s, flushed with them) amid sound-thread churn
+  and chain walks; no fault line. Not explained yet.
+- **Checks:** PC hw08pc1 (110 s, Xenos mode): no crash, into the level (12,971 walks); the PC's behaviour is unchanged
+  by construction (vm_base is set there; the byte-order fixes keep the little-endian path). qemu hw08q: the game's TTY
+  lines now show ("[FS] file not found."), the usual pace. Draws can't be checked off the console: qemu has no
+  renderer.
+- **Staged:** XEX 20:03 build (SHA-1 710FC3D5…); hw08's log and 21 captures removed from the USB after the copies were
+  checked.
+
+## 2026-11-20: seventh hardware run (hw07): froze about 8 s in; the log can't say where
+
+The user's run of the 12:08 XEX: "Froze again". Copied to work/hw07: f360.log (296 lines) and the one capture,
+f360_cap_00001_surface.bmp.
+- **What the log shows:** the same start as hw06 up to the sound engine's start. The first chain walk ran
+  synchronously on the main thread at 2 s and ended normally (image 9, one job). Flip 1 at 5 s was captured: the
+  surface is all black, as the PC's flips 1-42 also are (hw07pc1), so it says nothing about the black screen yet. The
+  last lines are cellAudio's start, the atrac3plus SPURS instance and `bnusCoreDecoderServerThread`'s creation, under
+  the 8 s heartbeat. No `[fault]`, no vulkan4xenon refusal.
+- **Why the end may not be the freeze:** xsdk's log writes each line synchronously, but through the console's FAT
+  driver into a 1 MB file reserved at start and never closed. A whole-console freeze keeps what had reached the
+  drive, so the last seconds of lines can be missing, the heartbeat's included. hw06 went through this same point
+  into the music, and none of this round's changes run between 6 and 9 s: the capture had finished at 6 s, and the
+  second chain run comes at the item load (~50 s on qemu). The cause is open.
+- **For the rerun (same code as the freeze):**
+  - xsdk patch 0004 adds `xsdk_log_flush()` (`NtFlushBuffersFile` on the log's file); the heartbeat calls it after
+    each beat, so the file on the USB is at most a second behind.
+  - The heartbeat's first line adds the title's free memory (`MmQueryStatistics`, `free N MB`), as running out of
+    memory is one way the whole console stops.
+  - If it freezes again: xsdk can also send every line over UDP as it's written (`net_log.txt` beside the XEX naming
+    the PC as "<address> <port>"), which loses nothing; it needs the console on the LAN and a listener on the PC.
+- **Staged:** XEX 15:12 (SHA-1 6C4EC8F0…); EBOOT.elf, rehost.bin and disc unchanged. hw07's log and capture removed
+  from the USB after the copies were checked.
+
+## 2026-11-20: sixth hardware run (hw06): sound and both movies, then a fault loading the prince; still black
+
+The user's run of the 21:01 XEX: "still a black screen but there was audio this time", clipped at first; after a few
+presses of A, the opening cutscene's audio, then back to the dashboard. Log copied to work/hw06/f360.log; the save the
+game made is on the USB (gamedata/.../BLUS30336_KD00).
+- **hw05's fixes held:** flips from 5 s and at 30 a second from 25 s (1485 by 76 s), the sound engine's commands and
+  replies, the music (BGM.nub), the save created, `OPENING.pam` (closed at once by the presses) and `OsEn/MAIN_01.pam`
+  played through cellSail.
+- **The fault (76 s):** `read of 00000014` at 0x94578 in 0x93C08 on the first `GDV::RequestPool` thread (stack
+  0x1D801000), called from 0xAB948 while the prince's items were built after MAIN_01 (0x78D88 → 0xBD860 → 0xBCFE0 →
+  0xB5020 → 0xAB948 → 0x93C08).
+  - **Reproduced on qemu** with a flip-timed pad script (`PAD_CLOCK=flips`, LEFT/CROSS/START every 40 flips from 300):
+    same object, 0x17AD3E90, a minute in. gdb-multiarch (installed in the distro) on qemu's gdb stub
+    (`qemu-ppc64 -g 1234`, breakpoints at guest + delta 0x3BFF0000; work/q7.sh, work/gdb1-4.cmd) did the rest.
+  - **What happens:** 0xAB948 takes the item's model from the item table (`table[id].+8`, id 5198) and reads entries 4
+    and 5 of its XMD header through 0x3D62A8; when neither exists it leaves obj+1248 null and 0x93C08 reads
+    `[obj+1248]+20`. The buffer was all zeros. 0xA0F30 registers the item package (`XMD\1`, 0x15855190) and copies
+    each entry into its own buffer through 0x1B5A98, which doesn't copy on the PPU: it queues a SPURS job (binary
+    0x563200, a 256-byte descriptor with dest, src and size) in a JOBLIST on the game's one chain (0x11B12600) and
+    runs the chain (0x3C3768 → `cellSpursRunJobChain`). Nothing waits for it. On the PS3 the SPUs finish a 29 KB copy in
+    microseconds, long before the request thread builds the objects; ps3recomp walks each run on a thread created for
+    it, so the objects were built first.
+  - **The PC loses the same race:** a probe in the lifted 0xAB948 (hw06pc2) saw 238 of its first 400 calls read a
+    zeroed buffer, obj 0x17AD3E90 first. It survived because the PC's guest memory reads address 0x14 as zero; the
+    console's and qemu's don't map it.
+  - **Fix (patch 0003, cellSpurs.c `jc_walk_here`; on in every build through f360_defaults.h `SPURS_JC_SYNC=1`):** a
+    run walks the chain on the calling thread before `cellSpursRunJobChain` returns. A run that arrives while another
+    thread walks waits for that walk and then walks itself, as the walker's pending lap did. The atomic `running`
+    flag is the only lock (no mutex, so no xsdk zero-init trap). Katamari uses no job guards (which can block a walk
+    for 20 s) and no Join or Kick. On the console the per-run walker threads ran on their creator's hardware thread
+    anyway, so the main thread loses no parallelism and stops creating two threads a frame.
+  - **Checks:** PC hw06pc3: all 400 probed calls find their XMD header (0 zeroed), and the loading screen draws the
+    prince (work/run/hw06pc3/cap2402p.png). qemu hw06f (under gdb): obj 0x17AD3E90 finds its data, 1714 probed calls
+    all found theirs, and the run went 120 s and ~800 flips past the old fault.
+- **The next fault, found by hw06f at 290 s:** `spu_run_spurs_job` (spurs_job.c) reads the job descriptor's +0x4C as a
+  pointer and the word it points to as a "command" (`g_spurs_job_cmd`, for another title's SGX audio bus queries).
+  Katamari's job 0x55E480 (image 7, first run in the level) keeps data there; the PC read zeros through it, qemu
+  faulted. **Fix (patch 0006):** the word is read only for its one consumer, `jc_signal_done`'s completion event:
+  not at all with `SPURS_NO_CHAIN_EVENTS` (Katamari's setting, where no such event is sent), only with a mailbox
+  reply, and only through a pointer in committed guest memory (`mfc_ea_range_committed`).
+- **Still black:** the game presents (1484 presents by 76 s), vulkan4xenon refused nothing ("not supported" would be
+  logged), and no shader was missing from the pack. Which step loses the picture can't be told from the log, so:
+  - **Frame capture (patch 0007, rsx_vulkan_backend.c `vk_cap_*`):** `F360_CAPTURE=<flip>,...` (on the console:
+    1,6,40,150,400,800,1300,2000, from f360_defaults.h). From each listed flip, three presents each read one stage back
+    and write it beside the XEX as `f360_cap_<flip>_<stage>.bmp` (640x360) with a `capture:` line in the log (lit %,
+    mean colour, centre pixel): the flipped surface as the engine drew it, the target after the flip's blit (what the
+    present samples), and the present's own pass drawn into an image of the swapchain's format. The first stage that
+    is black names the step. The buffers (~7.4 MB) go after the last point.
+  - Also logged: the first four flips' surfaces (handle, size, format) and any flip of a surface that is no colour
+    target.
+  - Checked on PC (Xenos mode, guest programs, `F360_VK_PRESENT_TEST`): the stages match each other, upright, e.g.
+    the autosave notice at flip 902 and the loading screen at 2402.
+- **Then the level load crawled:** with every run a walk from the chain's entry, the loader's hundreds of copy flushes
+  each re-ran every copy before them (qemu hw06g/h: 0.5 flips a second for minutes in the load; PC hw06pc3: 95,000
+  jobs in 110 s against vk1's 53,795 in 90 s). A trace (`SPURS_JC_TRACE=<walks>`, stderr; hw06pct/hw06pc5) shows how
+  the game feeds its chain: each flush overwrites the END with a NOP and puts NEXT/JOBLIST/END after it, the chain
+  crosses to its second buffer (0x11AF0390) by a NEXT, and now and then the game rebuilds it from the entry.
+  - **Fix (patch 0003, `jc_resume_pc`):** on the PS3 an append that lands while the SPU is still working is picked up
+    where it is, and one after the END restarts the chain from its entry. A synchronous walk always found the chain
+    stopped. It now takes the first order when that is safe: if the commands from the entry up to where the last
+    walk ended hash the same as when it ended (each word, a JOB's descriptor, a JOBLIST's header and descriptors) and
+    the END there has been overwritten, it carries on from there. A rebuilt chain, nothing appended, or
+    CALL/RET/GUARD/ABORT on the way walks from the entry as before. Synchronous walks only; upstream's walker thread
+    is unchanged.
+  - **Checks:** PC hw06pc5 (110 s): 256 of the first 300 walks carried on, the others restarted where the chain was
+    rebuilt; 10,244 jobs in all (largest walk 13 jobs, against 160–196 before); the loading screen at flip 2402 as in
+    hw06pc3; no crash. qemu hw06i: the load at full speed (74 flips in 10 s where hw06h made 5), past 300 s and 2759
+    flips (hw06f's fault was at 290 s, ~2086 flips) with no fault; qemu hw06j (`SPU_JOBPROF=20`): image 7 ran 421
+    times in its first 20 s of use, no fault.
+  - Each job still callocs a 256 KB local store (spurs_job.c), a cost for later.
+- **Staged:** XEX 12:08 (SHA-1 D874774E…; it replaced the 11:50 one, 454E41C6…, before any console run); EBOOT.elf,
+  rehost.bin and disc unchanged (the disc's TOC, DAT and EBOOT.BIN checked against the originals this round). hw06's
+  f360.log removed from the USB after the copy was checked. The next run writes up to 24 `f360_cap_*.bmp` (~16 MB)
+  beside the XEX. Patches 0003, 0006 and 0007 regenerated; all eight reverse-apply. The probe in the lifted 0xAB948 was
+  temporary (work/lift restored, PC rebuilt).
+
+## 2026-11-19: fifth hardware run (hw05): black screen, the main thread waiting on vblanks that never came
+
+The user's run of the 14:34 XEX: "stuck on a black screen". Log copied to work/hw05/f360.log. No fault; the log ran
+104 s.
+- **Further than ever:** shader pack (27 programs) and bundle (37 containers) loaded, no run-time xost; the drawn
+  present was set up (`present: drawn into the swapchain`); the renderer was up in 1151 ms; the game flipped 7 times;
+  cellAudio, the mixer threads and the render thread started; the TOC/DAT loader read up to the first zlib block.
+- **Then nothing moved:** from 13 s the main thread made ~1000 `sys_timer_usleep` a second and no imports, the
+  loader threads sat in semaphore waits and the render thread too, for 90 s.
+- **Why:** the main thread was in the game's vsync wait, 0x36B690: `while (obj[+352] < n) sys_timer_usleep(300)`
+  through a raw `sc`. Only the game's vblank handler (0x36AA38, `SetVBlankHandler(0x5BA2E8)`) increments obj+352.
+  ps3recomp delivers vblank/flip/user handlers in `ppu_gcm_pump`, on whichever guest thread next makes an import
+  (ppu_hle.cpp) or, in the lifted build, a timer sleep (ppu_loader.cpp `lv2_syscall`, num 141/142). The rehost's
+  `lv2_syscall` (rehost_glue.c), "what ppu_loader.cpp's lv2_syscall does without its diagnostics", had left that
+  pump out. And ppu_hle.cpp's fast path (uncontended lwmutex lock/unlock) returns before its pump. Once the loader
+  went quiet, the only thread making imports was the sound mixer (`_cellsurMixerMain`, ~1100 a second), all
+  lwmutex fast paths, so no handler was delivered again. qemu got through only because its slow loader kept
+  making slow-path imports while the main thread waited.
+  - **Fix:** the rehost's `lv2_syscall` pumps at 141/142 as the lifted build does.
+- **Also found: the console never got forever360's runtime switches.** `SPURS_QUEUE_PUSH=1` and
+  `SPURS_NO_CHAIN_EVENTS=1` were set only by tools/run_pc.ps1, so on qemu and the console the push was upstream's
+  no-op. bnusCoreUpdateThread (t7) pushed its first `STAT`, nothing arrived, and it sat in the blocking pop for
+  `END ` from then on (`t7 nid 91066667 x4 sc 130 x1` in every beat; on PC it loops every ~5 ms).
+  - **Fix:** console/rehost/f360_defaults.h, applied at the top of main in all three builds (pc/main.cpp,
+    rehost_main.c for qemu and the console); the PC runner no longer sets them. rehost_main logs both values.
+- **The game does use r13** (the phase-1 census said it didn't): 26 `addis rX,r13,0` in .text, all in its C
+  library (0x43B020–0x464538: `_Mbtowc`'s shift state at 0x44F200, errno and the like). On the PS3, r13 is the PPU
+  thread's TLS pointer (block + 0x7000). Re-hosted code ran with the host's: glibc's thread pointer under qemu, the
+  processor control region on the console. Found while checking this round's build on qemu:
+  - `sprintf("%d")` there gave `%d`. The game's `_Printf` (0x442A18) only takes a character as a conversion when
+    `_Mbtowc` decodes it as 37, so the shader loader opened `shvar_%d_VS.vpo`: the "shvar_%d divergence" open since
+    2026-11-18, which is this.
+  - hw05a and hw05b (qemu, 200 s) died silently right after the first save, with and without the env defaults, the
+    point where the shader loader starts formatting. hw03c had survived it by luck of what sat in host TLS.
+  - On the console those writes went 0x7000 below the processor control region, which xSDK and the kernel use.
+  - **Fix (rehost.c, `rh_patch_r13`):** each site branches to a trampoline that reads the thread's TLS pointer from a
+    table indexed by r1 >> 16 (`rlwinm rX,r1,18,14,29; addis/lwz rX,T`), touching rX alone as the addis did. The
+    table starts all the main thread's (from `sys_initialize_tls`); each created thread gets its own block (image
+    copy, from 0x0E080000) and its stack's 64 KB blocks (lv2's stack information), as ppu_loader.cpp's thread entry
+    gives lifted threads.
+- **Threads come and go, and their stacks never came back.** Past the save, hw05c created 235 threads in 200 s (113
+  `CnuSound2Thread`, 112 `bnusCoreDecoderAT3PThread`: one per streamed sound). The per-thread TLS blocks ran out
+  (my first cut bumped), and so would the guest stacks: `vm_stack_allocate` only bumps, ~1 MB a thread, and the
+  console's stack region is 32 MB of committed memory (0x1D800000). The console would have refused threads
+  (ENOMEM) seconds into the sound.
+  - **Fix:** sys_ppu_thread_create reuses a finished thread's stack (patch 0006): a FREE slot keeps its last stack
+    until reused; take this slot's if it fits, else the best fit from another FREE slot (which takes this one's),
+    else allocate. TLS blocks are one per thread slot (0x0E080000 + id × 4 KB), re-made from the image at each
+    start. rh_thread_entry logs each stack higher than any before ("(new)").
+- **Checks:**
+  - qemu hw05c (all of the above but the reuse, 200 s, the usual pad script): 26 r13 sites rewritten, main r13
+    0x0E007000, created threads with their own blocks. The sound engine's STAT/`END ` round trips run (as on PC).
+    Past the save for the first time as the PC goes: no failed opens (448 `shvar_%d` before), then cellSail's
+    `Movie/OPENING.pam` and the ATRAC music (streaming not implemented, as on PC: a later gap).
+  - qemu hw05d (everything, 240 s): 850 thread starts, 15 stacks ever allocated (the highest ends 0xD0D55000), no
+    failed opens, the time limit reached with the usual exit.
+  - PC hw05pc (40 s): the queue push is on with run_pc.ps1 no longer setting it. PC rebuilt with the stack reuse.
+  - Console binary: `lv2_syscall` pumps at 141/142 (cmpldi), `s_tp_table` in .bss at 0x827D3140 (32-bit mode wraps
+    the trampolines' sign-extended addis), the bundle reference still linked.
+- **Better beat lines:** a thread polling through a raw `sc` showed only `ppu_context.lr`, the last import's return
+  address (0x349BA4, a mutex unlock), not the loop. Each syscall trampoline now stores its site in its own frame
+  (+144; 22 words a trampoline), and the trail keeps the site, the guest LR there and each import's caller. The
+  per-thread part of the beat moved to its own lines (`t1 nid X<-caller xN sc 141@site<-lr xN`), five threads a
+  line, as xsdk_log_write takes 512 bytes.
+- **Staged:** XEX 21:01 (SHA-1 F4090D3C…); EBOOT.elf, rehost.bin and disc unchanged. hw05's f360.log removed from
+  the USB after the copy was checked. ps3recomp patch 0006 regenerated (stack reuse); all eight reverse-apply.
+
+## 2026-11-19: fourth hardware run (hw04): 10 s in, a fault in an uninitialised mutex; textures and shaders fixed
+
+The user's run of the 09:37 XEX: "crashed again". Log copied to work/hw04/f360.log. The scratch block and save data
+at 0x0F900000 held; no demand commit fired.
+- **The game ran about 10 s:** cellGcmInit, the display buffers, the first flip, the TOC/DAT loader threads, NP,
+  pads, fonts, cellAudio with the render driver, the atrac3plus SPURS instance and the mixer threads.
+- **The fault:** `C0000005 at 800890F8 ... read of 00000014` on hardware thread 4, LR in `pthread_mutex_unlock`
+  (xsdk src/pthread.c): `RtlLeaveCriticalSection(NULL)`, right after cellAudio opened its second port.
+  - xsdk's `PTHREAD_MUTEX_INITIALIZER` (and COND, RWLOCK) is 0xFFFFFFFF, made into an object on first use; glibc's is
+    zero. A zero-filled mutex (a static, or in a calloc'd struct, as ps3recomp's runtime has 37 of in structs)
+    locked as `ENOMEM` (no exclusion at all) and then faulted on unlock. Works on qemu and the PC, never here.
+  - **Fix, for the class:** tools/xsdk/patches/0003-zero-filled-pthread-objects.patch: zero counts as not yet made
+    for mutexes, condition variables and rwlocks (lock, unlock, destroy). build_console.sh now applies
+    tools/xsdk/patches and rebuilds libxsdk.a itself, as build_probe_a.sh did.
+- **The drawn present was refused:** `vulkan4xenon: not supported: more than 16 samplers a stage`, pipeline -8, so
+  the window was dropped again.
+  - vulkan4xenon's bindings run 0–31, and a combined sampler's fetch slot, which xost makes its binding, must be
+    below 16 (src/pipeline.c, `V4X_MAX_SAMPLERS`). Xenos mode put unit n at binding 16 + n. **Every textured game
+    shader in the bundle had slots 16–19,** so every textured draw would have been refused the same way.
+  - **Fix:** Xenos mode's bindings (rsx_shader_spirv.h): register(sN) is binding N, the two blocks at 16 and 17
+    (`EResUbo` shifted 16). The backend names bindings through `VK_B_*`, the same values as before outside Xenos mode.
+    Bundle now: sampler slots 0–3, blocks 16 and 17.
+- **Depth-only clears failed the command buffer:** `depth image clears of depth or stencil alone`, then
+  `vkEndCommandBuffer failed (-8)`. vulkan4xenon clears an image's depth and stencil together only (one register).
+  The game clears depth alone (`mask=0x1`) and both (`0x3`), so the stencil must survive the former.
+  - **Fix:** in Xenos mode a clear of one aspect waits on the depth object (`zc_aspect`), and the next engine pass
+    with that depth attachment clears it with `vkCmdClearAttachments` over the render area. A later clear of the
+    other aspect makes it a whole clear, done on the image at once.
+- **The shader bundle was never linked:** `v4x_shader_bundle` is a weak reference in vulkan4xenon and f360_bundle.c
+  sat in the f360_rt archive, so the linker left it out; the console compiled each module with xost at run time
+  ("vulkan4xenon: compiled SPIR-V ..."). shader_pack_xsdk.c now refers to it (`f360_shader_bundle_ref`) and logs the
+  pack's and bundle's sizes. The XEX grew 0.19 MB, the 37 containers.
+- **The fault handler's back chain** read xsdk frames at +4 and printed nothing; it now takes the word at 0 (xsdk's
+  32-bit frames) and falls back to +4 (the guest's doubleword links).
+- **PC check (pdtest3, vkx4's pad script, 90 s):** frames 300–1200 match vkx4 byte for byte (1200 is full screen),
+  the title screen matches by eye, and later frames drift with timing as in every run. Xenos mode's new bindings and
+  the held depth clears ran there too. New cache work/shaders/xspirv4 (27 programs, xost takes 27 of 27); pack and
+  bundle rebuilt from it alone (the older caches have the old bindings). The hw03 set is kept in
+  work/shaders/console_hw03.
+- No qemu run: none of this round's changes are in the linux64 build (xsdk, the Vulkan backend, the shader pack).
+- **Staged:** XEX 14:34 (SHA-1 4B408282…). hw04's f360.log removed from the USB after the copy was checked.
+- ps3recomp patch 0007 regenerated; all eight reverse-apply, 38 of 38 files.
+
+## 2026-11-19: third hardware run (hw03): the renderer is up; a fault at cellGcmInit, caught
+
+The user's run of the 19:46 XEX "crashed to dashboard pretty quickly": the fault handler's doing. Log copied to
+work/hw03/f360.log.
+- **The renderer's set-up finished** in 1050 ms on hardware thread 2. Every step logged, and the first FIFO drain and
+  first keep-alive present returned. The threads went where they were placed (heartbeat 5, renderer 2, SPU 3).
+- **But it had dropped to headless:** `swapchain images cannot be blit destinations`. vulkan4xenon's swapchain images
+  are colour attachments alone (`imageUsage` must be exactly `COLOR_ATTACHMENT`, vulkan4xenon:src/swapchain.c), and
+  its drawn blit takes no swapchain image as a destination (`drawn_level` wants a texture), so the backend's
+  present-by-blit can't work there. Even without the fault, nothing would have reached the screen.
+- **The game then ran to `cellGcmInit`** (sysmodules, SPURS, the first job chain, a task, the first save's set-up)
+  and faulted: `code C0000005 at 821824C8 ... write to 0F800000`, in `vm_write32` called from `gcm_guest_write32`
+  (ppu_sysprx.cpp). `gcm_guest_alloc` bumps from a fixed 0x0F800000, which the console's map never reserved. The
+  handler logged it and ended the title, as intended.
+- **The same class elsewhere:** ps3recomp keeps fixed guest scratch outside any allocator.
+  - Save data's callback structs at 0x024E0000 (cellSaveData.c), which the game reaches at the first save: on the
+    console that is inside xsdk's own heap (0x00810000 + 48 MB). It would not fault; it would overwrite the host heap.
+  - Game data's at 0x02520000 (cellGame.c), the same.
+  - SPU segment tables and staged images at 0x0D000000–0x0E000000 (lv2_register.c, ppu_sysprx.cpp), never
+    reserved.
+  - The rest (0x02000000, 0x03200000, 0x0F000000) are behind title-specific environment switches or are camera code.
+- **Fixes:**
+  - A 3 MB scratch block at 0x0F800000 (`RH_SCRATCH_BASE`, rehost.h), reserved and committed: the GCM context bump,
+    save data at 0x0F900000 (`cellSaveData_set_scratch_region` before the game runs), game data at 0x0F920000
+    (cellGame.c under F360_XSDK). 0x0D000000 +16 MB reserved for the SPU tables.
+  - **Demand commit in the fault handler:** an access violation on a guest address (0x004B0000–0x2FFF0000, not
+    xsdk's heap) that nobody reserved, or reserved and never committed, commits that 64 KB and returns -1 (continue),
+    so the instruction runs again (the probe resumed 13 faults this way). Each is logged, `[fault] committed ...
+    on demand`, up to 48, so the next run lists any fixed address still missing.
+  - **A drawn present** (rsx_vulkan_backend.c, `vk_pd_*`), in Xenos mode: a render pass on the swapchain image draws
+    the target over the fitted rectangle with two small Xenos-mode HLSL shaders, the rest cleared black, and leaves
+    the image in `PRESENT_SRC`. The swapchain asks for `COLOR_ATTACHMENT` alone there, and the target is made sampled.
+- **Checked on the PC:** `F360_VK_PRESENT_TEST=1` draws each present the same way into an image of the target's size
+  and the dumps read that back. With vkx4's pad script (pdtest2), frame 1200, a full-screen frame, matches vkx4's
+  byte for byte; earlier frames match too, and later ones drift with the game's timing as runs do.
+- **Shaders:** the PC run put the two present shaders in work/shaders/xspirv3. xost takes 27 of 27
+  (`check_shaders.py`). Pack and bundle rebuilt from xspirv2 + xspirv3: 27 entries (the old set kept in
+  work/shaders/console_hw02).
+- **qemu (hw03a–c):** at 140 s the run twice ended right after the first save; the PC was busier and the save
+  slower, so the time limit came first (the exit code is 139 at every exit, hw02a's too). At 200 s (hw03c) it runs
+  past the save as hw02a did: the presses at 140 and 160 s, the exit's memory report, and shvar_%d still opened 448
+  times. None of this round's changes are compiled into that build (console-only blocks; no Vulkan backend there).
+- **Staged:** XEX 09:37 (SHA-1 8E7ACEDC…). EBOOT.elf, rehost.bin and disc are unchanged. hw03's f360.log was
+  removed from the USB after the copy was checked.
+- ps3recomp patches regenerated: 0006 adds cellGame.c (20 files), 0007 has the drawn present. All eight
+  reverse-apply, covering 38 of 38 files.
+
+## 2026-11-18: second hardware run (hw02): the same stop; the renderer's set-up never finished
+
+The user's run of the 16:56 XEX: a black screen again, and Xbox Home froze. Log copied to work/hw02/f360.log.
+- **It stops where hw01 did,** after `GetLabelAddress(0x83)`, with the new map's ranges and spans all granted. So the
+  map was one fault but not the stop.
+- **The renderer's set-up never finished, in either run.**
+  - The last renderer lines are xsdk's display lines from vkCreateDevice's boot logo (`display: the line counter
+    reached ...`).
+  - The backend's own next line, `guest programs: on`, never came; neither did the init-time line.
+  - So the frame clock never drained the FIFO and never presented. The game waits on the GPU after its first
+    clears, and Xbox Home waits for a swap.
+- **Then the console stopped.** SPU task 0 logged `sleeping 1s in WAIT_SIGNAL` and never `2s`; on qemu it logs
+  every second. stdout's `SetTile`/`SetVBlankHandler` lines were lost in the buffer, because the flush thread stopped
+  too.
+- **Every thread ran on hardware thread 0.** xsdk starts a thread on its creator's hardware thread (GUIDE.md,
+  Threads), and nothing here placed one. The guest's main thread, the renderer, the SPU workers and the flush thread
+  all shared it. On the console build the runtime's SetThreadPriority is a no-op.
+- **The exit needs no title code.** Xbox Home ends a title that keeps swapping, with no exit call (GUIDE.md: "Xbox
+  Home ... ends the title without `exit`"). `xsdk_on_terminate` is only for saving state then. The freeze is the
+  missing swap, or a stopped hardware thread.
+- **The cause is not known yet.** It is one of: a fault (xsdk has no handler, so it freezes), a stack overflow
+  (uncatchable), or a stall in vulkan4xenon's set-up. The next build is made to tell these apart, and to fix the
+  thread layout in any case.
+- **Changes in the next build:**
+  - **Hardware threads** (`f360_thread_place`, platform/rehost_xsdk.c):
+
+    | Hardware thread | Runs |
+    |---|---|
+    | 0 | the game's main thread |
+    | 1 | its other PPU threads |
+    | 2 | the renderer (FIFO drain, Vulkan) |
+    | 3–5 | SPU job threads, in turn |
+    | 4 | cellAudio's mixer |
+    | 5 | the heartbeat |
+
+  - **The renderer starts first.** The boot waits up to 20 s for it before entering the game. Its stack is 2 MB
+    (was 1 MB), painted at the start so its depth can be reported.
+  - **Set-up steps are logged as they start.** `VK_PHASE` in rsx_vulkan_backend.c, and each first FIFO drain and
+    present with its end, go straight to the log through xsdk_log_write.
+  - **A heartbeat on hardware thread 5,** each second for 2 min, then every 10 s. It logs the renderer's step, its
+    flips, presents and drains, its stack depth, and each guest thread's last HLE NID and syscall with counts
+    (`g_rh_trail`, rehost_glue.c).
+  - **A fault handler** through RtlSetVectoredExceptionHandler (xboxkrnl 0x36D; HARDWARE.md, milestone 40's probe).
+    It logs the code, IAR and LR (with guest addresses), the registers and the back chain. Then it ends the title
+    with XamLoaderTerminateTitle, which went to the dashboard in 2 s in the probe.
+  - **stdout and stderr are unbuffered** on the console.
+  - **The verbose wait lines are off** on the console. With stderr a file, `ps3_log_verbose` defaulted to on:
+    ~470 lines a second on qemu.
+- **qemu after the changes (hw02a, 140 s, same pad script):** 2875 flips, the save at 120 s, 0 skips, and
+  shvar_%d still opened 448 times. The shared changes changed nothing there.
+- **Staged:** XEX 19:46 (SHA-1 AA151377…). EBOOT.elf, rehost.bin and disc are unchanged. hw01's f360.log was
+  removed from the USB after the copy, so the next log holds this run alone.
+- ps3recomp patches regenerated: 0006 adds ps3_log.h and ps3_stdio.c, and 0007 has the set-up steps. All eight
+  reverse-apply, covering 37 of 37 files.
+
+## 2026-11-18: first hardware run (hw01): black screen; guest memory past the title's address space
+
+The user's run of the 11:39 XEX: a black screen; the Guide opened, and leaving through Xbox Home froze the console.
+Log copied to work/hw01/f360.log; it stops at `GetLabelAddress(0x83)`, before the game's first frame.
+- **Cause: the console memory map reached past 0x2FFF0000,** the end of the title's 4 KB-page space (probe A's free
+  region, 0x00070000 +0x2FF80000).
+  - RSX local memory at 0x25000000 +256 MB and the SPU windows at 0x36000000 were refused (0xC000000D), and the
+    commit of RSX's first span then failed (0xC0000018).
+  - The game's first write to local memory faulted, and the console stopped there (no fault handler).
+  - New map (vm.h `F360_XSDK`, platform/rehost_xsdk.c):
+
+    | Range | Holds |
+    |---|---|
+    | 0x04000000 +64 MB | HLE heap, audio ports, sys_vm (above xsdk's 48 MB heap at 0x00810000) |
+    | 0x08000000 +2 MB | SPU windows |
+    | 0x1F800000 +8 MB | HLE inject window (its users stay in 1 MB) |
+    | 0x20000000 +0x0F900000 | RSX local memory: all 249 MB of the localSize cellGcmSys reports, ending at 0x2F900000 |
+
+  - The TLS block, main stack, user memory and guest stacks are where they were.
+- **Xbox Home froze because the title stopped swapping.** XAM draws the Guide through the title's swaps, and leaving
+  through Xbox Home waits on a fence only a swap writes (xsdk docs/HARDWARE.md, "The Guide, milestone 37").
+  - The frame clock presented only on the game's flips. It now shows the last frame again
+    (`rsx_vulkan_backend_present_again`) whenever the game hasn't flipped for 50 ms, black before the first frame.
+  - It logs the backend's init time once.
+- **SPU job threads asked for 256 MB stacks.** ExCreateThread refused them (0xC000009A), and they fell back to the
+  1 MB default. The test host now measures the depth at the end of a run (`spu_async_report_stacks`): 336 and
+  337 KB after 200 s (work/run/hw01r). The console asks for 2 MB (`F360_SPU_JOB_STACK`).
+- **The SPU DMA guard refused every guarded transfer on the re-hosted builds.** `mfc_ea_range_committed` returned 0
+  while `vm_base` was NULL, and the re-host's identity map always has it NULL.
+  - Every GETLLAR/PUTLLC of job image 9, which sets the frame loop's event flags, was skipped on qemu and the
+    console (`[spu-atomic] ... uncommitted -- skipped`), and so were some DMA gets.
+  - It now tests `ppu_vm_size` too.
+  - The console's VirtualQuery asks the kernel (NtQueryVirtualMemory) instead of answering "committed" for every
+    address. VirtualAlloc's commit there goes through `rh_commit`. So a transfer into a reserved, uncommitted page
+    commits it first, and one to a free address is refused.
+- **The big-endian divergence is still open.** With mvq1's pad script (hw01s, 260 s) the run has 0 skips (was 18),
+  saves at 120 s, and then opens `Express/Shader/shvar_%d` 448 times as before. (hw01r, without input, never got
+  past the title screen.) The skips weren't its cause.
+  - The test host's `lvlx` trampolines (platform/rehost_linux64.c) saved their two vector temporaries at r1-288 and
+    r1-272, inside the 288 bytes under r1 that the PS3 ABI gives leaf functions without a frame, where they keep
+    r14-r17. The frame is now 448 bytes, so every save lies below that area. hw01t (260 s, same script) still
+    opens shvar_%d 448 times, so that wasn't the cause either.
+  - The console's thunks are clear of it: the sc trampoline makes a 512-byte frame first, and HLE stubs are
+    reached by a call.
+  - Still open. The console runs `lvlx` natively and the record forms in 32-bit mode; its log after the first save
+    (`Express/Shader` opens or not) says whether this is qemu's.
+- XEX staged 16:56 (SHA-1 B6087F77…): the new map, keep-alive presents, 2 MB SPU job stacks and the DMA guard fix.
+  EBOOT.elf and rehost.bin unchanged.
+- The test host's end-of-run memory report still ends the process at its 0xC0000000 scan (exit 139); the stack
+  lines print before it.
+- ps3recomp patches regenerated: 0006 adds spu_dma.h and spu_workload.c, and 0007 has the present path.
+
+## 2026-11-18: movies converted and played through cellSail; xSDK lessons from the other ports applied
+
+Staged in `E:\Apps\forever360`: f360.xex (SHA-1 B43ECBC8…, 11:14) and the converted movies.
+- **Movies (game data, work/movies):**
+  - The disc's 16 PAMF movies are MPEG-2 1920x1088 at 32 Mbit/s with ATRAC3plus 5.1 (48 kHz, 1,712-byte
+    frames). Neither decodes in real time on Xenon.
+  - `tools/convert_movies.py` makes each one a `<name>.mpg` (MPEG-1 960x544 at 4 Mbit/s, MP2 stereo 224 kbit/s)
+    beside a header-only `<name>.pam` (the first 2 KB, which cellPamf reads): 3,305 MB to 402 MB.
+  - `tools/pam_audio.py` unwraps the ATRAC3plus access units from private stream 0xBD into OMA, which FFmpeg
+    decodes; FFmpeg's MPEG-PS demuxer doesn't take PAMF's audio.
+- **cellSail (patch 0008), rewritten.** The game drives the SDK's asynchronous player:
+  - Each call (Boot, OpenStream, Start, Stop, CloseStream) completes with PLAYER_CALL_COMPLETED. The game's
+    handler (0x3F1F50) turns that into `cellSailFutureSet`, and the game waits in `cellSailFutureGet`; the stub's
+    futures did nothing, so it called PlayerStart over and over.
+  - States are the SDK's (INITIALIZED 0 … RUNNING 6 … CLOSE_TRANSITION 8); ps3recomp's enum and error codes were
+    wrong. `DescriptorGetStreamType` returns the type in r3 (the stub wrote through a garbage pointer).
+  - The database is a CellPamfReader over the header. The game counts streams with group types 0x14/0x15
+    (any video/audio), and cellPamf now reads the retail layout (count at 0x6D, table at 0x88, 0x30 a stream,
+    MPEG type codes); ps3recomp's own layout found 0 streams.
+  - The game sizes its two ARGB (0xA5) movie textures from formatChanged before Start (it copies the format to
+    +0x4C4 of its movie object). So formatChanged is sent at OpenStream and on SetPreferredFormat (it asks for
+    ARGB at 0x0, "as the stream is").
+  - Then its alloc callback gives three frame buffers in VRAM, GetFrame fills the next one from pl_mpeg (frames
+    decoded against the time since Start, late ones dropped), and SoundAdapterGetFrame gives float PCM.
+  - Video and audio use separate pl_mpeg decoders, so an audio pull never waits for a frame. Sources: vendored
+    pl_mpeg (MIT, deps/ps3recomp/third_party/pl_mpeg).
+  - At the end of the stream: SOURCE_EOS, then STOP_TRANSITION, then OPENED.
+  - On PC (`F360_MOVIE_DIR=work\movies`) the opening movie plays through its 1,804 frames with correct pictures
+    (work/run/mv7), and the game carries on.
+- **xSDK lessons applied** (from the Cuphead360, Spire360, crab360, Balatro360 and isaac360 notes):
+  - Cuphead360's `record_forms.py` is the console build's C/C++ compiler launcher (tools/xsdk/record_forms.py).
+    The clean build fixed 32 record forms on 64-bit values in 11 files: 16 in cellSpurs.c, plus ppu_fs, ppu_hle,
+    sys_ppu_thread and the renderer. The 10:27 XEX had all of them.
+  - `-fno-branch-count-reg` and `-fsigned-char` (earlier today).
+  - Staging buffers (copy source only) take vulkan4xenon's cached memory type: it reads them on the CPU for DXT,
+    at ~18.5 MB/s from the write-combined type.
+  - The vertex decompiler's RSX multiply `(a == 0 || b == 0) ? 0 : a * b` is a plain multiply in Xenos mode. On
+    xost the `||` was a branch that turned the optimiser off for every vertex shader, and its select lowering
+    makes 0 × inf NaN anyway (Xenos multiplies are IEEE). The bundle is about a quarter smaller, and PC frames
+    are unchanged (work/run/vkx4).
+  - Not done yet:
+    - movie and asset reads go through stdio with 256 KB buffers, and file opens cost ~110 ms each;
+    - logging still flushes to the asset USB every 50 ms;
+    - `thread_local` is emutls (g_active_ctx on every HLE call);
+    - newlib's heap isn't wrapped for big blocks;
+    - shaders 0005/0006/0021 have unguarded divides (NaN through a select on xost).
+- `F360_TEX_LOG=1` logs every texture upload (location, offset, format, size, pitch), first 4,000.
+- **Movie sound:**
+  - The game's movie set-up (0x32A858) runs between OpenStream and Start. It sets the sound preference (float, 256
+    samples, 48 kHz), picks its voice's layout from the channel count the sound formatChanged stored at +0x4B9,
+    and creates a voice whose callback (0x329A18 → 0x329908) would pull through SoundAdapterGetFrame. So the sound
+    format is announced at OpenStream and on SetPreferredFormat, like the video one.
+  - The voice still never asks on the PC host. So when nothing has pulled for 0.3 s of a running movie, cellSail
+    mixes the movie's sound into cellAudio's output itself (`g_ps3_audio_extra_mix`, patch 0006). A title that
+    pulls keeps it off.
+  - PC run mv11: mix peaks 0.2–0.4 through the opening's 60 s, silent after its end.
+- **Open: the big-endian test host diverges after the first save.** qemu run mvq1 (400 s) never reached the
+  opening movie. After `SAVE complete` and `GetTiledPitchSize(0xA00)` it opened
+  `/dev_bdvd/PS3_GAME/USRDIR/Express/Shader/shvar_%d_VS.vpo` / `_FS.fpo` 448 times: loose shader variants with an
+  unformatted `%d`, and the disc has no Express folder. The PC opens `Sound/bgm/BGM.nub` at that point. rh6 (before
+  today's changes) did the same, so it predates the movie and renderer work.
+  - Not the jump tables (the PC's .text reads there are jump-table pages, which the re-host relocates), and not
+    the runtime's sprintf (the game imports none: its libc is linked in).
+  - Suspect first: the test host's `lvlx` emulation (qemu lacks it; 353 sites, the console runs it natively).
+  - The console's f360.log answers it: `Express/Shader` opens there mean it is real.
+- XEX restaged 11:39 (SHA-1 3694BAB2…) with the movie sound changes.
+- The console CMake's HLE NID table now depends on the runtime sources. It depended on the generator alone, so the
+  linux64 build kept the old cellSail names and failed to link.
+
+## 2026-11-18: console renderer (Vulkan backend on vulkan4xenon), pad, audio; shaders converted offline
+
+Staged in `E:\Apps\forever360` (f360.xex SHA-1 5DC5BFBB…, 7.9 MB). Not yet run on hardware.
+- **PC reference renderer:** ps3recomp's Vulkan backend now builds on Windows beside D3D12. `F360_RSX=vulkan`
+  picks it, it runs headless, and `PS3RECOMP_VK_DUMP=f%u.ppm` with `PS3RECOMP_VK_DUMP_EVERY=n` saves numbered frames.
+  It draws the game correctly through the first level (work/run/vk1); D3D12 went black after the movie. It needs
+  glslang with the SPIRV-Tools optimizer: `tools\build_glslang_pc.cmd` (the legalization passes remove the HLSL
+  front end's local structs, which xost refuses).
+- **Xenos mode** (patch 0007; always on the console, `PS3RECOMP_VK_XENOS=1` on PC). `rsx_hlsl_xenos.c` rewrites
+  the decompilers' HLSL:
+  - combined samplers (`sampler2D`/`tex2D`, glslang's DX9-compatible mode) at binding 16 + unit;
+  - one variable a register instead of the `r[]/h[]/o[]/v[]/cc[]` arrays and their clearing loops;
+  - only the vertex constants a program reads, gathered into `vp_k[]`; the backend fills the block per draw.
+  The descriptor layout is two uniform blocks plus combined samplers at 16..31, the only kinds and bindings
+  vulkan4xenon takes. The fixed-function fallback shaders aren't made there (xost refuses their integer compares).
+  - Before the rewrite, xost took 0 of the game's 25 programs; after it, 25 of 25 (`tools/xsdk/check_shaders.py`).
+  - PC frames in Xenos mode match the reference run (work/run/vkx2, vkx3).
+  - Bug found on the way: a vertex program that reads no constants still declares `vp_k[1]`, so posscale sits
+    one slot later.
+- **Shaders converted for the console (game data, work/shaders/console):**
+  - `tools/make_shader_pack.py` packs a Xenos-mode PC run's SPIR-V cache into a table keyed by the HLSL's
+    FNV-1a 64 hash (`f360_shader_pack.c`).
+  - vulkan4xenon's `build_shaders.py --prefix f360_` compiles each to a Xenos container (`f360_bundle.c`, 34
+    entries with the instanced variants).
+  - So the console runs neither glslang nor xost. A program missing from the pack draws nothing, and its HLSL is
+    written to `shader_misses.txt` beside the XEX. To add it: run the PC build over that scene, remake the pack
+    and the bundle, and rebuild.
+  - Only 25 programs appeared in 130 s (boot, menus, the first level); later levels may add more.
+- **Console host:**
+  - The frame clock initialises the backend on its own thread (1 MB stack) and presents on flips, paced like
+    pc/main.cpp.
+  - `RSX_VK_DISPLAY`: vulkan4xenon is linked in, presents through a VK_KHR_display surface, and does no
+    per-frame readback.
+  - Checked statically: all 90 Vulkan functions the backend loads exist in vulkan4xenon's table. The 8 KB
+    vertex block check is skipped in Xenos mode (vulkan4xenon's uniform range is about 4 KB; the gathered block
+    is at most 256 registers).
+- **Pad:** `XamInputGetState` in cellPad (`F360_XSDK`): A Cross, B Circle, X Square, Y Triangle, Back Select, the
+  triggers as L2/R2, and rumble through `XamInputSetState`.
+- **Audio:** cellAudio's 256-sample block is one frame of xsdk's render driver (`xsdk_audio_*`). Submitting
+  waits for a free slot, which paces the mixer at 187.5 blocks a second. Fixed on the way: guest PCM was byte-swapped
+  unconditionally, which is wrong on a big-endian host.
+- **Build:** `-fno-branch-count-reg` (the xsdk GCC's counted-loop bug) and `-fsigned-char` on the console sources.
+  `tools/xsdk/fetch_deps.sh` fetches vulkan4xenon (2901d33) and glslang-xenon into /opt/forever360-xsdk/deps.
+- **Movies:** 16 PAMF files, 3.3 GB, copied as they are. No build has FFmpeg, PC included: cellVdec delivers no
+  pictures and the game carries on past the opening movie, so the console takes the same path. Converting them to a
+  cheap codec for the console is the next data job once frames show on hardware.
+
+## 2026-11-18: first console boot test staged (no video, input or sound yet)
+
+`tools/xsdk/build_console.sh xsdk` builds `f360.xex` (7.1 MB). Staged in `E:\Apps\forever360`: f360.xex,
+EBOOT.elf (work/elf, SHA-1 90DA1101…), rehost.bin, and `disc\PS3_GAME\...` (the whole PS3_GAME, movies included).
+The log is `f360.log` beside the XEX (stdout and stderr go there too).
+- **Console build:**
+  - xsdk thunks (`rehost_xsdk.S`): the 32-bit host ABI; host r2 saved and restored.
+  - The 49 record forms are rechecked on the whole register (`rh_platform_patch`).
+  - Guest ranges are reserved before the heap (`xsdk_title_preheap`, xsdk patch 0001). The heap is capped at 48 MB
+    (patch 0002). `vm_commit` commits pages as the runtime allocates them.
+- **Memory:**
+  - The PC run's `[memstat]` VRAM lines show where the title touched RSX local memory: +0 .. +0x05570000 in pieces
+    (71 MB) and +0x0D900000 .. +0x0D940000. The console commits +0 .. +108 MB and +0x0D800000 .. +0x0DA00000 at
+    boot, instead of the 218 MB up to the high-water mark. A level that writes past +108 MB from PPU code would
+    stop the console (no fault handler): the PC run of a level must check the spans first.
+  - `.bss` from 19.3 to 12.9 MB: the SPU function registry is sized for the game's 3,074 functions (16,384, was
+    262,144) and the lwmutex table 8,192 slots (was 65,536), both on `F360_CONSOLE` only.
+  - Estimate at the title screen: image ~28 MB, heap 48, boot commits ~122, user memory 177, stacks up to 32, HLE
+    heap ~4: ~410 of the title's 480 MB.
+- **Not there yet:** the renderer (RSX → Xenos), pad and audio backends (the console build uses the NONE ones),
+  movie decoding (no FFmpeg on the console: cellVdec delivers callbacks without pictures).
+- ps3recomp patches regenerated: 0005 is now `spu-channels-diagnostics-console-tables`, and `0006-console-port`
+  holds the big-endian, memory-map and xsdk compat changes.
+
+## 2026-11-18: the re-hosted game boots on a big-endian test host (M5 core)
+
+`console/`: the re-host core, the runtime built big-endian, the lifted SPU code. Platform linux64 is a ppc64 BE Linux
+test host under qemu-ppc64 in WSL (ELFv1, the PS3's own ABI). `tools/xsdk/build_console.sh linux64 f360` builds
+it; `tools/xsdk/run_rehost.sh <name> <s> VAR=...` runs it; logs go to work/run/<name>/rehost.log.
+- **Runtime, big-endian:**
+  - ps3recomp's libs and runtime compile for ppc64 BE (`f360_rt`). `ps3emu/endian.h` swaps are the identity on
+    big-endian hosts.
+  - `PS3RECOMP_PAD_NONE` and `PS3RECOMP_AUDIO_NONE` give hosts with no device.
+  - The SPU side: `SPU_BSWAP32` is the identity on BE. `tools/spu_lane_rewrite.py` routes every u128
+    `_u16[]`/`_u8[]` index through `SPU_H16`/`SPU_B8` (ps3types.h; identity on LE, ^1/^3 on BE): 145 indices in
+    spu_helpers.h, and the lifted SPU images at build time.
+- **Re-host core** (console/rehost):
+  - `tools/rehost_scan.py` writes work/rehost/rehost.bin: 336 stubs, 392 sc, 23,098 descriptors, 356 jump-table
+    slots. All counts match the lifter's.
+  - `rehost.c` loads the segments (data window from 0x004B0000, as on the console), copies the code to the pool and
+    patches it:
+    - stubs → `std r2,40(r1); r0 = NID; bctr rh_hle_thunk`;
+    - `sc` → per-site trampolines that keep everything but r3;
+    - descriptor code words and jump-table slots get + delta.
+  - `rehost_glue.c` supplies what ps3recomp's lifted-code scaffold did: identity `vm_base = 0`, accessors, thread
+    entry (`g_ppu_thread_entry_trampoline`), `ppu_guest_call`, `ps3_indirect_call`, and `lv2_syscall` over
+    `lv2_try_syscall`. ppu_hle.cpp, ppu_fs.cpp and ppu_sysprx.cpp are reused with a generated `ppu_recomp.h`
+    (`tools/rehost_header.py`: the lifted header's prelude, byte swaps made casts).
+- **Bugs found on the way:**
+  - The syscall thunk must restore the guest's r2: code after `sc` doesn't reload it as it does after a stub.
+  - qemu lacks the Cell's `lvlx` (353 sites; no lvrx/stvlx/stvrx). The test host emulates it in trampolines
+    (aligned lvx + lvsl/vperm against zero); the console runs it natively.
+  - HLE C code runs on the guest's stack, and savedata overflowed a small one: guest stacks get +1 MB in the console
+    build (`F360_CONSOLE`), and the main stack is 4 MB.
+- **Result (run rh6):** 120 s under qemu with the game's own code, the BE runtime and all lifted SPU programs and
+  jobs. Boot notices, save data created (`SAVE complete`), about 20 frames a second inside the emulator.
+- **Console next:**
+  - xsdk thunks: the 32-bit host ABI, host r2 saved and restored.
+  - 32-bit-mode fixes: the 49 record forms get CR0 from the full 64 bits.
+  - Memory regions: none at 0xC0000000–0xDFFFFFFF on the console, and commit as allocated.
+  - Compat headers, and a renderer.
+
+## 2026-11-18: the hang after the loading screen fixed (SPURS job chains)
+
+Diagnosed with `F360_STACKS_AT` (pc/main.cpp: suspends each other thread, unwinds its host stack, prints RVAs) and
+`F360_HLE_RING`/`F360_HLE_RING_TID` (patch 0002: the last 256 HLE calls).
+- **The main thread** blocked in `cellSpursEventFlagWait` on 0x11B12500. Its frame loop calls `cellSpursRunJobChain`
+  twice on chain 0x11B12600 and then waits on flag 0x11B12500 or 0x11B12400, alternating. Job image 9
+  (kfjob_00561F80) sets both flags with GETLLAR/PUTLLC (`F360_ATOM_WATCH`, patch 0005).
+- **Cause:** ps3recomp's `jc_start` dropped a run that arrived while the chain was still being walked. Fix (patch
+  0003): remember it (`s_jc_pending`) and walk again; the re-check after clearing `running` closes the hand-over
+  window.
+- **Fixed on the way:**
+  - JOBLIST (op 6) was skipped. It now runs the `CellSpursJobList` (numJobs, sizeOfJob, eaJobList); the scene chain
+    uses it.
+  - Job sizes are now rounded to 16 in tools/lift_spu_jobs.py: descriptors hold sizeBinary in 16-byte units, so the
+    0x5888-byte job 0x541900 is a 0x5890-byte image at dispatch.
+  - `SPURS_NO_CHAIN_EVENTS=1` (to become run_pc's default): upstream posts a synthetic "job N done" into every
+    queue attached with cellSpursAttachLv2EventQueue (a Tokyo Jungle and GT5P heuristic). Katamari's sound decoder
+    owns queue 2 and called handler N through an empty table.
+- **Now:** no blocked waits in 240 s, about 213,000 draws. The display shows black after the loading screen, so
+  rendering into the visible buffer is missing somewhere in ps3recomp's D3D12 path (PC only; the console needs its
+  own renderer anyway).
+- **Console port, first look:** the runtime is 5.5 MB of C and C++ in 320 files.
+  - Byte swaps go through `ps3emu/endian.h`, plus 155 direct swap sites in 18 files.
+  - Win32 calls appear in 43 files, but ps3recomp's POSIX path (`win32_compat.h` over pthreads and mmap) fits
+    xsdk's newlib + pthreads.
+
+## 2026-11-18: PC build past the boot notices, save creation and the opening movie, into 3D
+
+Runs work/run/boot6–21 (`tools/run_pc.ps1`, hidden; PAD_SCRIPT for input).
+- **SPU:**
+  - `PORT_SPU_INPUTS` lifts the two embedded SPU ELFs: the GCM job server (82,632 bytes) and the sound engine
+    `bnusCoreSpu` (102,284).
+  - The 10 SPURS job binaries ("JOBCRT Ver11", raw images entered at LS 0) aren't ELFs.
+    `tools/lift_spu_jobs.py` wraps each as an SPU ELF at base 0, lifts it with ps3recomp's `build_spu_workloads.py`
+    into work/spu_jobs, and registers it under its raw-binary FNV-1a-64, the fingerprint job dispatch computes.
+    Sizes come from (start, size) word pairs in the data segment (table at 0x6B611C).
+  - No SPU program is dropped any more.
+- **SPURS queues, three fixes** (patch 0003):
+  1. `cellSpursQueuePopBody(queue, buffer, isPeek, isBlocking)` was unimplemented, so it returned CELL_OK without
+     data. The game talks to its sound engine (task 1) by pushing a `STAT` command and popping replies until
+     `END `.
+  2. ps3recomp's push is off unless `SPURS_QUEUE_PUSH=1`; run_pc.ps1 now sets it.
+  3. **Queue header layout:** the SPU side reads the element size at +0x08 and the buffer at +0x10 (a doubleword).
+     The evidence is bnusCoreSpu's GET at 0x172BC and PUT at 0x16AA4, built from the line GETLLAR'd to LS 0x80.
+     Upstream wrote size at +0x10, depth at +0x14 and buffer at +0x18, so the task's DMAs went to EA 0x20 with size
+     0 (`[mfc] REJECTED`).
+  - Now each command wakes the task and each reply pops as `END `.
+- **Save data** (patch 0004, `F360_SAVEDATA_FIRMWARE_CBRESULT`): the callback's ERR_NODATA must end AutoLoad2 with
+  CELL_SAVEDATA_ERROR_CBRESULT. The game switches on (result − CBRESULT) over CBRESULT..0x8002B408. Upstream returned
+  NODATA, which AutoLoad2 then mapped to CELL_OK for flOw, and the game looped through "Recovering data..." 370
+  times. Now: no data, then "create save data?" Yes, then AutoSave2 writes the save.
+- **Input:** the notices wait for a press (the star is the prompt). The save dialog needs LEFT, then CROSS for Yes.
+  START skips the opening movie, after which the game goes on to Movie/OsEn/MAIN_01.pam.
+- **Movies:** cellSail's HLE decodes nothing. Start completes, then the player drops to OPENED, and Katamari calls
+  PlayerStart again each update until START skips. Proper playback belongs to M9 (PAMF → converted offline).
+  Unresolved cellSail 0x69793952 is `cellSailPlayerUnsubscribeEvent` (events 4, 5, 7, 8, 9, 10), harmless.
+- **3D:** after the movie it drew the King of All Cosmos and a loading screen with the mushroom spinner
+  (work/run/boot21/frames).
+  - **Then presents stop** about 50 s into the run, with no crash report: the next blocker.
+- **Open:** dynamically rendered dialog text shows only some glyphs (e, s, o), probably the glyph texture's updates
+  not reaching the D3D12 texture cache (to try: TEX_NOCACHE=1). Unresolved: cellFontGetVerticalLayout,
+  cellFontInitLibraryFreeTypeWithRevision, cellSpursTaskAttributeSetExitCodeContainer, two cellL10n NIDs
+  (0xF9B1896D, 0x2AD091C6).
+- `PS3_HLE_TOP_N` (patch 0002) lists more than the top 10 imports. The build script now skips patches already
+  applied, applies those that apply cleanly, and warns if the checkout has newer edits.
+
+## 2026-11-18: PC build boots to the autosave notice; two TOCs; jump tables are the only .text reads
+
+- **First boots (work/run/boot1–3):**
+  - The game ran its C runtime start and then failed in `malloc`: the heap pointer came from TOC slot r2−0x42EC
+    with r2 = 0. That gave null-page traffic, then endless recursion in `func_0043B230` and a stack overflow.
+  - The focus watcher showed no foreground change during the run (work/run/focus_boot1.log).
+- **The EBOOT has two TOCs:** 0x005CAD48 (10,213 functions) and 0x005DAC64 (6,134, 0x154EC8–0x4B2588, the libc,
+  allocator and libraries side). Linker stubs switch between them (`std r2,0x28(r1); addis/addi r2,+0xFF1C; b`).
+  - So r2 matters more here than in a one-TOC title, where a stale slot usually holds the right value anyway.
+- **Cause, found with the F360_ENTRY_CHECK build:** ps3recomp's fast path for `sys_lwmutex_lock` and
+  `sys_lwmutex_unlock` (`hle_fast`, registered in ppu_sysprx.cpp) returned before the import stub's
+  `std r2,0x28(r1)`. The caller's `ld r2,0x28(r1)` then read the fresh frame's 0.
+  - Fixed by `tools/ps3recomp/patches/0002-hle-fast-path-toc-save.patch`.
+  - That build (`tools/build_pc.cmd trace`, pc/build-trace) checks r2 on every lifted function entry:
+    `tools/instrument_lift.py` redefines `PPU_MM_SNAP`.
+  - `tools/toc_reload_check.py` also showed that all 17,241 lifted r2 reloads after direct calls follow a stub that
+    saves r2.
+- **Boot 4:** 60 s and over 10,000 draws. It stops on the autosave notice (drawn right, fonts included), with three
+  SPU programs dropped for lack of lifted images (82,632, 102,284 and 4,688 bytes). Next: `PORT_SPU_INPUTS`.
+- **`.text` as data (C1's open item), answered for boot:** 29 trapped pages, all inline switch jump tables (relative
+  words after a `bctr`, the base loaded from a TOC slot). 28 matched the pattern directly; the long table at
+  0x4432C0 was checked by hand. No other code read `.text`.
+  - **Console consequence (M5):** the re-hosting tool repoints each dispatcher's table-base TOC slot at the `.jit`
+    copy (guest + 0x82080000). The table read and the computed `bctr` target then both land in the pool, and the
+    window still starts at 0x004B0000. The lift found 356 dispatchers.
+  - Still to see: gameplay paths may reach other tables, so the trap stays on in PC runs.
+
+## 2026-11-18: M2 started: the PC reference build
+
+- **The phase 1 lift had no `--hle-stubs`**, so every firmware call would have run a raw import stub. Re-lifted with
+  `tools/lift_ppu.ps1`: `--hle-stubs work/loader/EBOOT/EBOOT.imports.json --code-end 0x4b536c` (end of the import
+  stub section, the last executable one).
+  - Result: 22,687 functions, all 336 imports as `ps3_hle_call`, 277 MB in 8 TUs. The old lift was 1 GB because
+    read-only data was lifted as code.
+- **ps3recomp:** upstream sp00nznet (de4f090) in deps/ps3recomp, not ratchet-tod-recomp's fork (Re-TeRo17, branch
+  tod-1.3).
+  - The fork adds lifter speed options (`--nonvolatile-locals`) and Tools of Destruction hooks and native paths.
+    A reference build wants the general runtime.
+  - The fork is fetched as remote `tero` for when we need its fixes.
+- **Project:** pc/ (from ps3recomp's templates/project, changes marked "forever360"). Built by `tools/build_pc.cmd`:
+  VS 2022 x64, clang-cl 22.1.8, Ninja, Release.
+  - The lifted TUs use ratchet's flags (`-march=x86-64-v3`, `-fwrapv`, no contraction, no math errno) and sit in an
+    object library with a job pool of 3, because each TU needs several GB.
+  - `/MAP` names crash RVAs.
+- **Test runs never take focus:** `tools/ps3recomp/patches/0001-hidden-window.patch` adds `PS3RECOMP_HIDDEN_WINDOW=1`,
+  which shows the window off-screen with `SW_SHOWNOACTIVATE`, `WS_EX_NOACTIVATE` and outside the taskbar. Both
+  backends otherwise create `WS_VISIBLE` windows at default positions, and Windows activates those.
+  - `tools/run_pc.ps1` runs hidden, with `PS3_MUTE` (the game's audio path runs, silent output), `PAD_NO_KEYBOARD`,
+    `PAD_SCRIPT` for input and `CELLMARK_DUMP*` for frames.
+  - Patch files must be written with `git diff --output`: PowerShell's `Out-File` turns them into CRLF and they stop
+    applying.
+- **`.text` trap (C1's open item):** `F360_TRAP_TEXT=1` makes guest 0x00010000–0x004B1FFF no-access after the load
+  and logs the first access to each page with its host RVA (pc/main.cpp).
+- **SPU:** first boots run the game's SPU programs in ps3recomp's SPU interpreter. Lifting them (`PORT_SPU_INPUTS`)
+  comes with M3, since C2 needs native timings.
+
+## 2026-11-18: probe A run 2: C1 met, re-hosted code 102x faster than lifted C
+
+Log: work/probe_a/console2/probe_a.log.
+- **Low memory before xsdk's first malloc** (from the pre-heap hook): 0x00010000 +0x60000 is committed read-write
+  (private, its own allocation), and everything from 0x00070000 is free. So the 384 KB block is the kernel's or
+  XAM's, made at launch, and no title can have it. The claim of 0x00010000–0x00810000 was refused (0xC0000018). The
+  fallback, 0x004B0000–0x00810000, was granted, and the heap then started at 0x00810000.
+- **Loading:** the code segment went in from 0x004B0000 (the first 0x4A0000 bytes left out), and the data segment
+  went in whole. The code copied into the `.jit` pool at 0x82090000, with guest-to-host delta 0x82080000.
+- **Correctness:** the re-hosted 0x2537b0 returned through the thunk and wrote the same object as the lifted C, word
+  for word. Its output: matrix index 2 at +0x210 has scale 0.015 on the diagonal and translation (1.5, −2.25, 3.0,
+  1). The flags word at +0x390 went from 0x10 to 0x14 (bit 0x4 ORed in, so repeated calls rewrite the same output).
+- **Timing over 100,000 calls each:** re-hosted 170 ns a call (about 545 cycles for about 190 guest instructions,
+  thunk included); lifted 17.4 µs, so the ratio is 101.9.
+- **Why the lifted version is that slow:**
+  - It compiles to 2,726 instructions with 453 stores and 628 loads, plus 40 out-of-line calls to ps3recomp's VMX
+    helpers (`vmx_vmaddfp` ×32 at 128 instructions each, `vmx_vaddfp` ×8 at 148).
+  - Those helpers move each lane between bytes, integer and float registers through memory, which stalls on
+    load-hit-store every time on Xenon.
+  - So about 8,000 executed instructions at about 7 cycles each.
+- **Decision confirmed:** re-host the PPU code on the console. Lifted C stays for the PC reference build and as the
+  per-function fallback.
+- **Open from C1:** does the game read `.text` as data? It would have to for the 0x00010000–0x004B2938 gap to
+  matter; M2 traps it on PC.
+
+## 2026-11-18: probe A run 1 on the console: window refused; run 2 staged
+
+- Log: work/probe_a/console1/probe_a.log. `NtAllocateVirtualMemory(0x00010000, 8 MB)` from `.preinit_array` returned
+  0xC0000018 (STATUS_CONFLICTING_ADDRESSES). At `main`:
+  - 0x00010000 +0x60000 committed read-write, an allocation that isn't the heap;
+  - 0x00070000 +0x10000 committed, the heap's first 64 KB (a malloc returned 0x000702F0);
+  - 0x00080000 +0x1D460000 reserved, the rest of the heap's 468 MB reservation.
+- **Cause, the heap:** `xsdk_start` calls `xsdk_lock_init`, whose `malloc` makes `sbrk` reserve all the title's
+  free memory at the lowest address the kernel has, before the preinit array runs. A title can't run anything
+  earlier without changing xsdk.
+- **Fix:** `tools/xsdk/patches/0001-title-preheap-hook.patch`, a weak `xsdk_title_preheap()` called first in
+  `xsdk_start`. The build script applies it to forever360's own xsdk checkout and rebuilds libxsdk.a. Titles without
+  the hook are unchanged.
+- **The 384 KB at 0x00010000:** xsdk's init before preinit makes no allocation of that size (GPU memory comes from
+  `MmAllocatePhysicalMemoryEx`), so it's probably the kernel's or XAM's, made at launch. Run 2 maps low memory
+  from the hook, before any xsdk allocation, to tell.
+- **It doesn't block re-hosting:** 0x00010000–0x004B2938 is the ELF header and `.text`, which runs from the `.jit`
+  copy. Read-only data starts at 0x004B536C. The guest window only needs 0x004B0000–0x007F97A0 plus scratch,
+  provided the game never reads its own code as data. The PC build (M2) can check that by trapping data reads of
+  `.text`.
+- Run 2 (staged 2026-11-18, same folder; run 1's log renamed probe_a_run1.log) claims 0x00010000–0x00810000 from the
+  hook, else 0x004B0000–0x00810000, loads only what falls in the window, and copies the code into the pool from the
+  file.
+
+## 2026-11-17: console probe A built and staged (M1, condition C1)
+
+- Sources: probes/probe_a (main.c, rehost.S, glue.cpp, CMakeLists.txt). Build: `tools/xsdk/build_probe_a.sh` in
+  the CTR360-XSDK distro (own xsdk checkout `/opt/forever360-xsdk/deps/xsdk` at 9e6de98, shared toolchain
+  `/opt/ctr360-xsdk/toolchain` read only). Game-derived input: `tools/probe_a_prepare.py` → work/probe_a.
+- Staged to `E:\Apps\forever360`: probe_a.xex + the user's decrypted EBOOT.elf (read at run time; the XEX carries
+  no game code). The log lands beside it as probe_a.log.
+- What it checks: window at 0x00010000 (8 MB) claimed from `.preinit_array`, before the first malloc; the EBOOT's
+  segments loaded there; the whole code segment copied into a 6 MB `.jit` pool at 0x82090000 (guest→host delta
+  0x82080000); guest function 0x2537b0 called through `rehost_call` (r2 = guest TOC) vs ps3recomp's lifted C of the
+  same function; outputs compared word by word; 100,000 calls of each timed.
+- Lifted C of 0x2537b0 (752 bytes of PowerPC) compiled to ~10.9 KB with the xsdk GCC at -O2: about 14x. The whole
+  game lifted would be ~70 MB of code against a 32 KB L1 instruction cache per core.
+- Host thunk keeps LR and host r2 in its own frame. Facts it relies on (xsdk docs/HARDWARE.md): the console never
+  writes within 1348 bytes below r1 (PS3 red zone is 288); the 360 convention passes 8-byte slots in r3–r10.
+- Lifted sources contain cp1252 bytes in comments: read them as latin-1. The lifted prelude needs `mulhd`/`mulhdu`
+  in place of `__int128` on the 32-bit target, and its `vm_read*` names are also function-like macros.
+
+## 2026-11-17: phase 1 done, phase 2 started
+
+- Report: docs/FEASIBILITY.md. Recommendation: go, with conditions C1–C5. The user asked to proceed into phase 2 on
+  a go or conditional go without a separate review stop.
+- **Decision (proposed in the report): re-host the PPU code instead of lifting it to C for the console.** Reason: the
+  PPU and Xenon run the same instructions; the census found 49 record forms, no r13 use, standard float VMX only.
+  ps3recomp's lifted C (context struct in memory) would stall on Xenon's load-hit-store. The PC reference build still
+  uses ps3recomp's lifted C.
+- Game data lives in `Katamari Forever [BLUS30336]/` in the project folder (the brief said `game/`).
+- RPCS3 `--decrypt <file>` decrypts one file per call, headless, without taking focus (focuswatch logs
+  work/focus_decrypt*.log). Decrypted EBOOT: work/elf/EBOOT.elf; firmware modules: work/fw/*.prx.
+- RPCS3 `--headless` with a savestate path does not boot it (log stops after "Mounted /app_home"); gameplay
+  measurements came from the user playing with work/probe/play_config.yml (their own config, GETLLAR busy wait 0).
+- RPCS3 runs write `F:\downloads\rpcs3\log\RPCS3.log`; the root RPCS3.log is a stale 2025 file.
+- RPCS3's SPU cache (`cache/BLES00658/.../spu-*-tane.dat`): records are be u16 crc, be u16 size in words, be u32 LS
+  address, then the words.
+- Embedded SPU code in the EBOOT: ELF `gcl_gcm_scene2_client` at file 0x53A180, ELF `bnusCoreSpu.elf` at 0x554500;
+  10 SPURS jobs (`JOBCRT Ver11` at 0x528db0, 0x529eb0, 0x530730, 0x531930, 0x537230, 0x5391b0, 0x54e4b0, 0x54fa30,
+  0x551fb0, 0x553230; binary starts 0x30 earlier). The job at vaddr 0x547200 is used by MonoMan; 0x541900 by
+  MapData. Table of (binary, size) pairs at vaddr 0x6b611c.
+- xSDK facts that shape the design (azahar360/external/xsdk docs): code runs only from image sections (`.jit`
+  section, `xsdk_code_flush`); `MAP_FIXED` refused; newlib heap reserved by the kernel at 0x00070000; titles run in
+  32-bit mode; LR keeps only its low word across interrupts; the title has 480 MB of pages.

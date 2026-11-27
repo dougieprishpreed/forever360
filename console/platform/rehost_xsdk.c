@@ -1,0 +1,574 @@
+/* forever360 re-host platform layer: the console (xsdk, 32-bit mode). rehost.h has the contracts.
+ *
+ * Guest memory is identity-mapped. The ranges the runtime uses are reserved first thing (xsdk_title_preheap, before
+ * xsdk's heap takes the address space) and committed as the runtime allocates them (rh_commit, through vm_commit):
+ * the console has no fault handler, so nothing may touch a page before it is committed. The heap's own reservation
+ * is capped (xsdk_heap_reserve_limit) so both fit the title's 767 MB of address space. */
+#include "rehost.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xsdk/jit.h"
+#include "xsdk/kernel.h"
+#include "xsdk/log.h"
+#include "xsdk/thread.h"
+
+/* What the host heap may grow to (tools/xsdk/patches/0002-heap-reserve-limit.patch). */
+const uint32_t xsdk_heap_reserve_limit = 48u << 20;
+
+/* Reserved at boot; `commit` bytes from the start committed at once. vm.h's F360_XSDK map. Everything stays below
+ * 0x2FFF0000, where the title's 4 KB-page space ends (probe A); the first hardware run had RSX local memory at
+ * 0x25000000 +256 MB and the SPU windows at 0x36000000, both refused (0xC000000D), and froze at the first write. */
+#define RSX_LOCAL 0x20000000u                    /* vm.h VM_RSX_LOCAL_BASE */
+static const struct { uint32_t addr, size, commit; } k_ranges[] = {
+    { 0x004B0000u, 0x00360000u, 0x00360000u },   /* the EBOOT's read-only data, data and bss (+ scratch) */
+    { 0x04000000u, 0x04000000u, 0 },             /* HLE heap, audio ports, sys_vm (above xsdk's 48 MB heap) */
+    { 0x08000000u, 0x00200000u, 0x00200000u },   /* SPU local store windows */
+    { 0x0D000000u, 0x01000000u, 0 },             /* SPU segment tables and staged images (lv2_register.c, ppu_sysprx.cpp) */
+    { 0x0E000000u, 0x00100000u, 0x00100000u },   /* sys_initialize_tls blocks (lv2_register.c) */
+    /* The runtime's fixed scratch: cellGcmInit's context and the net errno cell (ppu_sysprx.cpp gcm_guest_alloc,
+     * 0x0F800000 up; hw03's fault), save data's callback structs (0x0F900000, rehost_main.c sets the region; its
+     * default 0x024E0000 is inside xsdk's heap) and game data's (cellGame.c, 0x0F920000). */
+    { RH_SCRATCH_BASE, 0x00300000u, 0x00300000u },
+    { 0x0FB00000u, 0x00500000u, 0x00500000u },   /* the main thread's stack (rehost_main.c) */
+    { 0x10000000u, 0x0D800000u, 0 },             /* user memory (sys_memory_allocate) */
+    { 0x1D800000u, 0x02000000u, 0 },             /* guest thread stacks */
+    { 0x1F800000u, 0x00800000u, 0x00100000u },   /* labels, control register, offset tables (HLE inject) */
+    /* RSX local memory, the 249 MB cellGcmSys reports: reserved whole, committed in the spans below. */
+    { RSX_LOCAL, 0x0F900000u, 0 },
+};
+enum { N_RANGES = sizeof k_ranges / sizeof k_ranges[0] };
+static NTSTATUS s_status[N_RANGES];
+
+/* RSX local memory the game writes from PPU code must be committed before it does (no fault handler). On PC the
+ * title screen had touched 71 MB in these spans (pc/main.cpp [memstat] VRAM lines, 2026-11-18): +0 .. +0x05570000
+ * in pieces and +0x0D900000 .. +0x0D940000. The low span is committed with a 22 MB margin for levels. */
+static const struct { uint32_t addr, size; } k_rsx_spans[] = {
+    { RSX_LOCAL, 0x06C00000u },                  /* +0 .. +108 MB */
+    { RSX_LOCAL + 0x0D800000u, 0x00200000u },    /* +0x0D800000 .. +0x0DA00000 */
+};
+static NTSTATUS s_rsx_status[2];
+
+void xsdk_title_preheap(void);
+void xsdk_title_preheap(void)
+{
+    for (unsigned i = 0; i < N_RANGES; i++) {
+        void* base = (void*)(uintptr_t)k_ranges[i].addr;
+        uint32_t size = k_ranges[i].size;
+        s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE, PAGE_READWRITE, 0);
+        if (NT_SUCCESS(s_status[i]) && k_ranges[i].commit) {
+            base = (void*)(uintptr_t)k_ranges[i].addr;
+            size = k_ranges[i].commit;
+            s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+        }
+    }
+    /* The RSX spans are committed by rh_memory_init, after the fault handler is up, and only if pages can't come on
+     * first touch there. */
+}
+
+/* ---- memory on first touch (hw10 sweep, 2026-11-21) ------------------------------------------------------------
+ * The title had ~43 MB free before drawing anything: the game's 186 MB heap (sys_memory_allocate) and 110 MB of RSX
+ * spans were committed whole, while the test host saw ~87 MB of main memory ever written. Once the fault handler
+ * commits a page where code first touches it (demand_commit, below), those can stay reserved. That path never fired
+ * on hardware before, so rh_memory_init checks it first on a page of its own and falls back to committing as
+ * before. Stacks are never left to it (a fault on the faulting thread's own stack can't be handled), nor buffers the
+ * kernel reads or writes (cellFs, sys_fs and save data commit theirs). */
+static int s_lazy;
+static volatile uint32_t s_lazy_bytes;   /* reserved, left to first touch */
+int rh_commit(uint32_t addr, uint32_t size);   /* below */
+
+enum { RH_SELFTEST_PAGE = 0x1D7F0000u };   /* the top 64 KB of the user range, past the 213 MB the game is offered */
+
+void rh_memory_init(void)
+{
+    volatile uint32_t* probe = (volatile uint32_t*)(uintptr_t)RH_SELFTEST_PAGE;
+    const uint32_t before = g_f360_demand_commits;
+    probe[0] = 0xF360F360u;                       /* faults; the handler commits the 64 KB and the store runs again */
+    probe[0x3FFF] = probe[0] ^ 0x0F0F0F0Fu;
+    /* hw11: this compared against 0xFF6FFF6F, a wrong XOR: F360F360 ^ 0F0F0F0F is FC6FFC6F. The handler had committed
+     * the page and both stores had landed (1 demand commit), but the test failed, so the game's 186 MB heap and the
+     * 110 MB of RSX spans were committed whole and the tutorial ran out of memory (textures and sbrk failed). */
+    const uint32_t got0 = probe[0], got1 = probe[0x3FFF];
+    const int ok = got0 == 0xF360F360u && got1 == 0xFC6FFC6Fu && g_f360_demand_commits == before + 1;
+    {   void* base = (void*)(uintptr_t)RH_SELFTEST_PAGE;
+        uint32_t size = 0x10000u;
+        (void)NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0); }
+    s_lazy = ok;
+    for (unsigned i = 0; i < 2; i++) {
+        if (s_lazy) { s_rsx_status[i] = 0; s_lazy_bytes += k_rsx_spans[i].size; continue; }
+        void* base = (void*)(uintptr_t)k_rsx_spans[i].addr;
+        uint32_t size = k_rsx_spans[i].size;
+        s_rsx_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+    }
+    xsdk_log_write("[rehost] memory on first touch: self-test %s (%u demand commit, read %08X %08X) -> %s",
+                   ok ? "passed" : "FAILED", (unsigned)(g_f360_demand_commits - before), (unsigned)got0, (unsigned)got1,
+                   s_lazy ? "the game's heap and the RSX spans take pages as they're touched"
+                          : "everything committed up front, as before");
+}
+
+/* vm.h vm_commit_lazy: 1 when the range is left to first touch (its pages come zero), else commits it (0, or -1). */
+int rh_commit_lazy(uint32_t addr, uint32_t size)
+{
+    if (s_lazy && size >= 0x100000u && addr >= 0x10000000u && addr + size <= RH_SELFTEST_PAGE) {
+        __atomic_fetch_add(&s_lazy_bytes, size, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return rh_commit(addr, size);
+}
+
+/* vm.h vm_decommit_lazy: a freed lazy range's pages go back; the next touch brings zero pages again. */
+void rh_decommit_lazy(uint32_t addr, uint32_t size)
+{
+    if (!s_lazy || addr < 0x10000000u || addr + size > RH_SELFTEST_PAGE) return;
+    void* base = (void*)(uintptr_t)addr;
+    uint32_t bytes = size;
+    (void)NtFreeVirtualMemory(&base, &bytes, MEM_DECOMMIT, 0);
+}
+
+uint32_t rh_lazy_reserved_mb(void) { return s_lazy ? s_lazy_bytes >> 20 : 0; }
+
+/* xsdk patch 0006 (src/file.c read_at/write_at): every file read's and write's buffer, just before NtReadFile or
+ * NtWriteFile takes it. The kernel's own access to a page that is reserved and not committed fails the call instead of
+ * faulting into demand_commit, so a buffer in guest memory is touched here first, a byte a page: each first touch
+ * commits its page as a read by the game would. The last sweep had cellFs and sys_fs commit their buffers, but with
+ * memory on first touch (that sweep) any read into a page the game never wrote went to the kernel uncommitted:
+ * cellSail's movie headers (fread into guest memory), save data, fonts, game data, the image decoders, all through
+ * newlib's fread. A read only: writing the byte back could undo another thread's store. Committed pages cost a load. */
+void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes);
+void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes)
+{
+    const uint32_t lo = 0x004B0000u, hi = 0x2FFF0000u;
+    const uint32_t heap_lo = 0x00810000u, heap_hi = heap_lo + xsdk_heap_reserve_limit;   /* committed, never lazy */
+    const uint64_t start = (uint64_t)(uintptr_t)buffer, end_full = start + length_bytes;
+    if (!length_bytes || start >= hi || end_full <= lo) return;
+    const uint32_t a = start < lo ? lo : (uint32_t)start;
+    const uint32_t end = end_full > hi ? hi : (uint32_t)end_full;
+    for (uint32_t p = a & ~0xFFFu; p < end; p += 0x1000u) {
+        if (p >= heap_lo && p < heap_hi) { p = heap_hi - 0x1000u; continue; }
+        (void)*(volatile const uint8_t*)(uintptr_t)p;
+    }
+}
+
+/* The ranges are claimed before main; this reports them (and fails if one was refused). */
+int rh_map_fixed(uint32_t addr, uint32_t size)
+{
+    for (unsigned i = 0; i < N_RANGES; i++)
+        if (k_ranges[i].addr == addr) {
+            xsdk_log_write("[rehost] range 0x%08X +0x%08X (0x%X committed): status 0x%08X", addr, k_ranges[i].size,
+                           k_ranges[i].commit, (unsigned)s_status[i]);
+            return NT_SUCCESS(s_status[i]) ? 0 : -1;
+        }
+    (void)size;
+    return -1;
+}
+
+void rh_report_ranges(void)
+{
+    for (unsigned i = 0; i < N_RANGES; i++) (void)rh_map_fixed(k_ranges[i].addr, k_ranges[i].size);
+    for (unsigned i = 0; i < 2; i++)
+        xsdk_log_write("[rehost] RSX span 0x%08X +0x%08X committed: status 0x%08X", k_rsx_spans[i].addr,
+                       k_rsx_spans[i].size, (unsigned)s_rsx_status[i]);
+}
+
+/* vm_commit (vm.h): commit pages in a reserved range; recommitting is harmless. */
+int rh_commit(uint32_t addr, uint32_t size)
+{
+    void* base = (void*)(uintptr_t)(addr & ~0xFFFu);
+    uint32_t bytes = ((addr + size + 0xFFFu) & ~0xFFFu) - (addr & ~0xFFFu);
+    const NTSTATUS st = NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT, PAGE_READWRITE, 0);
+    if (!NT_SUCCESS(st)) {
+        static int n = 0;
+        if (n++ < 16) xsdk_log_write("[rehost] commit 0x%08X +0x%X failed: 0x%08X", addr, size, (unsigned)st);
+        return -1;
+    }
+    return 0;
+}
+
+void* rh_code_pool(size_t bytes, size_t* got)
+{
+    void* pool;
+    size_t n;
+    xsdk_jit_pool(&pool, &n);
+    if (n < bytes) { xsdk_log_write("[rehost] .jit pool 0x%zX bytes, need 0x%zX", n, bytes); return NULL; }
+    *got = n;
+    return pool;
+}
+
+void rh_code_flush(void* p, size_t bytes)
+{
+    xsdk_code_flush(p, bytes);
+    __asm__ volatile("sync; isync" ::: "memory");
+}
+
+static uint32_t rd(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void wr(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+/* 32-bit mode: a record form sets CR0 from the low 32 bits of its result; the PS3 runs in 64-bit mode and sets it
+ * from all 64. The game has 49 (37 subf., 12 addic.; docs/FEASIBILITY.md census). Each runs in a trampoline as it
+ * was, then `cmpdi cr0,rD,0` sets CR0 from the whole register (SO from XER, as the record form does). */
+size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, intptr_t delta, uint8_t* extra,
+                         size_t extra_size)
+{
+    (void)code_va; (void)delta;
+    size_t used = 0;
+    unsigned n = 0;
+    for (uint32_t off = 0; off + 4 <= code_size; off += 4) {
+        const uint32_t w = rd(code + off), op = w >> 26;
+        int rd_field;
+        if (op == 31 && (w & 1) && ((w >> 1) & 511) == 40) rd_field = (w >> 21) & 31;    /* subf. (XO 40, OE any) */
+        else if (op == 13) rd_field = (w >> 21) & 31;                                     /* addic. */
+        else continue;
+        if (used + 16 > extra_size) break;
+        uint8_t* t = extra + used;
+        wr(t + 0, w);
+        wr(t + 4, 0x2C200000u | (uint32_t)rd_field << 16);                               /* cmpdi cr0,rD,0 */
+        const uint64_t from = (uint64_t)(uintptr_t)(t + 8), back = (uint64_t)(uintptr_t)(code + off + 4);
+        wr(t + 8, 0x48000000u | ((uint32_t)(back - from) & 0x03FFFFFCu));
+        wr(code + off, 0x48000000u | ((uint32_t)((uint64_t)(uintptr_t)t - (uint64_t)(uintptr_t)(code + off)) &
+                                      0x03FFFFFCu));
+        used += 16;
+        n++;
+    }
+    xsdk_log_write("[rehost] 32-bit mode: %u record forms rechecked on the whole register", n);
+    /* 32-bit mode also takes XER[CA] from bit 32. Of the game's 662 carry producers only one has its carry read
+     * (work/besweep/carry_sites.py over the whole .text): `addic rT,rS,-1; subfe rD,rT,rS`, the 64-bit `rS != 0`, in
+     * the script interpreter's `!=` (0x457C78, rS = a ^ b): on the console it compared the low words alone. The subfe
+     * becomes a branch to `cntlzd rD,rS; srdi rD,rD,6; xori rD,rD,1`, the same answer from all 64 bits with no carry
+     * (rT keeps rS - 1 from the addic, as before; nothing after reads CA). */
+    unsigned nc = 0;
+    for (uint32_t off = 0; off + 8 <= code_size; off += 4) {
+        const uint32_t a = rd(code + off), s = rd(code + off + 4);
+        if ((a >> 26) != 12 || (a & 0xFFFFu) != 0xFFFFu) continue;                        /* addic rT,rS,-1 */
+        const uint32_t rt = (a >> 21) & 31, rs = (a >> 16) & 31;
+        if ((s >> 26) != 31 || (s & 0x7FFu) != (136u << 1)) continue;                     /* subfe (no OE, no Rc) */
+        const uint32_t sd = (s >> 21) & 31, sa = (s >> 16) & 31, sb = (s >> 11) & 31;
+        if (sa != rt || sb != rs || rt == rs) continue;
+        if (used + 16 > extra_size) break;
+        uint8_t* t = extra + used;
+        wr(t + 0, 0x7C000074u | rs << 21 | sd << 16);                                      /* cntlzd rD,rS */
+        wr(t + 4, 0x78000000u | sd << 21 | sd << 16 | 26u << 11 | 12u << 5 | 1u << 1);      /* rldicl rD,rD,58,6 */
+        wr(t + 8, 0x68000001u | sd << 21 | sd << 16);                                      /* xori rD,rD,1 */
+        const uint64_t from = (uint64_t)(uintptr_t)(t + 12), back = (uint64_t)(uintptr_t)(code + off + 8);
+        wr(t + 12, 0x48000000u | ((uint32_t)(back - from) & 0x03FFFFFCu));
+        wr(code + off + 4, 0x48000000u | ((uint32_t)((uint64_t)(uintptr_t)t - (uint64_t)(uintptr_t)(code + off + 4)) &
+                                          0x03FFFFFCu));
+        used += 16;
+        nc++;
+    }
+    xsdk_log_write("[rehost] 32-bit mode: %u carry tests made 64-bit", nc);
+    /* RSX local memory is at RSX_LOCAL on the console (vm.h); the PS3 and the PC have it at 0xC0000000, and the game
+     * tests addresses against that itself:
+     * - its texture and vertex-array binders pick the location with `cmplw addr,0xBFFFFFFF; bgt` (local, else main),
+     *   beside each cellGcmAddressToOffset call (0x370B74, 0x4A6E78 and seven more; work/besweep/a2o*.sh). On the
+     *   console every local address fell below it, so the RSX got main memory at the local offset and the renderer
+     *   read whatever IO-mapped main memory sat there (hw13: 65 of 68 file textures wrong, 53 of them all zero, the
+     *   ground black, the Prince missing). The constant becomes RSX_LOCAL - 1: everything the guest has below it is
+     *   main memory, stacks and the HLE window.
+     * - the file loader (0x1A91E0) asks `dst + 0x40000000 <= 0x0FFFFFFF` (a destination in local memory) to inflate
+     *   into a buffer and copy it over; the console took the direct path. The addend becomes -RSX_LOCAL. */
+    unsigned nl = 0, na = 0;
+    for (uint32_t off = 0; off + 4 <= code_size; off += 4) {
+        const uint32_t w = rd(code + off);
+        if ((w & 0xFC1FFFFFu) == 0x3C00BFFFu) {                                           /* lis rA,0xBFFF */
+            const uint32_t ra = (w >> 21) & 31, ori = 0x6000FFFFu | ra << 21 | ra << 16;   /* ori rA,rA,0xFFFF */
+            for (uint32_t k = 1; k <= 16 && off + 4 * k + 4 <= code_size; k++)
+                if (rd(code + off + 4 * k) == ori) {
+                    wr(code + off, (w & 0xFFFF0000u) | ((RSX_LOCAL - 1u) >> 16));
+                    nl++;
+                    break;
+                }
+        } else if ((w & 0xFC00FFFFu) == 0x3C004000u && ((w >> 16) & 31) && off >= 4 && off + 16 <= code_size) {
+            /* addis rD,rS,0x4000 beside lis rX,0x0FFF / ori rX,rX,0xFFFF / cmplw crN,rD,rX */
+            const uint32_t rdd = (w >> 21) & 31;
+            int lis = 0, ori = 0, cmp = 0;
+            for (uint32_t k = 0; k < 6; k++) {
+                const uint32_t v = rd(code + off - 4 + 4 * k), rx = (v >> 21) & 31;
+                if ((v & 0xFC1FFFFFu) == 0x3C000FFFu) lis = 1;
+                if ((v & 0xFC00FFFFu) == 0x6000FFFFu && ((v >> 16) & 31) == rx) ori = 1;
+                if ((v & 0xFC6007FEu) == 0x7C000040u && ((v >> 16) & 31) == rdd) cmp = 1;    /* cmplw crN,rD,rB */
+            }
+            if (lis && ori && cmp) {
+                wr(code + off, (w & 0xFFFF0000u) | ((0x10000u - (RSX_LOCAL >> 16)) & 0xFFFFu));
+                na++;
+            }
+        }
+    }
+    xsdk_log_write("[rehost] RSX local memory at 0x%08X: %u location tests and %u loader range tests moved from "
+                   "0xC0000000 (9 and 1 expected)", RSX_LOCAL, nl, na);
+    return used;
+}
+
+/* ---- hardware threads ---------------------------------------------------------------------------------------- */
+/* 3 cores, 2 hardware threads each. The game's main thread keeps 0; its other PPU threads share 1, as on the PS3's
+ * second PPU thread; the renderer (FIFO drain and Vulkan) has 2 to itself; SPU work takes 3 to 5 in turn; the
+ * xsdk audio callback is on 4 already (GUIDE.md, Audio); the log flusher and the heartbeat sit on 5. Until this,
+ * every thread ran on the main thread's hardware thread 0: the first two hardware runs. */
+/* hw22: SPU work no longer takes 3 to 5 in turn. The sound engine's task keeps its SPU thread busy ~97% of the time
+ * (real work: ~54,000 DMAs a second, 77% of a PC core), and hw21's job workers, placed in turn among the SPU threads,
+ * shared its hardware thread: a job there waited out the other thread's time slice (images 2 and 8 at 10-12 ms a job,
+ * from 0.4-0.6), and the main thread waited for the list's last job. So every SPU thread goes to 5, beside the log
+ * flusher and the heartbeat, and the job list workers (F360_HW_JOB) to 3 and 1 in turn, which share their cores
+ * with the renderer and the main thread but no hardware thread with anything busy; 4 is the audio output's. */
+/* hw24: 3, 4, 1. hw22's second worker on 1 took the game's threads' turns there (images 2 and 8 at 2.0-2.2 ms a job,
+ * from 0.4-0.6 in hw17-hw20); 4 holds only the audio output's mixer and feeder, which wake briefly and outrank a
+ * worker (priority -2, below). A third worker takes 1, where it yields to the game's threads. */
+static const uint32_t k_job_hw[3] = { 3, 4, 1 };
+void f360_thread_place(unsigned role)
+{
+    static volatile uint32_t job_next, logged;
+    uint32_t hw;
+    switch (role) {
+    case F360_HW_GUEST:   hw = 1; break;
+    case F360_HW_RENDER:  hw = 2; break;
+    case F360_HW_SPU:     hw = 5; break;
+    case F360_HW_AUDIO:   hw = 4; break;
+    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 3]; break;
+    /* hw34: the backend's thread (rsx_be_thread.c) beside the renderer's on its core, at the default priority: above
+     * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
+    case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
+                            hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 3u; break; }
+    default:              hw = 5; break;
+    }
+    const NTSTATUS st = xsdk_thread_move(hw);
+    /* hw23: the job workers below the default priority. Two threads at one priority on a hardware thread take turns
+     * of 20 ms (xsdk docs/GUIDE.md, Threads), and worker 2 shares 1 with the game's own threads: its render thread
+     * (t11), which does the per-frame "finish" the main thread waits for (hw22: 14-26% of the main thread), woke
+     * into a busy worker's turn. A worker yields to them now; on 3 it shares with nothing. */
+    if (role == F360_HW_JOB) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, NULL);
+    f360_watch_register("role", role);
+    /* the stack's alignment too: GCC keeps vector spills at r1 + 16n (the SPU helpers' VMX forms spill a lot) */
+    if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)
+        xsdk_log_write("[rehost] thread (role %u) to hardware thread %u: status 0x%08X, stack %% 16 = %u", role, hw,
+                       (unsigned)st, (unsigned)((uintptr_t)__builtin_frame_address(0) & 15u));
+}
+
+/* ---- CPU faults ---------------------------------------------------------------------------------------------- */
+/* xsdk has no fault handler; docs/HARDWARE.md, "How the kernel hands a title its faults, milestone 40's probe":
+ * RtlSetVectoredExceptionHandler (xboxkrnl 0x36D), given the handler as both arguments, has the kernel call it on
+ * the faulting thread with r3 pointing to { record, context }. The record is Windows' EXCEPTION_RECORD (code, flags,
+ * nested record, address, parameter count, parameters); the context holds IAR at 0x08, LR at 0x0C, CTR at 0x10 and
+ * r0-r31 as doublewords from 0x18. XamLoaderTerminateTitle from the handler went back to the dashboard in about 2 s.
+ * A stack overflow can't be caught: the kernel puts the record on the overflowed stack. */
+enum { RH_ORDINAL_SET_HANDLER = 0x36D, RH_CONTINUE_SEARCH = 0 };
+typedef uint32_t (*rh_set_handler_fn)(uint32_t first, uint32_t handler);
+static volatile uint32_t s_in_fault;
+
+static uint32_t rd32(uint32_t a) { return *(volatile const uint32_t*)(uintptr_t)a; }
+static uint32_t gpr_low(uint32_t ctx, unsigned r) { return rd32(ctx + 0x18 + 8 * r + 4); }
+/* An address in a mapped range we can read without faulting again: the guest's and the stacks'. */
+static int readable(uint32_t a) { return a >= 0x00070000u && a < 0x7FFF0000u && !(a & 3); }
+
+/* Guest memory the runtime touches at a fixed address nobody reserved, or reserved and never committed, is committed
+ * where it faults, 64 KB at a time, and the instruction runs again (the probe resumed 13 faults in a run by returning
+ * -1). hw03 stopped on the first of these, cellGcmInit's context at 0x0F800000 (ppu_sysprx.cpp gcm_guest_alloc);
+ * k_ranges now reserves the ones known, and each one found here is logged so it can join them. Never in xsdk's own
+ * heap (0x00810000 + its cap), which is committed and would never fault anyway, nor outside the guest's window. */
+enum { RH_CONTINUE_EXECUTION = -1, RH_DEMAND_CHUNK = 0x10000 };
+static volatile uint32_t s_demand_commits;
+
+/* The page's state from NtQueryVirtualMemory (our reservations answer it): 1 committed, 0 not, -1 unknown. */
+static int page_committed(uint32_t a)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    if (!NT_SUCCESS(NtQueryVirtualMemory(a & ~0xFFFu, &mbi, 0))) return -1;
+    return mbi.state == MEM_COMMIT;
+}
+
+static int commit_chunk(uint32_t a);
+static volatile uint32_t s_straddles;
+
+/* 1: committed where `a` faulted. 2: the page was committed already; a fault at a committed address is an access that
+ * reaches past the page's end into the next page, uncommitted (an unaligned load or store across it reports its first
+ * byte), so the chunk after is committed too, or another thread's commit got there first and the access simply runs
+ * again. 0: not ours.
+ * hw27 (2026-11-26): hw24, hw25 and hw26 each stopped in play with the demand commits climbing ~80,000 a second from
+ * that moment (hw26: 2,406 at 109 s, 52,343 at 110 s, 2.4 million by 152 s) and free memory flat: one access faulting
+ * forever, every commit "succeeding" on a page that was already there. */
+static int demand_commit(uint32_t a)
+{
+    const uint32_t heap_end = 0x00810000u + xsdk_heap_reserve_limit;
+    if (a < 0x004B0000u || a >= 0x2FFF0000u || (a >= 0x00810000u && a < heap_end)) return 0;
+    if (page_committed(a) == 1) {
+        const uint32_t next = (a | 0xFFFu) + 1u;
+        if ((a & 0xFFFu) >= 0xF80u && next < 0x2FFF0000u && !(next >= 0x00810000u && next < heap_end) &&
+            page_committed(next) == 0 && commit_chunk(next)) {
+            __atomic_fetch_add(&s_straddles, 1, __ATOMIC_RELAXED);
+            return 3;
+        }
+        return 2;
+    }
+    return commit_chunk(a);
+}
+
+static int commit_chunk(uint32_t a)
+{
+    void* base = (void*)(uintptr_t)(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1));
+    uint32_t size = RH_DEMAND_CHUNK;
+    NTSTATUS st = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+    if (!NT_SUCCESS(st)) {
+        base = (void*)(uintptr_t)(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1));
+        size = RH_DEMAND_CHUNK;
+        st = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0);
+    }
+    if (!NT_SUCCESS(st)) {   /* part of the chunk belongs to another reservation: the page alone */
+        base = (void*)(uintptr_t)(a & ~0xFFFu);
+        size = 0x1000u;
+        st = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0);
+    }
+    return NT_SUCCESS(st);
+}
+
+volatile uint32_t g_f360_exc_passed, g_f360_exc_code, g_f360_exc_iar, g_f360_demand_commits;
+
+/* The exceptions that are a fault of the title's: what the probe raised (an access, a misaligned store into
+ * write-combined memory, an illegal instruction), the rest of their kind, and a stack overflow. */
+static int is_fault_code(uint32_t code)
+{
+    switch (code) {
+    case 0xC0000005u: case 0xC000001Du: case 0xC0000096u: case 0x80000002u: case 0x80000001u:
+    case 0xC0000094u: case 0xC0000095u: case 0xC00000FDu: case 0xC0000025u: case 0xC0000026u:
+        return 1;
+    default:
+        return code >= 0xC000008Cu && code <= 0xC0000093u;   /* floating point */
+    }
+}
+
+/* Anything but the kernel's and XAM's code, 0x80000000-0x81FFFFFF, which raise exceptions of their own that their own
+ * handlers expect to take. The title's code is the XEX image from 0x82000000 (xsdk, vulkan4xenon, the runtime, the
+ * re-hosted game's pool); an address below the kernel is the title's too: a call through a null or stray pointer
+ * (a Vulkan command vulkan4xenon lacks is a null, azahar360 vk13) faults at its target. */
+static int in_title_code(uint32_t iar) { return iar < 0x80000000u || iar >= 0x82000000u; }
+
+/* hw27: the same instruction faulting on the same address this many times in a row, every commit succeeding, is a loop
+ * (hw24-hw26's stops): it is reported in full and the title ends, as for any other fault, instead of spinning. Two
+ * threads racing for one chunk repeat once or twice. */
+enum { RH_FAULT_LOOP = 4096 };
+static volatile uint32_t s_loop_iar, s_loop_addr, s_loop_n, s_loop_said;
+
+static void page_report(const char* what, uint32_t a)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    const NTSTATUS st = NtQueryVirtualMemory(a & ~0xFFFu, &mbi, 0);
+    xsdk_log_write("[fault] %s page %08X: query 0x%08X, base %08X allocation %08X (protect %X) size %X state %X "
+                   "protect %X type %X; MmQueryAddressProtect %X", what, (unsigned)(a & ~0xFFFu), (unsigned)st,
+                   (unsigned)mbi.base_address, (unsigned)mbi.allocation_base, (unsigned)mbi.allocation_protect,
+                   (unsigned)mbi.region_size, (unsigned)mbi.state, (unsigned)mbi.protect, (unsigned)mbi.type,
+                   (unsigned)MmQueryAddressProtect(a & ~0xFFFu));
+}
+
+/* A demand commit's outcome for an access violation at iar on p1 (the kernel's or the title's): 1 resumed, 0 a loop
+ * that has been reported (the caller ends the title). */
+static int demand_resume(uint32_t ctx, uint32_t iar, uint32_t lr, uint32_t p0, uint32_t p1, int kernel, int got)
+{
+    __atomic_fetch_add(&g_f360_demand_commits, 1, __ATOMIC_RELAXED);
+    if (got == 3 && s_straddles <= 16)
+        xsdk_log_write("[fault] an access across a page's end: a %s %08X at %08X (guest %08X), lr %08X (guest %08X); "
+                       "committed the next page's 64 KB", p0 ? "write to" : "read of", (unsigned)p1, (unsigned)iar,
+                       (unsigned)rh_guest_code(iar), (unsigned)lr, (unsigned)rh_guest_code(lr));
+    if (iar != s_loop_iar || p1 != s_loop_addr) {
+        s_loop_iar = iar;
+        s_loop_addr = p1;
+        s_loop_n = 0;
+        return 1;
+    }
+    if (++s_loop_n < RH_FAULT_LOOP) return 1;
+    s_loop_n = RH_FAULT_LOOP;   /* this access stays a loop: not resumed again */
+    if (__atomic_exchange_n(&s_loop_said, 1, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t insn = 0;
+    if ((iar >= 0x82000000u && iar < 0x90000000u) || readable(iar)) insn = rd32(iar);   /* not the kernel's own */
+    xsdk_log_write("[fault] a loop: a %s %08X at %08X (guest %08X, %s, instruction %08X) faulted %u times running, "
+                   "each commit succeeding; lr %08X (guest %08X), hardware thread %u, r1 %08X", p0 ? "write to" : "read of",
+                   (unsigned)p1, (unsigned)iar, (unsigned)rh_guest_code(iar), kernel ? "the kernel's" : "the title's",
+                   (unsigned)insn, (unsigned)RH_FAULT_LOOP, (unsigned)lr, (unsigned)rh_guest_code(lr),
+                   (unsigned)xsdk_thread_hardware_thread(), (unsigned)gpr_low(ctx, 1));
+    xsdk_log_write("[fault] r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X r12 %08X",
+                   (unsigned)gpr_low(ctx, 3), (unsigned)gpr_low(ctx, 4), (unsigned)gpr_low(ctx, 5),
+                   (unsigned)gpr_low(ctx, 6), (unsigned)gpr_low(ctx, 7), (unsigned)gpr_low(ctx, 8),
+                   (unsigned)gpr_low(ctx, 9), (unsigned)gpr_low(ctx, 10), (unsigned)gpr_low(ctx, 11),
+                   (unsigned)gpr_low(ctx, 12));
+    page_report("its", p1);
+    page_report("the next", (p1 | 0xFFFu) + 1u);
+    return 0;
+}
+
+static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third, uint32_t fourth)
+{
+    (void)second; (void)third; (void)fourth;
+    const uint32_t rec = rd32(first), ctx = rd32(first + 4);
+    const uint32_t code = rd32(rec), at = rd32(rec + 12), nparams = rd32(rec + 16);
+    const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
+    const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
+    /* hw09 (2026-11-20): the handler is the whole title's, and it ended the title for any exception at all, on any
+     * thread, logging first. An exception the kernel or XAM raises for itself (a probe of a buffer, a thread's name, a
+     * debug print) is theirs to take: logging there can re-enter the log's own write, and ending the title from inside
+     * a kernel call can stop the console. Those are counted for the watch and passed on, untouched. */
+    if (!is_fault_code(code) || !in_title_code(iar)) {
+        int got = 0;
+        if (code == 0xC0000005u && nparams > 1 && (got = demand_commit(p1)) != 0) {   /* the kernel writing a guest buffer */
+            if (demand_resume(ctx, iar, lr, p0, p1, 1, got)) return RH_CONTINUE_EXECUTION;
+            /* a loop in the kernel's own access: passed on to the kernel's handler, which fails the call */
+            return RH_CONTINUE_SEARCH;
+        }
+        __atomic_fetch_add(&g_f360_exc_passed, 1, __ATOMIC_RELAXED);
+        g_f360_exc_code = code;
+        g_f360_exc_iar = iar;
+        return RH_CONTINUE_SEARCH;
+    }
+    int got = 0;
+    if (code == 0xC0000005u && nparams > 1 && !s_in_fault && (got = demand_commit(p1)) != 0) {
+        if (got == 1 && __atomic_fetch_add(&s_demand_commits, 1, __ATOMIC_RELAXED) < 48)
+            xsdk_log_write("[fault] committed 0x%08X +64 KB on demand: a %s %08X at %08X (guest %08X), lr %08X "
+                           "(guest %08X)", (unsigned)(p1 & ~(uint32_t)(RH_DEMAND_CHUNK - 1)), p0 ? "write to" : "read of",
+                           (unsigned)p1, (unsigned)iar, (unsigned)rh_guest_code(iar), (unsigned)lr,
+                           (unsigned)rh_guest_code(lr));
+        if (demand_resume(ctx, iar, lr, p0, p1, 0, got)) return RH_CONTINUE_EXECUTION;
+        /* the loop is reported: on to the report below, which ends the title */
+    }
+    if (__atomic_exchange_n(&s_in_fault, 1, __ATOMIC_ACQUIRE)) return RH_CONTINUE_SEARCH;   /* one report */
+    xsdk_log_write("[fault] code %08X at %08X (guest %08X) on hardware thread %u; %s %08X", (unsigned)code,
+                   (unsigned)iar, (unsigned)rh_guest_code(iar), (unsigned)xsdk_thread_hardware_thread(),
+                   code == 0xC0000005u ? (p0 ? "write to" : "read of") : "parameter", (unsigned)(nparams > 1 ? p1 : p0));
+    (void)at;
+    xsdk_log_write("[fault] lr %08X (guest %08X) r1 %08X r2 %08X r3 %08X r4 %08X r5 %08X r9 %08X r11 %08X r12 %08X",
+                   (unsigned)lr, (unsigned)rh_guest_code(lr), (unsigned)r1, (unsigned)gpr_low(ctx, 2),
+                   (unsigned)gpr_low(ctx, 3), (unsigned)gpr_low(ctx, 4), (unsigned)gpr_low(ctx, 5),
+                   (unsigned)gpr_low(ctx, 9), (unsigned)gpr_low(ctx, 11), (unsigned)gpr_low(ctx, 12));
+    /* The back chain: guest frames keep it as a doubleword at 0 and the caller's LR at 16 (the PS3's 64-bit ABI);
+     * xsdk's own frames keep their return address 4 bytes in. Both are printed; whichever is code says. */
+    uint32_t frame = r1;
+    for (unsigned i = 0; i < 12 && readable(frame); i++) {
+        /* xsdk's 32-bit frames keep the back chain as a word at 0 (stwu); the guest's as a doubleword, whose high
+         * word is 0 here, so its low word at 4 is the link. hw04's walk read 4 alone and printed nothing. */
+        uint32_t next = rd32(frame);
+        if (!next) next = rd32(frame + 4);
+        /* Stacks are committed whole; a link more than 256 KB on is no frame of this stack, and reading it could
+         * fault again here, before the title is ended. */
+        if (!readable(next) || next <= frame || next - frame > 0x40000u) break;
+        const uint32_t lr64 = rd32(next + 20), lr32 = rd32(next + 4);
+        xsdk_log_write("[fault] frame %u %08X: +16 %08X (guest %08X), +4 %08X (guest %08X)", i, (unsigned)next,
+                       (unsigned)lr64, (unsigned)rh_guest_code(lr64), (unsigned)lr32, (unsigned)rh_guest_code(lr32));
+        frame = next;
+    }
+    xsdk_log_write("[fault] ending the title (XamLoaderTerminateTitle)");
+    xsdk_log_flush();   /* hw33: the report out of the log's ring (xsdk patch 0008) before the title ends */
+    XamLoaderTerminateTitle();
+    return RH_CONTINUE_SEARCH;
+}
+
+void rh_install_fault_handler(void)
+{
+    HANDLE kernel = 0;
+    void* set = NULL;
+    const uint32_t err = XexGetModuleHandle("xboxkrnl.exe", &kernel);
+    if (err != 0 || XexGetProcedureAddress(kernel, RH_ORDINAL_SET_HANDLER, &set) < 0 || !set) {
+        xsdk_log_write("[fault] no RtlSetVectoredExceptionHandler (0x%08X): faults stay silent", (unsigned)err);
+        return;
+    }
+    const uint32_t h = (uint32_t)(uintptr_t)rh_fault_handler;
+    const uint32_t r = ((rh_set_handler_fn)set)(h, h);
+    xsdk_log_write("[fault] handler set: RtlSetVectoredExceptionHandler returned %08X", (unsigned)r);
+}

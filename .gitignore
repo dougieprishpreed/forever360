@@ -1,0 +1,17 @@
+# Game data and anything derived from it: never committed
+Katamari Forever*/
+game/
+work/
+deps/
+*.elf
+*.prx
+*.sprx
+*.pam
+*.nub
+*.DAT
+*.TOC
+build/
+__pycache__/
+# PC build variants (tools/build_pc.cmd prof, trace) and built console binaries
+pc/build-*/
+*.xex
