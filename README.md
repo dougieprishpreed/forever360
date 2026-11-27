@@ -46,4 +46,4 @@ There is no installer or release yet, and building is still a developer's job. T
 
 `docs/PLAN.md` describes the design. `docs/NOTES.md` records every console run and what changed after it, newest first.
 
-Never share your `f360.xex`, `EBOOT.elf`, `rehost.bin` or `disc` folder: they are made from your copy of the game. This project isn't affiliated with or endorsed by Bandai Namco or Microsoft.
+Never share your `f360.xex`, `EBOOT.elf`, `rehost.bin` or `disc` folder: they are made from your copy of the game.
