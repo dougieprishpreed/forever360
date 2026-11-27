@@ -333,6 +333,7 @@ void f360_thread_place(unsigned role)
      * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
     case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
                             hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 3u; break; }
+    case F360_HW_SAMPLER: hw = 0; break;   /* hw36: wakes each ms for a few loads; beside the main thread */
     default:              hw = 5; break;
     }
     const NTSTATUS st = xsdk_thread_move(hw);
@@ -346,6 +347,17 @@ void f360_thread_place(unsigned role)
     if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)
         xsdk_log_write("[rehost] thread (role %u) to hardware thread %u: status 0x%08X, stack %% 16 = %u", role, hw,
                        (unsigned)st, (unsigned)((uintptr_t)__builtin_frame_address(0) & 15u));
+}
+
+/* ---- large buffers in 64 KB pages (hw36) -------------------------------------------------------------------------- */
+/* Cached physical memory in 64 KB pages, 128-byte aligned (64 KB), for the renderer's big rings: hw35's [bench] timed a
+ * dependent miss over 8 MB at 316 ns in the heap's 4 KB pages and 200 ns in these, a 4 MB copy 1,058 against 1,617
+ * MB/s. Never freed (the rings live as long as the title). NULL if the kernel has none to give. */
+void* f360_big_alloc(size_t bytes)
+{
+    void* p = MmAllocatePhysicalMemoryEx(0, (uint32_t)bytes, PAGE_READWRITE | MEM_LARGE_PAGES, 0, UINT32_MAX, 64u << 10);
+    xsdk_log_write("[rehost] %u KB in 64 KB pages at %p", (unsigned)(bytes >> 10), p);
+    return p;
 }
 
 /* ---- the machine's costs, timed once at the start (hw35) -------------------------------------------------------- */

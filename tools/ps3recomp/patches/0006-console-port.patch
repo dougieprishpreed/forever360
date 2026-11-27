@@ -406,7 +406,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..0e8e7699 100644
+index f073f327..b75039ec 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -555,7 +555,7 @@ index f073f327..0e8e7699 100644
  /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
   * on every semaphore method. getenv walks the whole environment and showed in
   * RSX-thread profiles, so each is read once and cached, like the other knobs. */
-@@ -2450,7 +2533,40 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2450,7 +2533,52 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -569,6 +569,10 @@ index f073f327..0e8e7699 100644
 +    unsigned long long wp_d = 0;
 +    u32 wp_b = RSX_WP_EDGE, wp_off = s_fifo_getoff;
 +    int wp_have = 0;
++    u32 wp_mid = 0;   /* forever360 (hw36): the sampled header's time when its method's handling began (0: none) */
++    /* forever360 (hw36): the FIFO 512 bytes on asked for at each header (a hint: no fault past a mapping) */
++    extern unsigned rsx_hw35_off(void);
++    const int fifo_pf = !(rsx_hw35_off() & 128u);
      while (s_fifo_getoff != put && budget-- > 0) {
 +        if (wprof) {
 +            u32 t = 0;
@@ -582,6 +586,14 @@ index f073f327..0e8e7699 100644
 +                g_rsx_wp_n[wp_b] += wp_every;
 +                if (s_fifo_getoff > wp_off && s_fifo_getoff - wp_off < 0x100000u)
 +                    g_rsx_wp_words[wp_b] += (unsigned long long)((s_fifo_getoff - wp_off) / 4u) * wp_every;
++                if (wp_mid) {   /* forever360 (hw36) */
++                    const unsigned long long a = (u32)(wp_mid - wp_t), b = (u32)(t - wp_mid);
++                    g_rsx_wp_split[0] += a * wp_every;
++                    g_rsx_wp_split[1] += (b > dd ? b - dd : 0) * wp_every;
++                } else {
++                    g_rsx_wp_split[2] += (dt > dd ? dt - dd : 0) * wp_every;
++                }
++                wp_mid = 0;
 +                wp_have = 0;
 +            }
 +            if (++s_wp_count >= wp_every) {
@@ -596,12 +608,13 @@ index f073f327..0e8e7699 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +2593,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2605,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
 -        u32 w = vm_read32(ea);
 +        u32 w = gcm_rd(ea);
++        if (fifo_pf) { extern u8* vm_base; __builtin_prefetch(vm_base + ea + 512u); }
 +        if (wprof && wp_have)   /* forever360 (hw29; hw35: the sampled header only) */
 +            wp_b = !w ? RSX_WP_NOP
 +                 : ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u ||
@@ -611,7 +624,7 @@ index f073f327..0e8e7699 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,11 +2646,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,11 +2659,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -628,7 +641,15 @@ index f073f327..0e8e7699 100644
              if (s_fifo_getoff < put) s_last_ring_off = off;
              s_fifo_getoff = off;
              continue;
-@@ -2791,6 +2916,61 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2677,6 +2815,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+             continue;
+         }
+         if (type == 0 || type == 2) {          /* method (incrementing / NI) */
++            if (wp_have) wp_mid = rsx_engine_ticks32();   /* forever360 (hw36) */
+             u32 count  = (w >> 18) & 0x7FF;
+             u32 method = w & 0x1FFCu;
+             u32 subch  = (w >> 13) & 7;
+@@ -2791,6 +2930,61 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -681,7 +702,7 @@ index f073f327..0e8e7699 100644
 +                        }
 +                    } else if (!((subch == 4 || subch == 5) && type == 0 && gcm_2d_inline_run(method, dea, count))) {
 +                        for (u32 i = 0; i < count; i++)
-+                            gcm_2d_method(subch, (type == 0) ? method + i * 4 : method, vm_read32(dea + i * 4));
++                            gcm_2d_method(subch, (type == 0) ? method + i * 4 : method, gcm_rd(dea + i * 4));
 +                    }
 +                    s_fifo_getoff += 4 + count * 4;
 +                    continue;
@@ -690,7 +711,7 @@ index f073f327..0e8e7699 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2924,7 +3104,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3118,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -700,7 +721,7 @@ index f073f327..0e8e7699 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3147,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3161,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -714,7 +735,7 @@ index f073f327..0e8e7699 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3702,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3716,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -2705,7 +2726,7 @@ index 00000000..abc20ca6
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..f9b178c8 100644
+index f922b745..9f8cc81a 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -1021,7 +1021,95 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
@@ -2852,7 +2873,94 @@ index f922b745..f9b178c8 100644
              }
          }
      }
-@@ -1479,6 +1587,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1467,6 +1575,86 @@ void spu_taskset_line_committed(uint32_t line)
+     }
+ }
+ 
++#if defined(F360_CONSOLE)
++/* forever360 (hw36): where a lifted SPU task spends its time, sampled. hw35's sound engine (taskset 0x10071900) worked
++ * ~95% of every 10 s and its sound fell behind (stretched into the next menus); the PC's profile (70% in LS 0xBA90)
++ * didn't move when that routine's doubles got cheaper. Every ~1 ms a thread on hardware thread 0 reads each task's
++ * SPU link register (gpr[0]: the return address of the call made last, so the call site whose callee runs, or the
++ * caller just after it) and counts it in 16-byte buckets; a task in WAIT_SIGNAL counts as waiting. The heartbeat's
++ * [time] block prints each task's busiest call sites (f360_spu_prof_report). */
++#include <time.h>
++enum { SP_TASKS = 4, SP_BUCKETS = 0x40000 / 16 };
++static struct {
++    spu_context* volatile ctx;
++    uint32_t taskset;
++    volatile int parked;
++    unsigned samples, waiting;
++    unsigned hist[SP_BUCKETS];
++} s_sp[SP_TASKS];
++static volatile int s_sp_started;
++static void* sp_thread(void* arg)
++{
++    (void)arg;
++    { extern void f360_thread_place(unsigned); f360_thread_place(8u /* F360_HW_SAMPLER */); }
++    for (;;) {
++        struct timespec ts = { 0, 1000000 };
++        nanosleep(&ts, NULL);
++        for (int i = 0; i < SP_TASKS; i++) {
++            spu_context* const c = s_sp[i].ctx;
++            if (!c) continue;
++            s_sp[i].samples++;
++            if (s_sp[i].parked) { s_sp[i].waiting++; continue; }
++            const uint32_t lr = ((volatile const uint32_t*)&c->gpr[0])[0] & 0x3FFFFu;
++            s_sp[i].hist[lr >> 4]++;
++        }
++    }
++    return NULL;
++}
++void f360_spu_task_park(void* ctx, uint32_t taskset, int parked)
++{
++    int i = 0;
++    for (; i < SP_TASKS; i++) if (s_sp[i].ctx == ctx) break;
++    if (i == SP_TASKS) {
++        for (i = 0; i < SP_TASKS; i++) if (!s_sp[i].ctx) break;
++        if (i == SP_TASKS) return;
++        s_sp[i].taskset = taskset;
++        s_sp[i].parked = parked;
++        s_sp[i].ctx = (spu_context*)ctx;
++        if (!__atomic_exchange_n(&s_sp_started, 1, __ATOMIC_ACQ_REL)) {
++            pthread_t t;
++            pthread_attr_t a;
++            pthread_attr_init(&a);
++            pthread_attr_setstacksize(&a, 64u << 10);
++            if (pthread_create(&t, &a, sp_thread, NULL) == 0) pthread_detach(t);
++            pthread_attr_destroy(&a);
++        }
++    }
++    s_sp[i].parked = parked;
++}
++void f360_spu_prof_report(void (*out)(const char*))
++{
++    for (int i = 0; i < SP_TASKS; i++) {
++        if (!s_sp[i].ctx || !s_sp[i].samples) continue;
++        const unsigned busy = s_sp[i].samples - s_sp[i].waiting;
++        char b[700];
++        size_t n = (size_t)snprintf(b, sizeof b, "[spuprof] taskset %08X: %u samples, waiting %.0f%%; running, by the "
++                                    "last call's return address:", s_sp[i].taskset, s_sp[i].samples,
++                                    100.0 * s_sp[i].waiting / s_sp[i].samples);
++        for (int k = 0; k < 14 && n < sizeof b && busy; k++) {
++            unsigned best = SP_BUCKETS;
++            for (unsigned j = 0; j < SP_BUCKETS; j++)
++                if (s_sp[i].hist[j] && (best == SP_BUCKETS || s_sp[i].hist[j] > s_sp[i].hist[best])) best = j;
++            if (best == SP_BUCKETS) break;
++            n += (size_t)snprintf(b + n, sizeof b - n, " %05X %.1f%%", best << 4, 100.0 * s_sp[i].hist[best] / busy);
++            s_sp[i].hist[best] = 0;
++        }
++        out(b);
++        memset(s_sp[i].hist, 0, sizeof s_sp[i].hist);
++        s_sp[i].samples = s_sp[i].waiting = 0;
++    }
++}
++#endif
++
+ /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
+  * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
+  * until one is delivered. Returns 0 (the syscall's success rc). */
+@@ -1479,6 +1667,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -2864,7 +2972,7 @@ index f922b745..f9b178c8 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +1796,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +1876,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

@@ -191,6 +191,11 @@ static void* frame_clock(void* arg)
     f360_thread_place(F360_HW_RENDER);
     { extern void (*g_rsx_be_thread_start_hook)(void);
       g_rsx_be_thread_start_hook = place_backend_thread; }
+#if defined(F360_XSDK)
+    { extern void* (*g_rsx_be_alloc)(size_t);   /* forever360 (hw36): the backend queue in 64 KB pages */
+      extern void* f360_big_alloc(size_t);
+      g_rsx_be_alloc = f360_big_alloc; }
+#endif
     paint_stack();
     const uint64_t t0 = now_ms();
     const int rsx_ok = rsx_vulkan_backend_init(1280, 720, "forever360") == 0;
@@ -248,6 +253,10 @@ static void* frame_clock(void* arg)
  * down to 30% of it, and nothing said where the rest was): the share of the window spent inside imports and
  * syscalls, the four imports and two syscalls that took most, and what is left, the game's own code. Then each SPURS
  * task's work between waits (it runs on a host thread of its own). Percentages of the window, so no clock rate. */
+#if defined(F360_XSDK)
+static void spu_prof_line(const char* l) { xsdk_log_write("%s", l); }   /* hw36 */
+#endif
+
 static void time_report(void)
 {
     static uint32_t tb_prev, hle_prev[RH_TRAIL_SLOTS], sc_prev[RH_TRAIL_SLOTS];
@@ -310,6 +319,10 @@ static void time_report(void)
                                   (unsigned)t->taskset, (unsigned)dm, (unsigned)dr);
     }
     if (n) xsdk_log_write("[time] SPURS tasks over the last 10 s:%s", tl);
+#if defined(F360_XSDK)
+    { extern void f360_spu_prof_report(void (*out)(const char*));   /* hw36: the tasks' sampled call sites */
+      f360_spu_prof_report(spu_prof_line); }
+#endif
 }
 
 /* forever360 (hw31): the title's free memory in MB, for the draw engine (g_rsx_free_mb_fn): short of it, idle

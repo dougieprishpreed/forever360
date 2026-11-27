@@ -2,6 +2,65 @@
 
 Newest first.
 
+## 2026-11-27: thirty-fifth hardware run (hw35): the costs of memory on the Xenon; hw36
+
+hw35 (29618B42). work/hw35 (hashes checked, then the log and watch file deleted from the USB; shader_misses.txt kept,
+now 170,667 bytes). The user: the menus' audio is distorted and keeps playing, stretched, into the next menus and the
+loading screen; "we need to enhance performance more".
+
+**[bench]** (rehost_xsdk.c f360_microbench, ns each): a timebase read 14.5 (the 64-bit pair 28.9), sync 53.0,
+lwsync 11.7, a call 5.6, a store then its load 16.1, a dependent multiply-add 4.3; a dependent load within 16 KB 1.6,
+within 512 KB 20.1, over 8 MB in the heap's 4 KB pages 315.9, over 8 MB in 64 KB pages 199.8; a 4 MB memcpy 1,058 MB/s
+in 4 KB pages, 1,617 in 64 KB pages. So the profile's own reads were never the cost; a miss to memory is ~1,000
+cycles, a third of it the TLB in 4 KB pages.
+
+**The first level (flips 2400-3000):** 600 flips in 64.0 s (~9.4 a second, as hw34). The walk busy 85.9%: 893 draws a
+flip at ~65 us (hw34 79): vertex fetch 8.1 s of 600 flips (the program's inputs 1.6, references 2.9, remap 0.2, plan
+3.5, conversion 0.0), program and pipeline 6.6 (pipeline kept 56% of draws), textures 6.2 (checks 3.8, 1.19 GB
+hashed), the backend's call 6.7, the rest 5.5; outside the draws 20.1 s (~87,500 method words a flip, the per-header
+costs as in hw34: 0.4-1.4 us). The backend's queue: 1.23 million calls, 4.11 million skipped as repeats; binds before
+the draw 2.0 s (hw34 5.9). Every draw went as the guest's arrays (534,008 of 536,027), 307,208 with a constant stream.
+GPU ~22 ms a present.
+- **The sound engine** (taskset 10071900): 9.1-9.7 s of work in every 10 s, the menus and the level alike, no less than
+  hw34: hw35's doubles (spu_vmx_dfa ...) weren't its cost. Its rounds (one per WAIT_SIGNAL) come 450-800 times in 10 s:
+  it renders the sound slower than it plays, so the sound runs on, stretched, after the scene that started it. It
+  saturates hardware thread 5; the job worker beside it on 4 runs image 1's jobs at 0.49 ms against 0.17-0.21 on the
+  other runners.
+- **Is the sound the frame's limit?** Not now: the game's render thread still waits on its flip ~88% of its time and
+  the walk is busy 86%. It costs a whole hardware thread, though, and slows the worker that shares its core.
+
+**Changed for hw36** (F360_HW35_OFF bits 32-128):
+- **The queue's records sized to what they carry** (rsx_be_thread.c gather_vs_tmp): the program's vertex block is
+  gathered first and the draw's record reserved at its size; hw35 reserved the whole 7.5 KB block's room every draw, so
+  the ring moved ~9 KB a draw through memory that was never in the cache.
+- **The queue in 64 KB pages** (g_rsx_be_alloc, console: rehost_xsdk.c f360_big_alloc, cached physical memory) and its
+  lines zeroed in place before a record is written (dcbz128, `dcbzl`; 32): a line written without being read from
+  memory first. Only lines wholly inside the free part of the ring.
+- **The guest's vertex lines asked for** (a prefetch of each, up to 64) before the draw's record is reserved, so their
+  misses overlap.
+- **Small textures (16 KB or less) hashed in full every other frame** (64), their sparse check in between.
+- **The FIFO prefetched** 512 bytes ahead at each header (128).
+- **The pipeline kept across texture size writes** (rsx_dispatch.c rect_epoch; 256: a size write ends the kept pipeline, as before):
+  the image-size registers (0x1A18 + 0x20 n, the vertex units' 0x0918 + 0x20 n) no longer move pipe_epoch; a kept
+  pipeline with an unnormalised unit (which bakes the sizes in) is kept only while rect_epoch stands. The PC tutorial's
+  new reasons line named 0x1A18 the register written last before 13,500 of its 24,000 lookups; with the change, 23,400
+  remain, the last register now 0x1A04 (the format, written with the size, which the pipeline does read). The level's
+  own reasons come with hw36's log.
+- **New report lines:** a draw's call on the walk's thread (the vertex block, the vertices, the indices, with bytes),
+  the walk's sampled headers split into reading and decoding against their handling, the pipeline looked up again by
+  why (and the register written last when it was a state register), and **[spuprof]**: a thread on hardware thread 0
+  reads each SPU task's link register every ~1 ms (its task in WAIT_SIGNAL counted as waiting) and prints its busiest
+  call sites every 10 s (spu_workload.c, console only).
+
+**Checked:** PC tutorial runs pc36a (all but the size change) and pc36b (all): every capture as pc35c's but for the
+pause screen's animated prompts and the spinning object; the walk's split on the PC: headers' reading 208 ms, handling
+383 ms in 600 flips. work/vmx/be_thread35_test.c again (the vertex block gathered first): hashes equal on x86, and
+big-endian under qemu-ppc64 with the queue 64 KB-aligned so its lines are zeroed in place (F360_CONSOLE,
+BE_TEST_ALLOC): every draw's state and bytes as issued, no record zeroed before the worker read it. Patches 0005, 0006
+and 0007 regenerated (the old ones in work/*-before-hw36.patch); all ten reverse-apply.
+Not checked: the console (the gains; [spuprof]'s first look at the sound engine).
+**Staged:** hw36, E:\Apps\forever360\f360.xex, SHA-1 551F72FD (work/hw36_f360.xex); hw35's log in work/hw35.
+
 ## 2026-11-26: thirty-fourth hardware run (hw34): fast boot, menus at full speed, the first level ~9 fps; hw35
 
 hw34 (F6ABC58B). work/hw34 (hashes checked, then the log and watch file deleted from the USB; shader_misses.txt kept).

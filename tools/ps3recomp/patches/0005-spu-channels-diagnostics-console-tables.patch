@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 84b7ac96..7cf33af9 100644
+index 84b7ac96..36516d7b 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -40,6 +40,7 @@
@@ -64,7 +64,21 @@ index 84b7ac96..7cf33af9 100644
  static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
-@@ -2475,6 +2498,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+@@ -2448,7 +2471,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+             }
+             yz_lockstep_block_begin(ctx);
+             spu_taskset_parked_add(ts, tid, wobj);
++#if defined(F360_CONSOLE)
++            { extern void f360_spu_task_park(void*, uint32_t, int); f360_spu_task_park(ctx, ts, 1); }   /* hw36 */
++#endif
+             spu_taskset_wait_signal(ts, tid);
++#if defined(F360_CONSOLE)
++            { extern void f360_spu_task_park(void*, uint32_t, int); f360_spu_task_park(ctx, ts, 0); }
++#endif
+             spu_taskset_parked_del(ts, tid);
+             yz_lockstep_block_end(ctx);
+             spu_ef_deliver_owed(ctx, wobj);
+@@ -2475,6 +2504,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
  static int spu_smc_microstep(spu_context* ctx)
  {
      uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
@@ -72,7 +86,7 @@ index 84b7ac96..7cf33af9 100644
      /* Straight runs of quadword loads and stores (lqa/stqa/lqd/stqd) go through
       * a tight loop: no decode chain, no per-access probe. The WWS handler's
       * generated save and restore stubs are 76 of them and a `bi`, run on every
-@@ -2654,11 +2678,18 @@ static int spu_smc_microstep(spu_context* ctx)
+@@ -2654,11 +2684,18 @@ static int spu_smc_microstep(spu_context* ctx)
           * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
           * ordinary instruction the interpreter handles -- and with it the
           * decompression job it was running never completes. */
