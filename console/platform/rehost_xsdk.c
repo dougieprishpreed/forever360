@@ -314,7 +314,11 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
 /* hw24: 3, 4, 1. hw22's second worker on 1 took the game's threads' turns there (images 2 and 8 at 2.0-2.2 ms a job,
  * from 0.4-0.6 in hw17-hw20); 4 holds only the audio output's mixer and feeder, which wake briefly and outrank a
  * worker (priority -2, below). A third worker takes 1, where it yields to the game's threads. */
-static const uint32_t k_job_hw[3] = { 3, 4, 1 };
+/* hw35: 0, 4, 1. The renderer's walk (2) was the frame's bottleneck in hw34 (busy ~89% of the time in the first level)
+ * and shared its core with the backend's thread (3, ~16% busy) and the worker there (~24%). That worker goes to 0, the
+ * main thread's: below it in priority, so it takes the hardware thread while the main thread waits, and the main thread
+ * waits mostly on these job lists and on the renderer. */
+static const uint32_t k_job_hw[3] = { 0, 4, 1 };
 void f360_thread_place(unsigned role)
 {
     static volatile uint32_t job_next, logged;
@@ -342,6 +346,86 @@ void f360_thread_place(unsigned role)
     if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)
         xsdk_log_write("[rehost] thread (role %u) to hardware thread %u: status 0x%08X, stack %% 16 = %u", role, hw,
                        (unsigned)st, (unsigned)((uintptr_t)__builtin_frame_address(0) & 15u));
+}
+
+/* ---- the machine's costs, timed once at the start (hw35) -------------------------------------------------------- */
+/* What a timebase read, a fence, a call, a load-hit-store and a memory or page miss cost on this console, so the
+ * renderer's profile can be read against them: hw34's walk spent ~0.5-1.4 us a command header and ~79 us a draw, ~30
+ * times the PC's, and which of these makes that up was only guessed. Each loop runs on the main thread before the
+ * game starts (~0.1 s); the timebase counts 49.875 MHz (20 ns), so each test runs long enough to read it. */
+static inline uint32_t mb_tb(void) { uint32_t t; __asm__ volatile("mftb %0" : "=r"(t)); return t; }
+static __attribute__((noinline)) uint32_t mb_callee(uint32_t x) { __asm__ volatile("" : "+r"(x)); return x + 1u; }
+static double mb_ns(uint32_t ticks, uint32_t n) { return (double)ticks * (1000.0 / 49.875) / (double)n; }
+/* A dependent chase through `slots` cache lines of `p` (one line of each 128 bytes, in a shuffled cycle). */
+static double mb_chase(uint8_t* p, uint32_t bytes, uint32_t steps)
+{
+    const uint32_t slots = bytes / 128u;
+    uint32_t* idx = (uint32_t*)malloc(slots * sizeof(uint32_t));
+    if (!idx) return -1.0;
+    for (uint32_t i = 0; i < slots; i++) idx[i] = i;
+    uint32_t r = 0x9E3779B9u;
+    for (uint32_t i = slots - 1u; i > 0; i--) {   /* Fisher-Yates with an xorshift */
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        const uint32_t j = r % (i + 1u), t = idx[i];
+        idx[i] = idx[j]; idx[j] = t;
+    }
+    for (uint32_t i = 0; i < slots; i++)
+        *(uint8_t**)(p + (size_t)idx[i] * 128u) = p + (size_t)idx[(i + 1u) % slots] * 128u;
+    free(idx);
+    uint8_t* q = p;
+    for (uint32_t i = 0; i < slots; i++) q = *(uint8_t**)q;   /* warm */
+    const uint32_t t0 = mb_tb();
+    for (uint32_t i = 0; i < steps; i++) q = *(uint8_t**)q;
+    const uint32_t t1 = mb_tb();
+    __asm__ volatile("" : : "r"(q));
+    return mb_ns(t1 - t0, steps);
+}
+void f360_microbench(void)
+{
+    enum { N = 1u << 16 };
+    uint32_t acc = 0, t0, t1;
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) acc += mb_tb(); t1 = mb_tb();
+    const double ns_tb = mb_ns(t1 - t0, N);
+    t0 = mb_tb();
+    for (uint32_t i = 0; i < N; i++) { uint32_t h, l; __asm__ volatile("mftbu %0\n\tmftb %1" : "=r"(h), "=r"(l)); acc += h ^ l; }
+    t1 = mb_tb();
+    const double ns_tb2 = mb_ns(t1 - t0, N);
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) __asm__ volatile("sync" ::: "memory"); t1 = mb_tb();
+    const double ns_sync = mb_ns(t1 - t0, N);
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) __asm__ volatile("lwsync" ::: "memory"); t1 = mb_tb();
+    const double ns_lwsync = mb_ns(t1 - t0, N);
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) acc = mb_callee(acc); t1 = mb_tb();
+    const double ns_call = mb_ns(t1 - t0, N);
+    static volatile uint32_t lhs;
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) lhs = lhs + 1u; t1 = mb_tb();
+    const double ns_lhs = mb_ns(t1 - t0, N);
+    t0 = mb_tb(); for (uint32_t i = 0; i < N; i++) acc = acc * 2654435761u + i; t1 = mb_tb();
+    const double ns_mul = mb_ns(t1 - t0, N);
+    xsdk_log_write("[bench] ns each: mftb %.1f, mftbu+mftb %.1f, sync %.1f, lwsync %.1f, a call %.1f, a store then its "
+                   "load (volatile) %.1f, a dependent multiply-add %.1f (%u)", ns_tb, ns_tb2, ns_sync, ns_lwsync, ns_call,
+                   ns_lhs, ns_mul, (unsigned)(acc & 1u));
+    /* dependent loads: within L1 (16 KB), within L2 (512 KB), past L2 and the TLB's reach in 4 KB pages (8 MB of the
+     * heap), and the same 8 MB in 64 KB pages (physical memory) */
+    uint8_t* heap = (uint8_t*)malloc(8u << 20);
+    double l1 = -1, l2 = -1, m4 = -1, m64 = -1, cp4 = -1, cp64 = -1;
+    if (heap) {
+        l1 = mb_chase(heap, 16u << 10, N);
+        l2 = mb_chase(heap, 512u << 10, N);
+        m4 = mb_chase(heap, 8u << 20, N);
+        t0 = mb_tb(); memcpy(heap, heap + (4u << 20), 4u << 20); t1 = mb_tb();
+        cp4 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+    }
+    uint8_t* phys = (uint8_t*)MmAllocatePhysicalMemoryEx(0, 8u << 20, PAGE_READWRITE | MEM_LARGE_PAGES, 0, UINT32_MAX,
+                                                         64u << 10);
+    if (phys) {
+        m64 = mb_chase(phys, 8u << 20, N);
+        t0 = mb_tb(); memcpy(phys, phys + (4u << 20), 4u << 20); t1 = mb_tb();
+        cp64 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+        MmFreePhysicalMemory(0, phys);
+    }
+    free(heap);
+    xsdk_log_write("[bench] a dependent load, ns: 16 KB %.1f, 512 KB %.1f, 8 MB in 4 KB pages %.1f, 8 MB in 64 KB pages "
+                   "%.1f; memcpy of 4 MB, MB/s: 4 KB pages %.0f, 64 KB pages %.0f", l1, l2, m4, m64, cp4, cp64);
 }
 
 /* ---- CPU faults ---------------------------------------------------------------------------------------------- */

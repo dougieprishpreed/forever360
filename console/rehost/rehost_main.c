@@ -464,6 +464,8 @@ int main(int argc, char** argv)
     {   extern void rh_memory_init(void);   /* platform/rehost_xsdk.c: memory on first touch, if its self-test passes */
         rh_memory_init(); }
     f360_watch_start();
+    {   extern void f360_microbench(void);   /* platform/rehost_xsdk.c (hw35): the machine's costs, once */
+        f360_microbench(); }
     rh_report_ranges();
     {   /* Save data's scratch defaults to 0x024E0000, inside xsdk's own heap on the console. */
         extern int32_t cellSaveData_set_scratch_region(uint32_t base, uint32_t size);

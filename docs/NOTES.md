@@ -2,6 +2,68 @@
 
 Newest first.
 
+## 2026-11-26: thirty-fourth hardware run (hw34): fast boot, menus at full speed, the first level ~9 fps; hw35
+
+hw34 (F6ABC58B). work/hw34 (hashes checked, then the log and watch file deleted from the USB; shader_misses.txt kept).
+The user: the game boots much faster (no long black screen before it runs), the menus feel full speed, no hitches at
+all; the menus' audio still sounds distorted; level 1 gets "pretty slow". "Overall by far the best build"; keep going
+on performance, any kind of change that gets to 30 fps.
+
+**The first level (flips 2400-3600):**
+- 600 flips in 63-67 s, ~9 a second (play flips once a game frame). The walk busy 85-94% of the time, ~99 ms a flip:
+  831 draws a flip at ~79 us (vertex fetch 11.4 s of 600 flips: references 4.5, plan 2.2, conversion 4.5; program and
+  pipeline 5.7; textures 6.7, of it change checks 3.7 with 1.16 GB hashed; the backend's call 4.5; binds before the
+  draw 5.9), and 19.8 s outside the draws (~80,000 method words a flip; ~0.4-1.4 us a header in the table).
+- The GPU: 27.6 ms a batch, ~21.6 ms a present: not the limit. The game's render thread (t11) waits on its flip ~92%.
+- The backend's thread: ~10 calls queued a draw, each published with a full fence (~1.2 us a call on the walk's
+  thread), the worker ~16% busy. Draws as the guest's arrays: 45% in the level (the tutorial 100%).
+- The sound engine's task (taskset 10071900) works 8.8-9.5 s of every 10 s in the menus as in play: saturated, which
+  is the distorted sound. (The console's local-store accessors are already VMX, spu_helpers_vmx.h: not that.)
+
+**Changed for hw35** (F360_HW35_OFF bits; rsx_draw_engine.c rsx_hw35_off):
+- **The backend's queue** (rsx_be_thread.c): records published once a draw (one fence) instead of at each call (2);
+  a bind or dynamic state equal to the last of its kind queued is not queued (1); what was queued is forgotten at
+  every call made directly (the queue emptied) and at every clear. The worker reads the engine's flag every 16 records
+  and at the end of a batch, and times batches, not records.
+- **Profiling sampled:** the walk's per-command table times one header in 8 (F360_WALK_SAMPLE), a draw's parts one
+  draw in 4 (F360_DRAW_SAMPLE), both scaled up in the report; every draw's whole time is still read. A 64-bit tick is
+  two timebase reads, not three. hw34 read the timebase ~75 times a draw and once a header.
+- **The walk's words** straight from guest memory (cellGcmSys.c gcm_rd), not through the console's out-of-line
+  vm_read32: the run copies, the 3D words, the NOP scan, the header.
+- **Index scans by words** (4): the fused run's lowest and highest index and its occurrence table two 16-bit indices
+  a load, the minimum and maximum without branches.
+- **pipe_epoch** (8; rsx_dispatch.c): the pipeline lookup is kept from the last draw across writes to the vertex
+  arrays' formats (0x1740-0x177C, about one a draw in the level), the viewport and the scissor, none of which the
+  pipeline is built from (the engine's input layout comes from the program's inputs alone).
+- **An attribute with no array** (16): the program reads it, its type or size is 0, so every vertex takes its
+  constant (the plan's default_value). It goes as one more native stream, float4s in the guest's byte order repeated
+  for each vertex, instead of converting the whole draw. PC tutorial: the only reason draws were converted (~10%).
+- **Why draws were converted**, counted ("draws converted, by why"), and the program inputs' time split from the
+  references in "vertex fetch parts".
+- **Job workers on hardware threads 0, 4, 1** (were 3, 4, 1): the walk's core keeps only the backend's thread besides.
+- **The sound engine's doubles** (runtime/spu/spu_helpers_vmx.h, patch 0006; SPU_SCALAR_DOUBLE: as before): its
+  routine at LS 0xBA90 (~70% of the engine) holds ~100 double-precision operations (dfm 41, frds 28, dfs 24, dfa 9).
+  spu_helpers.h rebuilt each doubleword from two words for a little-endian host: on the Xenon a load-hit-store at
+  every move between the vector, integer and float registers, several a lane. On the console the register's bytes are
+  the two doubles as they stand: dfa, dfs, dfm, the four multiply-adds and frds now load and store them directly,
+  with the same NaN, denormal-operand and sign rules. work/vmx/spu_dp_test.c (qemu, big-endian): 3,000,000 random and
+  special operands each (zeros, denormals, Inf, quiet and signalling NaNs, the single and double limits), every result
+  bit for bit the scalar form's.
+- **[bench] lines at the start** (rehost_xsdk.c f360_microbench, ~0.1 s): a timebase read, sync, lwsync, a call, a
+  store then its load, dependent loads in 16 KB, 512 KB, 8 MB of 4 KB pages and 8 MB of 64 KB pages, memcpy MB/s.
+
+**Checked:** PC tutorial runs pc35a (the queue and walk changes), pc35b (with pipe_epoch), pc35c (with the constant
+streams): every capture matches pc34f's but for the pause screen's animated prompts (0.4-0.7% of pixels, in that box
+only). Skipped calls 2.1 million of 2.46 million in 600 flips. work/vmx/be_thread35_test.c (600,000 random steps
+through the queue against a mock that keeps what it was bound): every draw, clear and direct call saw exactly the
+binds the engine had made before it, with and without the skipping; every direct call after its queue was made.
+pc35c: every draw of the scene as the guest's arrays (26,100 of them with a constant stream), the captures as pc35b's
+but for a spinning object on the shelf caught at another angle. Patches 0006 and 0007 regenerated (the old ones in
+work/*-before-hw35.patch); all ten reverse-apply.
+Not checked: the console (whether the sound engine now keeps up, the level's own reasons for converting, the costs the
+[bench] lines will give).
+**Staged:** hw35, E:\Apps\forever360\f360.xex, SHA-1 29618B42 (work/hw35_f360.xex); hw34's log in work/hw34.
+
 ## 2026-11-26: hw34 (replaces hw33, not run): the backend on its own thread, vertices as the guest's arrays, three slots
 
 The user, after hw33 was staged: do all three big renderer jobs before the next console run. hw33's log ring and

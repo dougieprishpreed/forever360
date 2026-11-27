@@ -406,7 +406,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..aff1df9e 100644
+index f073f327..0e8e7699 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -493,10 +493,33 @@ index f073f327..aff1df9e 100644
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
          const uint64_t t1 = ps3_ft_now();
-@@ -2225,6 +2260,20 @@ static int gcm_word_diag(void)
+@@ -2225,6 +2260,43 @@ static int gcm_word_diag(void)
      return on;
  }
  
++/* forever360 (hw35): a FIFO word straight from guest memory (big-endian), no call. vm_read32 is out of line on the
++ * console (rehost_glue.c), a call for each of ~80,000 words a flip. */
++static inline u32 gcm_rd(u32 ea)
++{
++    extern u8* vm_base;
++    const u8* p = vm_base + ea;
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    u32 v;
++    memcpy(&v, p, 4);
++    return v;
++#else
++    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
++#endif
++}
++/* forever360 (hw35): F360_WALK_SAMPLE=<n>: the walk's per-command profile times one header in n (8; 1 every one) */
++static u32 s_wp_count;
++static u32 gcm_wp_sample(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("F360_WALK_SAMPLE"); v = e ? atoi(e) : 8; if (v < 1) v = 1; }
++    return (u32)v;
++}
++
 +/* forever360 (hw27): the draw engine is the only reason gcm_word_diag is on (no switch, no live engine). Then a run of
 + * 3D methods in one IO page can take the run path below: each word still goes to the engine and then to gcm_3d_method,
 + * in order, as the per-word loop does, without that loop's address translation and switch tests a word. */
@@ -514,7 +537,7 @@ index f073f327..aff1df9e 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,6 +2359,17 @@ static int gcm_report_hold(void)
+@@ -2310,6 +2382,17 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -532,35 +555,54 @@ index f073f327..aff1df9e 100644
  /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
   * on every semaphore method. getenv walks the whole environment and showed in
   * RSX-thread profiles, so each is read once and cached, like the other knobs. */
-@@ -2450,7 +2510,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2450,7 +2533,40 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
 +    /* forever360 (hw29): F360_WALK_PROF (rsx_draw_engine.h's walk buckets) */
 +    const int wprof = gcm_walk_prof_on();
-+    u32 wp_t = wprof ? rsx_engine_ticks32() : 0;   /* hw30: one timebase read a header */
-+    unsigned long long wp_d = wprof ? g_eng_draw_ticks_all : 0;
++    /* forever360 (hw35): one header in F360_WALK_SAMPLE (8) timed, from the loop's top to the next header's, and its
++     * time, count and words scaled up by as many. hw34's console read the timebase at every header, ~20,000 a flip in
++     * the first level. */
++    const u32 wp_every = gcm_wp_sample();
++    u32 wp_t = 0;
++    unsigned long long wp_d = 0;
 +    u32 wp_b = RSX_WP_EDGE, wp_off = s_fifo_getoff;
++    int wp_have = 0;
      while (s_fifo_getoff != put && budget-- > 0) {
 +        if (wprof) {
-+            const u32 t = rsx_engine_ticks32();
-+            const unsigned long long d = g_eng_draw_ticks_all;
-+            const unsigned long long dt = (u32)(t - wp_t), dd = d - wp_d;
-+            g_rsx_wp_ticks[wp_b] += dt > dd ? dt - dd : 0;
-+            g_rsx_wp_n[wp_b]++;
-+            if (s_fifo_getoff > wp_off && s_fifo_getoff - wp_off < 0x100000u)
-+                g_rsx_wp_words[wp_b] += (s_fifo_getoff - wp_off) / 4u;
-+            wp_t = t; wp_d = d; wp_off = s_fifo_getoff;
++            u32 t = 0;
++            int have_t = 0;
++            if (wp_have) {
++                t = rsx_engine_ticks32();
++                have_t = 1;
++                const unsigned long long d = g_eng_draw_ticks_all;
++                const unsigned long long dt = (u32)(t - wp_t), dd = d - wp_d;
++                g_rsx_wp_ticks[wp_b] += (dt > dd ? dt - dd : 0) * wp_every;
++                g_rsx_wp_n[wp_b] += wp_every;
++                if (s_fifo_getoff > wp_off && s_fifo_getoff - wp_off < 0x100000u)
++                    g_rsx_wp_words[wp_b] += (unsigned long long)((s_fifo_getoff - wp_off) / 4u) * wp_every;
++                wp_have = 0;
++            }
++            if (++s_wp_count >= wp_every) {
++                s_wp_count = 0;
++                wp_t = have_t ? t : rsx_engine_ticks32();
++                wp_d = g_eng_draw_ticks_all;
++                wp_off = s_fifo_getoff;
++                wp_have = 1;
++            }
 +            wp_b = RSX_WP_EDGE;   /* named below once the header is read */
 +        }
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2478,6 +2554,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2593,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+             why = "no-io-mapping";
              break;
          }
-         u32 w = vm_read32(ea);
-+        if (wprof)   /* forever360 (hw29) */
+-        u32 w = vm_read32(ea);
++        u32 w = gcm_rd(ea);
++        if (wprof && wp_have)   /* forever360 (hw29; hw35: the sampled header only) */
 +            wp_b = !w ? RSX_WP_NOP
 +                 : ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u ||
 +                    w == 0x00020000u) ? RSX_WP_JUMP
@@ -569,7 +611,7 @@ index f073f327..aff1df9e 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,7 +2606,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,11 +2646,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -581,7 +623,12 @@ index f073f327..aff1df9e 100644
              const u32 page_end = (s_fifo_getoff | 0xFFFFFu) + 1u;
              const u32 lim = (put > s_fifo_getoff && put < page_end) ? put : page_end;
              u32 off = s_fifo_getoff + 4u, nea = ea + 4u;
-@@ -2791,6 +2876,61 @@ static void gcm_rsx_process_fifo_unlocked(void)
+-            while (off < lim && budget > 0 && !vm_read32(nea)) { off += 4u; nea += 4u; budget--; }
++            while (off < lim && budget > 0 && !gcm_rd(nea)) { off += 4u; nea += 4u; budget--; }
+             if (s_fifo_getoff < put) s_last_ring_off = off;
+             s_fifo_getoff = off;
+             continue;
+@@ -2791,6 +2916,61 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -603,7 +650,7 @@ index f073f327..aff1df9e 100644
 +                    if (is3d && type == 0 && !legacy_state_live && method >= 0x1EFCu && count <= 64u &&
 +                        method + count * 4u <= 0x1F80u) {
 +                        u32 words[64];
-+                        for (u32 i = 0; i < count; i++) words[i] = vm_read32(dea + i * 4);
++                        for (u32 i = 0; i < count; i++) words[i] = gcm_rd(dea + i * 4);
 +                        if (rsx_draw_engine_const_run(sub | method, words, count)) {
 +                            s_fifo_getoff += 4 + count * 4;
 +                            continue;
@@ -613,7 +660,7 @@ index f073f327..aff1df9e 100644
 +                         * (rsx_dispatch_plain_run's test, which also stands for gcm_3d_method's: its effects are in
 +                         * the same table) stored in one call. */
 +                        u32 words[64];
-+                        for (u32 i = 0; i < count; i++) words[i] = vm_read32(dea + i * 4);
++                        for (u32 i = 0; i < count; i++) words[i] = gcm_rd(dea + i * 4);
 +                        if (rsx_draw_engine_plain_run(sub | method, words, count, type == 0)) {
 +                            s_fifo_getoff += 4 + count * 4;
 +                            continue;
@@ -627,7 +674,7 @@ index f073f327..aff1df9e 100644
 +                    if (is3d || (rsx_hw32_off() & 1u)) {
 +                        for (u32 i = 0; i < count; i++) {
 +                            const u32 m = (type == 0) ? method + i * 4 : method;
-+                            const u32 v = vm_read32(dea + i * 4);
++                            const u32 v = gcm_rd(dea + i * 4);
 +                            rsx_draw_engine_method(sub | m, v);
 +                            if (is3d) gcm_3d_method(&s_state, m, v, legacy_state_live);
 +                            else      gcm_2d_method(subch, m, v);
@@ -643,7 +690,7 @@ index f073f327..aff1df9e 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2924,7 +3064,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3104,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -653,21 +700,21 @@ index f073f327..aff1df9e 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3107,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3147,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
-+    if (wprof) {   /* forever360 (hw29): the last command's time, and the way out */
++    if (wprof && wp_have) {   /* forever360 (hw29): the last command's time, and the way out (hw35: if sampled) */
 +        const unsigned long long dt = (u32)(rsx_engine_ticks32() - wp_t), dd = g_eng_draw_ticks_all - wp_d;
-+        g_rsx_wp_ticks[wp_b] += dt > dd ? dt - dd : 0;
-+        g_rsx_wp_n[wp_b]++;
++        g_rsx_wp_ticks[wp_b] += (dt > dd ? dt - dd : 0) * wp_every;
++        g_rsx_wp_n[wp_b] += wp_every;
 +        if (s_fifo_getoff > wp_off && s_fifo_getoff - wp_off < 0x100000u)
-+            g_rsx_wp_words[wp_b] += (s_fifo_getoff - wp_off) / 4u;
++            g_rsx_wp_words[wp_b] += (unsigned long long)((s_fifo_getoff - wp_off) / 4u) * wp_every;
 +    }
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3662,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3702,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -1794,10 +1841,10 @@ index 9691a152..44f73456 100644
  #endif /* SPU_HELPERS_H */
 diff --git a/runtime/spu/spu_helpers_vmx.h b/runtime/spu/spu_helpers_vmx.h
 new file mode 100644
-index 00000000..fe2168b1
+index 00000000..abc20ca6
 --- /dev/null
 +++ b/runtime/spu/spu_helpers_vmx.h
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,859 @@
 +/*
 + * forever360: VMX forms of the SPU helpers on big-endian AltiVec hosts -- the Xbox 360 (xsdk, -mcpu=cell) and the
 + * ppc64 test host under qemu (built with -mcpu=cell too). Included at the end of spu_helpers.h.
@@ -2445,8 +2492,67 @@ index 00000000..fe2168b1
 +}
 +SPU_VI u128 spu_vmxa_fi(u128 a, u128 b) { (void)a; return b; }
 +
++/* ---- double precision (forever360 hw35) ----
++ * spu_helpers.h's forms rebuild each doubleword from its two words and back (spu__dw_get/put, written for a
++ * little-endian host): on the Xenon each lane went vector -> memory -> integer registers -> memory -> a float register
++ * and back, a load-hit-store at each move. hw34's sound engine (~90% of a hardware thread, its sound distorted) spends
++ * ~70% in one routine with ~100 double operations. On a big-endian host the register's bytes are its two doubles as
++ * they stand (_f64[0], _f64[1]): a float load and a float store a lane. The same results: a NaN operand or result is
++ * the default QNaN 0x7FF8000000000000, a denormal operand reads as a zero of its sign, the multiply-adds fused, the
++ * negated forms the result's sign flipped (not a NaN's), frds's NaN 0x7FC00000; the FPSCR's rounding, as there. */
++SPU_VI double spu__vd_in(double d) { return __builtin_fabs(d) < 2.2250738585072014e-308 ? d * 0.0 : d; }
++#define SPU__VD2(name, op) SPU_VI u128 name(u128 a, u128 b) { u128 r; \
++    for (int i = 0; i < 2; i++) { \
++        const double x = a._f64[i], y = b._f64[i]; \
++        const double v = (x != x || y != y) ? __builtin_nan("") : spu__vd_in(x) op spu__vd_in(y); \
++        r._f64[i] = v != v ? __builtin_nan("") : v; } \
++    return r; }
++SPU__VD2(spu_vmx_dfa, +)
++SPU__VD2(spu_vmx_dfs, -)
++SPU__VD2(spu_vmx_dfm, *)
++#undef SPU__VD2
++SPU_VI u128 spu__vdfmx(u128 a, u128 b, u128 c, int negate, int subtract)
++{
++    u128 r;
++    for (int i = 0; i < 2; i++) {
++        const double x = a._f64[i], y = b._f64[i], z = c._f64[i];
++        if (x != x || y != y || z != z) { r._f64[i] = __builtin_nan(""); continue; }
++        const double zz = subtract ? -spu__vd_in(z) : spu__vd_in(z);
++        double v = __builtin_fma(spu__vd_in(x), spu__vd_in(y), zz);
++        if (v != v) v = __builtin_nan("");
++        else if (negate) v = -v;
++        r._f64[i] = v;
++    }
++    return r;
++}
++SPU_VI u128 spu_vmx_dfma(u128 a, u128 b, u128 t)  { return spu__vdfmx(a, b, t, 0, 0); }
++SPU_VI u128 spu_vmx_dfms(u128 a, u128 b, u128 t)  { return spu__vdfmx(a, b, t, 0, 1); }
++SPU_VI u128 spu_vmx_dfnms(u128 a, u128 b, u128 t) { return spu__vdfmx(a, b, t, 1, 1); }
++SPU_VI u128 spu_vmx_dfnma(u128 a, u128 b, u128 t) { return spu__vdfmx(a, b, t, 1, 0); }
++SPU_VI u128 spu_vmx_frds(u128 a)
++{
++    u128 r;
++    for (int i = 0; i < 2; i++) {
++        const double d = a._f64[i];
++        if (d != d) r._u32[2 * i] = 0x7FC00000u;
++        else r._f32[2 * i] = (float)spu__vd_in(d);
++        r._u32[2 * i + 1] = 0;
++    }
++    return r;
++}
++
 +/* ---- the lifted code's names ---- */
 +#if !defined(SPU_VMX_NO_REDIRECT)
++#if !defined(SPU_SCALAR_DOUBLE)   /* forever360 (hw35): the double forms above */
++#define spu_dfa     spu_vmx_dfa
++#define spu_dfs     spu_vmx_dfs
++#define spu_dfm     spu_vmx_dfm
++#define spu_dfma    spu_vmx_dfma
++#define spu_dfms    spu_vmx_dfms
++#define spu_dfnms   spu_vmx_dfnms
++#define spu_dfnma   spu_vmx_dfnma
++#define spu_frds    spu_vmx_frds
++#endif
 +#define spu_ls_read128  spu_vmx_ls_read128
 +#define spu_ls_write128 spu_vmx_ls_write128
 +#define spu_zero    spu_vmx_zero
