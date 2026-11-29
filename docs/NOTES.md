@@ -2,6 +2,70 @@
 
 Newest first.
 
+## 2026-11-29: hw43d, vertex data read in place, 16-bit indices; every profiled cost accounted for (hw43c not run)
+
+hw43c had two candidates rejected on estimates (16-bit indices, vertex data by address); both are built and measured
+here. hw43d replaces hw43c (hw43's, hw43b's, hw43c's changes and these).
+
+**Built:**
+- **Vertex streams read in place** (rsx_draw_engine.c rsx_wt_inplace_begin/end, wt_wait_ref; rsx_be_thread.c
+  px_draw_native; F360_HW35_OFF 2097152: copied): a native draw's guest-memory stream used to be copied into the queue
+  ("draw call: vertices", 1.9% of hw40b's walk) because the game may rewrite it once the walk has passed the draw. Now
+  its pages are write-tracked and each remembers the queue position past the last draw reading it in place; anything
+  that would make such a page writable (a write fault, the kernel's write or a commit, a decommit) first waits until
+  the worker has passed that position, so the worker reads the bytes the draw saw. Streams on pages written often
+  (dynamic data: "pages written often, left writable"), constant and detiled streams (host memory) are copied as
+  before. While a stream is queued its pages hold a far position, so no write slips between the protection and the
+  record. PC tutorial, flips 4200-4800: 460,556 streams (1,886 MB) a 600 flips in place; the walk's copy 1,946 MB ->
+  80 MB, 0.10 s -> 0.01 s; writes that had to wait: 6 in the whole run (at the level's start); captures pixel-identical
+  to pc43q's at all three. be_thread35_test (x86, big-endian) with every second stream by address: state equal at
+  every call.
+- **16-bit indices** (rsx_be_thread.c idx16_ok/idx_put, RSX_BE_INDEX16, rsx_draw_backend.index16, the Vulkan backend's
+  UINT16 binding; vulkan4xenon takes either; F360_HW35_OFF 4194304: 32-bit): a draw whose vertex count fits (every
+  index is below it) gets its indices packed into the queue at 2 bytes each; the backend's ring and the GPU's index
+  fetch take half. PC tutorial, flips 4200-4800: 244,229 draws with
+  16-bit indices; indices queued 285.8 MB -> 142.9 MB a 600 flips; captures pixel-identical with and without (pc43u
+  against pc43v). The walk's index step took 0.03 s against 0.02 on the PC (packing costs a little more than x86's
+  memcpy); on the Xenon every store goes through the write-through L1 to the shared L2, so half the bytes written may
+  well win there: the console's "the indices" time says which, and the switch turns it back. be_thread35_test: 130,181 draws made with 16-bit indices, the
+  backend's state and every index equal to the 32-bit producer's.
+
+**Every cost the console's profile names, and where it stands** (hw40b level 1; the walk's [where] shares, the main
+thread's [time] parts, the jobs' [jobprof], the sound engine's [spuprof]):
+
+| Cost (hw40b) | Share | Done | Left, and why |
+|---|---|---|---|
+| walk: the loop (decoding) | 15.8% | hw36-41 per-header costs; hw43c split | compiled per-header path: loop top 11, the FIFO word's read 105, the header's bookkeeping 133 instructions (cold paths included), the decode region 1,740; ~2,000 cycles a header measured means stalls in the decode: the console's split says where |
+| walk: asleep | 11.7% | - | the walk waiting for the game's FIFO (the main thread's work) |
+| walk: plain runs | 8.9% | hw40 stores on change, hw41 in place | each changed register now also mixes a value hash (hw43c, 8 multiplies) |
+| walk: texture binds | 7.3% | hw42 tracking, hw43b 4-way memo | whole-path binds halved (PC) |
+| walk: pipeline + built anew | 6.4% + 3.1% | hw41, hw42, hw43c by value | full lookups -70% (PC) |
+| walk: binds queued | 5.8% | hw35 dedupe | vertex block once (hw43b): 0 hits, taken out |
+| walk: references | 5.3% | hw43 kept index runs | 98.7% reused (PC) |
+| walk: fetch plan | 4.7% | hw43b plan memo | 68% kept (PC) |
+| walk: presents | 4.3% | hw43b queued | - |
+| walk: constant runs, constants | 3.2%, 2.0% | hw26 dirty ranges | the game writes each object's matrices: the copy is the data |
+| walk: texture hashes | 3.1% | hw42 | ~98% skipped (PC) |
+| walk: word by word, 2D words | 2.4%, 1.4% | - | methods with effects (immediates, BEGIN/END, transfers): low |
+| walk: vertex block | 2.0% | - | constants change every draw (hw43b) |
+| walk: state | 1.9% | hw32 memo | kept 223k of 246k draws |
+| walk: vertices | 1.9% | hw43d in place | -96% bytes (PC) |
+| walk: indices | 1.8% | hw43c strips, hw43d 16-bit | -66% then half again |
+| walk: program inputs | 1.6% | hw27 analysis kept | eng_guest_programs each draw: its answer rests on program bytes the game may rewrite (hw41's fragment fast path checks them in place) |
+| walk: publish | 0.8% | hw39 batched wakes | - |
+| backend worker | idle ~74% | - | not on the frame's path |
+| main thread: the job chain | 65.5% | hw25 approx floats, hw41 shadows, hw43b approx doubles | register cache in the lifter: no gain (spills, hw43b) |
+| main thread: game code / usleep | 25.4% / 7.5% | - | the game's own code and its own sleeps |
+| jobs by runner | - | - | placement: measured in hw43c's notes (no free hardware thread) |
+| sound engine | ~93% busy | hw35, hw41, hw43b | DMA issue 6.4% of it; the rest its own code |
+
+**Checked:** PC tutorial runs (hidden): pc43s/t (in place on/off), pc43u/v (16-bit on/off). pc43s matches pc43q at all three captures (0 pixels);
+pc43u matches pc43v (0 pixels) and pc43t's paused scene (15 pixels at flip 4602, the animation's usual spread).
+be_thread35_test on x86 and big-endian with both paths. Not checked: the console.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 4ad65e5aa20ded4968019af5a80e258689af4563 (8,355,840 bytes), replacing the
+unrun hw43c (copy in work/hw43d). Patch 0007 regenerated (the old one in work/*-before-hw43d.patch); all ten
+reverse-apply, 84 of 84 files.
+
 ## 2026-11-29: hw43c, the remaining candidates measured and built (hw43b not run)
 
 hw43b listed four candidates as ruled out on reasoning alone. Each is now built or backed by a measurement; hw43c
