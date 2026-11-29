@@ -2726,7 +2726,7 @@ index 00000000..abc20ca6
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..9f8cc81a 100644
+index f922b745..8231cc9b 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -1021,7 +1021,95 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
@@ -2873,7 +2873,7 @@ index f922b745..9f8cc81a 100644
              }
          }
      }
-@@ -1467,6 +1575,86 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1575,111 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -2892,6 +2892,8 @@ index f922b745..9f8cc81a 100644
 +    volatile int parked;
 +    unsigned samples, waiting;
 +    unsigned hist[SP_BUCKETS];
++    unsigned dma_cmds, dma_waits;                       /* hw37: f360_spu_dma_note */
++    unsigned long long dma_bytes, dma_cmd_tk, dma_wait_tk;
 +} s_sp[SP_TASKS];
 +static volatile int s_sp_started;
 +static void* sp_thread(void* arg)
@@ -2911,6 +2913,20 @@ index f922b745..9f8cc81a 100644
 +        }
 +    }
 +    return NULL;
++}
++int f360_spu_dma_watched(const void* ctx)
++{
++    for (int i = 0; i < SP_TASKS; i++) if (s_sp[i].ctx == ctx) return 1;
++    return 0;
++}
++void f360_spu_dma_note(const void* ctx, int is_cmd, uint32_t bytes, uint32_t ticks)
++{
++    for (int i = 0; i < SP_TASKS; i++) {
++        if (s_sp[i].ctx != ctx) continue;
++        if (is_cmd) { s_sp[i].dma_cmds++; s_sp[i].dma_bytes += bytes; s_sp[i].dma_cmd_tk += ticks; }
++        else { s_sp[i].dma_waits++; s_sp[i].dma_wait_tk += ticks; }
++        return;
++    }
 +}
 +void f360_spu_task_park(void* ctx, uint32_t taskset, int parked)
 +{
@@ -2951,6 +2967,15 @@ index f922b745..9f8cc81a 100644
 +            s_sp[i].hist[best] = 0;
 +        }
 +        out(b);
++        {   /* hw37: its DMA in the same 10 s, the timebase's 49.875 MHz */
++            char d[240];
++            snprintf(d, sizeof d, "[spuprof] taskset %08X: DMA %u commands, %.1f MB, %.0f ms issuing them; %u tag waits, "
++                     "%.0f ms in them", s_sp[i].taskset, s_sp[i].dma_cmds, (double)s_sp[i].dma_bytes / 1048576.0,
++                     (double)s_sp[i].dma_cmd_tk / 49875.0, s_sp[i].dma_waits, (double)s_sp[i].dma_wait_tk / 49875.0);
++            out(d);
++            s_sp[i].dma_cmds = s_sp[i].dma_waits = 0;
++            s_sp[i].dma_bytes = s_sp[i].dma_cmd_tk = s_sp[i].dma_wait_tk = 0;
++        }
 +        memset(s_sp[i].hist, 0, sizeof s_sp[i].hist);
 +        s_sp[i].samples = s_sp[i].waiting = 0;
 +    }
@@ -2960,7 +2985,7 @@ index f922b745..9f8cc81a 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1667,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1692,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -2972,7 +2997,7 @@ index f922b745..9f8cc81a 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +1876,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +1901,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

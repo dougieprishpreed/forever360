@@ -2,6 +2,48 @@
 
 Newest first.
 
+## 2026-11-28: thirty-sixth hardware run (hw36): where the sound engine's time goes; hw37
+
+hw36 (551F72FD). work/hw36 (hashes checked, the log and watch file deleted from the USB). shader_misses.txt grows by
+the same three programs each run (9EBBEF1F, F6CD63F5, 326B85E9: 19 distinct since hw34, none new; xost refuses them,
+see hw32).
+
+**The first level (flips 3000-3600):** 600 flips in 61.0 s (~9.8 a second; hw35 9.4). The walk busy 89.5%: 863 draws a
+flip at ~65 us, 20.9 s outside the draws.
+- **The walk outside the draws, sampled:** method headers' reading and decoding 5.8 s, their handling 15.4 s; jumps,
+  NOP runs and flips 0.8 s. A two-word plain run (0x1740, vertex formats) ~1 us: the register file's cache lines.
+- **A draw's call on the walk's thread:** the vertex block 0.89 s, the vertices 1.50 s (1.69 GB), the indices 2.70 s
+  (0.71 GB, the topology's rebuilt u32 lists). "Queue lines zeroed in place: no": hw36's test for dcbz128 asked for
+  `__powerpc__`, which the xSDK GCC doesn't define (`__PPC__`); the line zeroing never ran.
+- **The pipeline looked up again** 205,292 times in 600 flips, each after a state register; the register written last:
+  0x1840 (texture CONTROL3: pitch, depth) 60,569; 0x0310 (blend enable) 53,095; 0x0318 (blend factor) 36,617; 0x1A04
+  (texture format) 34,393; 0x0A70 (depth write) 7,496.
+- Textures: 46,596 full hashes (hw35 85,159), 0.95 GB hashed (1.19), the checks 3.35 s (3.79).
+- **The sound engine** ([spuprof], ~5,000 samples each 10 s): waiting 6-16% of them; by the last call's return
+  address: 0xC110 29-40% (routine 0xBA90's own loop, after its call to 0xB448), 0x9FC0 13-22% (the DMA helpers:
+  0x12F40 issues, 0x12F98 waits on the tag), 0xA1F0 ~10% (0x12F98), 0xD1C0 6-10% (0x15990), 0x12540 4-8%, 0x5860 2-6%
+  (0x12FC0, DMA), 0x7770 2-6% (0x6C30). So about a third of its time is around its DMA, a third its DSP routine.
+
+**Changed for hw37** (F360_HW35_OFF bit 512 new):
+- **The queue's line zeroing on** (rsx_be_thread.c: `__PPC__`); dcbzl now in the binary.
+- **seen[] written once a register** (rsx_dispatch.c DSP_SEEN, seen_bits): its readers only ask whether a register was
+  ever written; every write had touched a second cache line to count it.
+- **CONTROL3 with the image sizes** (rect_epoch): out of pipe_epoch; and the kept pipeline holds across them only when
+  no enabled unit is unnormalised, a cube map (its mask asks width == height) or a volume (depth > 1) -- hw36's guard
+  looked at unnormalised units alone.
+- **The render state alone re-hashed** (nors_epoch, s_pk; 512): the key's other parts (programs, textures, masks,
+  inputs, targets) kept while only render-state registers moved (blend, depth, stencil, alpha test, cull, colour masks,
+  depth bounds, z control); then the key is the kept part with the render state hashed in, and the table looked up.
+  0x0208 (the surface format) stays out of that set: the key's sRGB test reads it too.
+- **The sound engine's DMA timed** ([spuprof] DMA line: commands, MB, ms issuing; tag waits, ms in them).
+
+**Checked:** work/vmx/plain_run_test.c (now also comparing pipe_epoch, rect_epoch, nors_epoch and seen_bits) 400,000
+runs and const_run_test.c 200,000, both without a failure; the PC tutorial (pc37a): every capture
+  as pc36b's but for the pause screen's animated prompts and the spinning object; 2,100 of its 23,700 lookups took the
+  kept key.
+Patches 0005, 0006 and 0007 regenerated (the old ones in work/*-before-hw37.patch); all ten reverse-apply.
+**Staged:** hw37, E:\Apps\forever360\f360.xex, SHA-1 72E44FCC (work/hw37_f360.xex); hw36's log in work/hw36.
+
 ## 2026-11-27: thirty-fifth hardware run (hw35): the costs of memory on the Xenon; hw36
 
 hw35 (29618B42). work/hw35 (hashes checked, then the log and watch file deleted from the USB; shader_misses.txt kept,
