@@ -203,7 +203,7 @@ index a39639f1..dae4fe83 100644
      }
      return 0;
 diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
-index 51a30a23..084886d2 100644
+index 51a30a23..dc6ddd45 100644
 --- a/libs/video/rsx_texture_layout.c
 +++ b/libs/video/rsx_texture_layout.c
 @@ -5,6 +5,7 @@
@@ -227,7 +227,34 @@ index 51a30a23..084886d2 100644
      for (u32 c = 0; c < n; c++)
          for (u32 b = 0; b < width; b++)
              d[c * width + b] = s[c * width + (width - 1u - b)];
-@@ -458,3 +465,47 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
+@@ -321,6 +328,26 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
+         }
+         return;
+     }
++#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    /* forever360 (hw39): the same on a big-endian host (the console), where these went through decode_texel byte by
++     * byte: hw38's movie frames (960x544 A8R8G8B8, re-uploaded each picture) took ~24 ms each on the renderer's thread.
++     * Guest A,R,G,B read as one word is (v << 8) | (v >> 24) as R,G,B,A; D8R8G8B8's alpha byte, the last, 255. */
++    if (!tl->swizzled && (tl->base_format == 0x85u || tl->base_format == 0x9Eu) &&
++        sbpp == 4u && dbpp == 4u) {
++        const u32 alpha = tl->base_format == 0x9Eu ? 0x000000FFu : 0u;
++        for (u32 y = 0; y < h; y++) {
++            const u8* srow = src + (size_t)y * tl->row_bytes;
++            u8* drow = d + (size_t)y * dst_pitch;
++            for (u32 x = 0; x < w; x++) {
++                u32 v;
++                memcpy(&v, srow + (size_t)x * 4u, 4);
++                if (!argb_as_rgba) v = (v << 8) | (v >> 24);
++                v |= alpha;
++                memcpy(drow + (size_t)x * 4u, &v, 4);
++            }
++        }
++        return;
++    }
+ #endif
+ 
+     /* Morton order interleaves the low bits of x and y, so a swizzled image
+@@ -458,3 +485,47 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
      if (mask && ((format & 0x9Fu) == 0x94u || (format & 0x9Fu) == 0x95u)) mask |= 0x10u;
      return mask;
  }

@@ -2,6 +2,56 @@
 
 Newest first.
 
+## 2026-11-28: thirty-eighth hardware run (hw38): the opening at ~13 pictures a second; hw39
+
+hw38 (ECBB75ED). work/hw38 (hashes checked, the log and watch file deleted from the USB).
+
+**The opening movie** (watched 24 s): "684 calls in 24.2 s, 720 decoded, 346 converted, 317 shown; decode 26.8 ms a
+frame, convert 13.4 ms, copy 2.3 ms": ~13 pictures a second (hw36 ~5). Meanwhile the renderer's walk was busy ~34% of
+the time on the movie's texture, ~24 ms a new picture: its 960x544 A8R8G8B8 frame decoded for the host texel by texel
+(rsx_texture_layout.c had its word-at-a-time path for little-endian hosts only), then uploaded. The walk is hardware
+thread 2, beside hw38's decoder on 3: one core carried ~65 ms of work for each picture.
+
+**The first level (flips 2400-3000):** 600 flips in 50.6 s (~11.9 a second; hw36 9.8, though 634 draws a flip against
+863: another part of the level). The walk busy 83.9%: draws 26.7 s, outside them 15.7 s (decoding 3.8, handling 12.2).
+The pipeline looked up again 155,825 times, 20,212 of them from the kept key with the render state hashed again (hw37);
+the register written last now mostly 0x1A04 (a texture's format, 79,321). A draw's call: the indices' step 1.89 s for
+469 MB, ~5 us a draw, against the vertices' 0.83 s for 1,089 MB. Queue lines zeroed in place: yes.
+- **The sound engine's DMA** ([spuprof]): ~130,000 commands and ~460 MB every 10 s, 0.7 s issuing them and 0.15-0.2 s
+  in tag waits: ~9% of its time. The rest is its own code: routine 0xBA90 ~33%, the code around 0x9F00-0xA200 that
+  drives it ~25%, 0xD1C0, 0x12540, 0x5860 a few per cent each.
+
+**Changed for hw39:**
+- **The movie decoder on hardware thread 0** (F360_HW_MOVIE), the main thread's, which mostly waits while a movie plays.
+- **Linear A8R8G8B8 and D8R8G8B8 textures decoded a word at a time on big-endian hosts** (rsx_texture_layout.c, patch
+  0009): guest A,R,G,B read as one word is (v << 8) | (v >> 24) as R,G,B,A (D8R8G8B8's alpha 255), the bytes
+  decode_texel gives. Every such upload in the game, the movie's pictures among them.
+- **The backend's worker woken in batches** (rsx_be_thread.c publish_ex; F360_HW35_OFF 1024: every publish): a sleeping
+  worker is signalled once 16 draws or 64 KB have gathered since the last wake, or whenever the engine is about to wait
+  on it (a drain, a full ring); its timed wait (2 ms) collects the rest. hw38's ~5 us a draw in that step was the lock
+  and signal at nearly every draw. The report line counts the wakes.
+
+- **A texture over 64 KB checked every other frame** (rsx_draw_engine.c eng_texture_slot; F360_HW35_OFF 2048: every
+  frame) unless the engine saw it written (render targets and transfers mark it): the level's checks were ~5 ms a frame,
+  each sparse sample of a large texture a miss to memory. A large texture the CPU rewrites shows at most a frame late.
+- **The pipeline lookup's parts timed** (sampled with the draws): the programs, the kept lookups' checks, the texture
+  units' state, the constants and the key, the table, pipelines built ("the pipeline lookup's parts" line).
+
+The user, during this round: did this round work on level 1 too, and go the extra mile for the 360. What hw38 showed
+about level 1: nearly all that is left is the cost of memory on the Xenon (a miss ~200-300 ns) spread over many small
+steps; the larger ideas not taken yet are guest RSX memory in 64 KB pages (the TLB; but its first-touch commits would
+grow in 64 KB steps with ~30 MB free in the level), GPU-resident copies of static vertex and index data (no per-draw
+copies), and the pipeline lookup's full path (~26 us, ~260 a frame) once its parts are measured.
+
+**Checked:** work/vmx/be_thread35_test.c on x86 twice and big-endian under qemu with the line zeroing: every draw's
+bound state and bytes as issued, every direct call after its queue. PC runs pc39a and pc39b (with
+F360_MOVIE_DIR): the tutorial's captures as pc38a's but for the animated prompts; the worker woken ~7,200 times in
+600 flips (~244,000 draws).
+Patches 0007, 0008 and 0009 regenerated (the old ones in work/*-before-hw39.patch); all ten reverse-apply.
+Not checked: the console; the big-endian texture path runs only there (its bytes follow decode_texel's case for
+0x85/0x9E, worked through above).
+**Staged:** hw39, E:\Apps\forever360\f360.xex, SHA-1 4820A836 (work/hw39_f360.xex); hw38's log in work/hw38.
+
 ## 2026-11-28: hw38 (replaces hw37, not run): the movies on a free hardware thread, a faster picture conversion
 
 The user, before running hw37: can the slow movies play at their speed even with the game slow, the files being

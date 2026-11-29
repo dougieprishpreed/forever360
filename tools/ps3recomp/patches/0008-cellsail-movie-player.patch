@@ -119,7 +119,7 @@ index edc79cb4..d3d547c4 100644
      switch (sdkType) {
      case CELL_PAMF_STREAM_TYPE_AVC:
 diff --git a/libs/codec/cellSail.c b/libs/codec/cellSail.c
-index b29ce167..3403079e 100644
+index b29ce167..10c78612 100644
 --- a/libs/codec/cellSail.c
 +++ b/libs/codec/cellSail.c
 @@ -1,588 +1,1179 @@
@@ -495,7 +495,7 @@ index b29ce167..3403079e 100644
 +static void sail_decoder(SailPlayer* p)
 +{
 +#if defined(F360_XSDK)
-+    /* forever360 (hw38): F360_HW_MOVIE, hardware thread 3 (the renderer backend's, idle while a movie plays). It was 5,
++    /* forever360 (hw38): F360_HW_MOVIE (hw39: hardware thread 0, the main thread's; hw38 3). It was 5,
 +     * the SPU threads' since hw22, where the sound engine works ~95% of the time and took turns with it: hw36's
 +     * decode 42.8 ms a frame and conversion 31.9, hw13's (before the move) 16.6 and 13.2. */
 +    { extern void f360_thread_place(unsigned role); f360_thread_place(9u); }
