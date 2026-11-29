@@ -64,7 +64,7 @@ if [ "$PLATFORM" = xsdk ] && [ "${V4X_PROFILE:-0}" = 1 ]; then
 	echo "linking the profiling vulkan4xenon"
 fi
 cmake -S "$SRC/console" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TC" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" >/dev/null || { echo "configure failed"; exit 1; }
+	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" -DF360_HOT_O3="${F360_HOT_O3:-OFF}" >/dev/null || { echo "configure failed"; exit 1; }
 cmake --build "$BUILD" --target "$TARGET" -- -k 0 -j"${JOBS:-6}" 2>&1 | tee "$BUILD/build.log" | grep -E "error|FAILED|warning: implicit" | head -80 || true
 tail -1 "$BUILD/build.log"
 # The Xenon's VMX lacks AltiVec's integer multiplies and sums (vmule*/vmulo*/vmsum*/vsum*, vmhaddshs, vmladduhm) and

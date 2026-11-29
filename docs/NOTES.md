@@ -2,6 +2,24 @@
 
 Newest first.
 
+## 2026-11-29: the build flags built: an -O3 XEX beside hw43f; LTO not available
+
+The by-area list left -O3 and link-time inlining for a later console A/B. Both are now tried.
+
+- **-O3 on the FIFO walk's files** (console/CMakeLists.txt F360_HOT_O3=ON, passed by build_console.sh's environment:
+  cellGcmSys.c, rsx_dispatch.c, rsx_draw_engine.c, rsx_be_thread.c, rsx_vertex_compact.c): built and staged beside
+  hw43f as E:\Apps\forever360\f360_o3.xex, SHA-1 3bc0742472afd2302012fa5c000848ac115a5df1 (8,409,088 bytes; hw43f is
+  8,359,936). The walk's function (cellGcm_rsx_process_fifo) is 6,054 instructions against -O2's 4,678 (+29%): more
+  inlined and unrolled, and more code for the 32 KB instruction cache of an in-order core, so which is faster is the
+  console's to say. Same everything else (hw43f with this one option). The default stays -O2: rebuilt after, hw43f's
+  SHA-1 again (the build is reproducible).
+- **Link-time optimisation**: the xsdk toolchain compiles -flto objects (lto1 is there) but has no linker plugin
+  (liblto_plugin.so not found; a -flto relocatable link leaves the slim LTO stubs). A whole-program build would have to
+  go through fat objects and -fno-use-linker-plugin inside xsdk's own link and XEX steps; not attempted. Not available.
+
+**For the console:** f360.xex (hw43f, -O2) is the test build; f360_o3.xex is the same with -O3 walk files, for a
+second run of the same route if there is time: the walk's [where] shares and the flips a second say which to keep.
+
 ## 2026-11-29: the round's candidates by area, apart from the profile (hw43f staged)
 
 hw43-hw43f's lists came from the console profile's categories. This one goes by the port's parts and the kinds of

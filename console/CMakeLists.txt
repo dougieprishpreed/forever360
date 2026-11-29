@@ -52,6 +52,14 @@ if(F360_PLATFORM STREQUAL "xsdk")
     list(APPEND RT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/platform/compat_xsdk.c")
 endif()
 add_library(f360_rt STATIC ${RT_SOURCES})
+# hw43g: F360_HOT_O3=ON: the FIFO walk's own files at -O3 (more inlining and unrolling in the per-word and per-draw
+# paths) against -O2's smaller code: a console A/B, staged as a second XEX beside the -O2 one.
+option(F360_HOT_O3 "the FIFO walk's files (cellGcmSys, rsx_dispatch, rsx_draw_engine, rsx_be_thread, rsx_vertex_compact) at -O3" OFF)
+if(F360_HOT_O3)
+    foreach(_hot cellGcmSys.c rsx_dispatch.c rsx_draw_engine.c rsx_be_thread.c rsx_vertex_compact.c)
+        set_source_files_properties("${PS3RECOMP_DIR}/libs/video/${_hot}" PROPERTIES COMPILE_OPTIONS "-O3")
+    endforeach()
+endif()
 if(F360_PLATFORM STREQUAL "xsdk")
     # Headers newlib/xsdk lack (sys/syscall.h, dlfcn.h) and a force-included header of small stand-ins.
     target_include_directories(f360_rt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/compat")
