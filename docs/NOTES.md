@@ -2,6 +2,55 @@
 
 Newest first.
 
+## 2026-11-29: hw43, the heap in 64 KB pages, kept index runs, write tracking checked at boot (hw42 not run)
+
+The round's goal stands (every speed improvement built before the test build). hw42 was staged with the heap in
+64 KB pages deferred and the console's write-tracking path never run; hw43 replaces it (hw41's, hw42's and these).
+
+- **newlib's heap in 64 KB pages** (xsdk patch 0009-heap-large-pages, src/sbrk.c; the title sets
+  `xsdk_heap_large_pages = 1` in console/platform/rehost_xsdk.c): sbrk reserves with MEM_LARGE_PAGES and commits in
+  64 KB pages; the big blocks newlib maps apart (__xsdk_heap_map, 256 KB and up) come in 64 KB pages when there are
+  any, else in 4 KB ones as before. hw40b's bench: a random load 304 ns in 4 KB pages, 187 in 64 KB ones; with a dcbt
+  ahead 247 / 39; a store 133 / 29. Everything the re-host mallocs lives there (the draw engine's caches among it).
+  A 64 KB-page commit can fail later where 4 KB pages wouldn't, and newlib takes new sbrk memory only above what it
+  has: from then on the heap goes on in physical memory in 4 KB pages (0xE0000000 up), 1 MB regions, each above the
+  last (fallback_sbrk). The log says "sbrk: the heap may grow to N MB from 0x4..... in 64 KB pages", and "sbrk:
+  the heap goes on at ..." if it ever falls back. Host test (work/vmx/sbrk_test, the patched
+  sbrk.c against kernel stubs): 424 growths, 40 fallback regions, every address rule newlib relies on held.
+- **Kept index runs** (rsx_draw_engine.c dc_fused_index_cached; F360_HW35_OFF 16384: off): dc_fused_index_run read
+  each draw's whole index run from guest memory twice (its bounds, then each index rebased): "references" was 4-7%
+  of hw40b's walk. A run kept (its rebased indices and bounds, 1,024 slots, 1 MB at most) is taken again while the
+  write tracking says none of its pages was written since (eng_wt_track before the run is read; eng_wt_clean at each
+  use). PC tutorial: 231,900 of 234,900 runs taken again a 600 flips, 65 KB kept; the walk's references 0.13 s ->
+  0.03 s a 600 flips (pc43b, the cache off, against pc43a).
+- **The console's write tracking checked at boot** (rehost_xsdk.c f360_wt_init): a page of its own made read-only,
+  written by title code, the fault taken by rh_fault_handler, the value read back; one protect call and one fault's
+  round trip timed. "[wt] self-test passed: a protect call N ticks (x us), a write's fault and resume N ticks (x us)
+  -> write tracking on"; any step failing leaves it off (each texture checked as before hw42). And: protect calls
+  failing 16 times stop new tracking ("[rsx engine] write tracking stopped"), faults still taken.
+- **File reads into tracked pages** (rehost_xsdk.c xsdk_file_buffer_hook): the kernel's write into a read-only page
+  can fail the read rather than fault (as into a reserved page; the PC's ReadFile does), so every NtReadFile's
+  buffer is made writable first. sys_fs and cellFs already
+  did it (vm_commit); the movie headers, save data, fonts and image decoders read through newlib straight into guest
+  memory and didn't.
+
+**Checked:** PC tutorial runs, hidden. pc43a (the cache on) against pc43b (off), the level's paused scene at flips
+4600-5100: 15 pixels apart (max 1), as two runs of one build. pc43c and pc43d (the final build) draw the level right,
+but reach flip 4600 at an earlier moment of it (132,182 draws by flip 3600 against pc43a's 130,064): the pad script
+runs on the wall clock and ends in START presses around flip 4600, so a few frames' shift in loading decides whether
+the game is paused there. Against pc42c, pc43a's corner figure and katamari are at another moment of their animation,
+as runs have been before (pc35c is pixel-identical to pc42c; pc38b and pc41b differ from it in the same corner).
+work/pc43flips.ps1 replays the pad schedule on the flip clock (PAD_CLOCK=flips) for the same input in both runs:
+pc43e (hw43 on) against pc43f (F360_HW35_OFF=16384, F360_WT=0), 9 of 18 captures pixel-identical; the other 9 are
+clock-driven animation (the loading swirl, the movie's frame, the Now Loading King). On that clock flips 4600-5100
+fall on loading screens, not the level (the pad's 62.5 a second there is the wrong rate for flip requests).
+The test host (qemu) runs none of this (no draw engine, glibc's heap), so it wasn't run.
+Not checked: the console. The self-test says at boot whether write tracking works there; "sbrk:" lines say where
+the heap went.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 b513eb3db3fd9cfa56f5964e60af404bf2d1c105 (8,404,992 bytes), replacing the
+unrun hw42 (copy in work/hw43). Patch 0007 regenerated (the old one in work/*-before-hw43.patch); all ten reverse-apply,
+84 of 84 files. xsdk patch 0009 added.
+
 ## 2026-11-29: hw42, hw41 and the rest of the round's list (hw41 not run on the console)
 
 The user set the round's goal: every speed improvement found, built before the next test build. hw41 was staged with

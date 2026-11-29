@@ -18,6 +18,10 @@
 
 /* What the host heap may grow to (tools/xsdk/patches/0002-heap-reserve-limit.patch). */
 const uint32_t xsdk_heap_reserve_limit = 48u << 20;
+/* hw43: newlib's heap (sbrk) and the blocks malloc maps apart in 64 KB pages (tools/xsdk/patches/0009-heap-large-pages):
+ * hw40's bench timed a random load over 8 MB at ~190 ns in them against ~300 in 4 KB pages, a store ~30 against ~130.
+ * Past a failed 64 KB-page commit the heap goes on in physical memory in 4 KB pages (the log's "sbrk:" lines). */
+const uint32_t xsdk_heap_large_pages = 1;
 
 /* Reserved at boot; `commit` bytes from the start committed at once. vm.h's F360_XSDK map. Everything stays below
  * 0x2FFF0000, where the title's 4 KB-page space ends (probe A); the first hardware run had RSX local memory at
@@ -148,6 +152,11 @@ void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes)
     if (!length_bytes || start >= hi || end_full <= lo) return;
     const uint32_t a = start < lo ? lo : (uint32_t)start;
     const uint32_t end = end_full > hi ? hi : (uint32_t)end_full;
+    /* hw43: pages the draw engine's write tracking made read-only, writable first: the kernel's write into one fails the
+     * read rather than faulting (as into a reserved page). sys_fs and cellFs commit theirs (vm_commit does this too);
+     * the movie headers, save data, fonts and image decoders read through newlib straight into guest memory. */
+    {   extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);
+        rsx_wt_unprotect_range(a, end - a); }
     for (uint32_t p = a & ~0xFFFu; p < end; p += 0x1000u) {
         if (p >= heap_lo && p < heap_hi) { p = heap_hi - 0x1000u; continue; }
         (void)*(volatile const uint8_t*)(uintptr_t)p;
@@ -178,13 +187,55 @@ void rh_report_ranges(void)
 /* vm_commit (vm.h): commit pages in a reserved range; recommitting is harmless. */
 /* hw42: the draw engine's write tracking (rsx_draw_engine.c): pages made read-only and back; its fault comes to
  * rh_fault_handler. */
-int f360_wt_init(uint32_t* lo, uint32_t* hi) { *lo = 0x10000000u; *hi = 0x30000000u; return 0; }   /* heap, RSX */
 int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 {
     void* base = (void*)(uintptr_t)ea;
     uint32_t size = bytes, old = 0;
     const NTSTATUS st = NtProtectVirtualMemory(&base, &size, readonly ? PAGE_READONLY : PAGE_READWRITE, &old, 0);
     return NT_SUCCESS(st) ? 0 : -1;
+}
+/* hw43: the whole console path checked once before the draw engine relies on it (hw42 had it run first on the game's
+ * own pages): a page of its own made read-only, written by title code, the fault taken by rh_fault_handler (made
+ * writable again, the store run again), the value read back. Timed in timebase ticks (49.875 MHz): one protect call,
+ * one fault's round trip. Any step failing leaves write tracking off (each texture checked as before hw42). */
+static volatile uint32_t s_wt_test_page, s_wt_test_faults;
+int f360_wt_init(uint32_t* lo, uint32_t* hi)
+{
+    void* base = NULL;
+    uint32_t size = 0x1000u;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0)) || !base) {
+        xsdk_log_write("[wt] self-test: no page to test on: write tracking off");
+        return -1;
+    }
+    volatile uint32_t* const w = (volatile uint32_t*)base;
+    const uint32_t ea = (uint32_t)(uintptr_t)base;
+    w[0] = 0xF360F360u;
+    w[1] = 0;
+    const uint32_t t0 = rh_tb();
+    const int prot = f360_wt_protect(ea, 0x1000u, 1) == 0;
+    const uint32_t t1 = rh_tb();
+    uint32_t t2 = t1, t3 = t1;
+    if (prot) {
+        /* said first: a fault that never reached the handler would end the title here (F360_WT=0 skips all this) */
+        xsdk_log_write("[wt] self-test: a write to read-only 0x%08X next", (unsigned)ea);
+        s_wt_test_page = ea;
+        __asm__ volatile("sync" ::: "memory");
+        t2 = rh_tb();
+        w[1] = 0x43434343u;   /* faults: rh_fault_handler makes the page writable, the store runs again */
+        t3 = rh_tb();
+        s_wt_test_page = 0;
+    }
+    const int ok = prot && s_wt_test_faults == 1 && w[1] == 0x43434343u && w[0] == 0xF360F360u;
+    xsdk_log_write("[wt] self-test %s: a protect call %u ticks (%.1f us), a write's fault and resume %u ticks (%.1f us), "
+                   "%u faults -> write tracking %s", ok ? "passed" : "FAILED", (unsigned)(t1 - t0),
+                   (double)(t1 - t0) / 49.875, (unsigned)(t3 - t2), (double)(t3 - t2) / 49.875,
+                   (unsigned)s_wt_test_faults, ok ? "on" : "off");
+    size = 0;
+    (void)NtFreeVirtualMemory(&base, &size, MEM_RELEASE, 0);
+    if (!ok) return -1;
+    *lo = 0x10000000u;   /* the game's heap, the RSX spans */
+    *hi = 0x30000000u;
+    return 0;
 }
 
 int rh_commit(uint32_t addr, uint32_t size)
@@ -837,6 +888,12 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
      * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
     if (code == 0xC0000005u && nparams > 1 && p0) {
         extern int rsx_wt_fault(uint32_t ea);
+        if (s_wt_test_page && (p1 & ~0xFFFu) == s_wt_test_page) {   /* hw43: f360_wt_init's self-test */
+            if (f360_wt_protect(s_wt_test_page, 0x1000u, 0) == 0) {
+                s_wt_test_faults++;
+                return RH_CONTINUE_EXECUTION;
+            }
+        }
         if (rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
     }
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
