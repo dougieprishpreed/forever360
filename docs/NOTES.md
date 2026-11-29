@@ -2,6 +2,26 @@
 
 Newest first.
 
+## 2026-11-29: hw43f, the SPU DMA copy (hw43e not run)
+
+Re-reading hw40b's [spuprof] for anything not yet built: the sound engine spent 640 ms of every 10 s issuing DMA, 108,186
+commands moving 418 MB (~3.9 KB each, ~5.9 us each: ~0.66 GB/s, a 128-byte line every ~190 ns, the plain cache-miss
+rate of hw40b's [bench]). The command's own bookkeeping is a few flag tests; the time is the copy's misses.
+
+**Built:** spu_dma_copy (runtime/spu/spu_dma_copy.h, used by spu_dma.h's GET and PUT; F360_SPU_DMA_PLAIN=1: memcpy):
+on the console each 128-byte line copied with the source line 8 ahead asked for (dcbt: ~39 ns a line against ~190 in
+the [bench], once the page is in the TLB); a GET's destination lines in local store (the SPU's own) wholly inside the
+transfer zeroed first (dcbzl: not fetched to be overwritten); a PUT's destination (guest memory, read by other threads)
+asked for as stores (dcbtst), never zeroed. The PC copies as before. work/vmx/dma_copy_test.c on the big-endian test
+host, built as the console builds it: 60,000 transfers of every size and alignment pairing (59,135 by lines), the copy
+equal to memcpy's and no byte outside the destination changed. Its effect shows on the console in [spuprof]'s "ms
+issuing them" (hw40b: 640 ms of 10 s) and the jobs' times in [jobprof].
+
+**Checked:** PC build (unchanged there: the copy is memcpy off the console). Not checked: the console.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 ed5ab9946cd3dfcf87abf39bec7efcd76bcb89fb (8,359,936 bytes), replacing the
+unrun hw43e (copy in work/hw43f). Patch 0006 regenerated with the new header (the old one in
+work/*-before-hw43f.patch); all ten reverse-apply, 85 of 85 files.
+
 ## 2026-11-29: hw43e, the table's last two rows measured (hw43d not run)
 
 hw43d's table dismissed "program inputs" and "word by word" on reasoning. Both are measured here; one change kept.
