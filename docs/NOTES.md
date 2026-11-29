@@ -2,6 +2,32 @@
 
 Newest first.
 
+## 2026-11-29: the round's candidates by area, apart from the profile (hw43f staged)
+
+hw43-hw43f's lists came from the console profile's categories. This one goes by the port's parts and the kinds of
+speed-up each could take, whether or not the profile names it, with where each stands.
+
+| Area | Kind of speed-up | Where it stands |
+|---|---|---|
+| Build | optimisation level, CPU tuning | `-O2 -mcpu=cell` (the PPU's in-order scheduling, the Xenon's pipeline); `-fno-branch-count-reg` is the GCC 15 doloop fix; `-fno-strict-aliasing -fwrapv` needed by the ported code. `-O3` and link-time inlining (the decode loop's calls across cellGcmSys.c, rsx_draw_engine.c, rsx_dispatch.c) only measurable on hardware: a console A/B against hw43f's numbers, next round |
+| Build | profiling's own cost | kept on purpose (each round ships profiling): RSX_WHERE stores, one header in 8 timed, one draw in 4 timed, the 1-2 ms samplers |
+| Memory | page size | heap in 64 KB pages (hw43), SPU contexts (hw42), the queue (hw36); guest memory can't (identity-mapped in the 4 KB range) |
+| Memory | prefetch | FIFO 512 bytes ahead (hw36), the queue's vertex lines (hw36), the SPU DMA copy (hw43f) |
+| Memory | copies avoided | vertex data in place (hw43d), strips as strips (hw43c), 16-bit indices (hw43d), BE FIFO words in place (hw41), constants' dirty range (hw26) |
+| Caching | results kept across draws | render state (hw32), pipeline keys by epoch (hw37), across textures (hw42), by value (hw43c), texture units (hw32, 4 ways hw43b), fetch plan (hw43b), index runs (hw43), texture checks by write tracking (hw42); fragment program by tracking: 0 hits, out (hw43e); vertex block: 0 hits, out (hw43b) |
+| Walk thread | per-word and per-header work | plain runs (hw32), constant runs (hw30), stores on change (hw40), index words plain (hw43e); the decode loop's 15.8% split for the console (hw43c) |
+| Backend worker | moving work off the walk | the queue (hw34), batched wakes (hw39), the present (hw43b); the worker idles ~74% |
+| Main thread / jobs | lifted SPU code | approximate floats (hw25), musttail transfers (hw25), preferred-word shadows (hw41), approximate doubles (hw43b); register cache: no gain (hw43b) |
+| Sound engine | its code, its DMA | doubles (hw35, hw43b), shadows (hw41), the DMA copy (hw43f) |
+| Threads | placement, priorities | measured by runner (hw43c's notes); no hardware thread free |
+| Waits | sleeps, locks | the game's 300 us vsync sleeps (~0.35 ms a frame; a spin would starve the workers sharing those threads); lock blocks only at boot; the renderer's idle poll (hw41) |
+| GPU | its passes | ~31 ms a batch, not the frame's limit at ~84 ms; only a lower resolution would cut the game's own passes |
+| I/O | file reads | at loads only (USB reads, 2 failed opens at 47 s); xsdk's 1 KB stdio requests were fixed earlier (xsdk patch 0006) |
+| Logging | log writes | logs at loads and every 10 s only (xsdk logging shares the asset USB) |
+
+Left for the console: the decode loop's split, the DMA timing, every change since hw43 on hardware, and an `-O3`/LTO
+A/B against those numbers.
+
 ## 2026-11-29: hw43f, the SPU DMA copy (hw43e not run)
 
 Re-reading hw40b's [spuprof] for anything not yet built: the sound engine spent 640 ms of every 10 s issuing DMA, 108,186
