@@ -2,6 +2,62 @@
 
 Newest first.
 
+## 2026-11-29: hw43c, the remaining candidates measured and built (hw43b not run)
+
+hw43b listed four candidates as ruled out on reasoning alone. Each is now built or backed by a measurement; hw43c
+replaces hw43b (hw43's and hw43b's changes and these).
+
+**Built:**
+- **Kept pipeline keys by value** (rsx_dispatch.h nors_vhash, rect_vhash, vp_hash; rsx_draw_engine.c eng_pk;
+  F360_HW35_OFF 524288: by the epochs, eight): hw43b's counts showed the last kept key failing at a full lookup for
+  the vertex program (~7,900 a 600 flips), the fragment program (~4,700) and the sizes (~2,900), never for another
+  register: the game's programs take turns in the same slots, and a kept key's epochs move with each turn though the
+  values come back. The dispatcher now keeps 64-bit hashes of the values behind nors_epoch, rect_epoch and vp[] (an
+  XOR of each register's or word's mix, two 32-bit fmix lanes, updated as a value changes in both the method and the
+  plain-run paths, made whole at init and seed); a kept key also holds when the hashes are back to its own, and its
+  sizes are compared for the units it read them for (enabled cube, volume and unnormalised units) instead of all of
+  rect_epoch's registers. Sixteen kept keys. PC tutorial, flips 4200-4800: keys taken again 1,427 -> 15,884 a 600
+  flips, full lookups 20,639 -> 6,182 (-70%). plain_run_test (x86 and big-endian, 400,000 runs): the two paths' hashes
+  equal at every run, and equal to hashes made whole from the values every 997th.
+- **Strips drawn as strips** (rsx_draw_engine.c, the index step; F360_HW35_OFF 1048576: lists): 98% of the level's
+  draws are triangle strips (242,487 of 246,863 a 600 flips), each turned into a list by write_topology_indices, three
+  indices a triangle ("draw: indices", 1.8% of hw40b's walk), and those copied again into the queue and the backend's
+  ring. A strip without restart cuts now goes to the backend as a strip with its remap table as the index list (the
+  pipelines have a variant a topology; vulkan4xenon takes 16- and 32-bit indices and strips). The odd triangles'
+  vertices come in another rotation of the same winding; only the first vertex differs, which flat shading would show,
+  and the engine draws everything smooth. A triangle list with a remap table also goes as it stands.
+  PC tutorial, flips 4200-4800: 235,094 strips a 600 flips drawn as strips; indices queued 841 MB -> 286 MB (-66%);
+  the walk's draws 0.6 -> 0.5 s; captures pixel-identical to strips drawn as lists (pc43q against pc43r: 0 pixels at all
+  three). The game's triangle lists come unindexed, so that case drew none here.
+- **The decode loop's 15.8% in parts** ([where] "the loop: the FIFO word's read / the header's bookkeeping / the
+  header's decode"): the loop's per-header bookkeeping is a table lookup, two trace stores and a few compares, and the
+  FIFO's 4 KB-page crossings cost ~26 us a frame (~350 KB of FIFO, ~300 ns a TLB and cache miss): neither explains
+  ~0.66 us a header (15.8% of ~84 ms over ~20,000 headers a frame). The console's next [where] says which part holds it.
+- New lines: draws by RSX primitive; the pipeline line's reasons now counted by value.
+
+**Measured, not changed:**
+- **Thread placement**: hw40b's [jobprof] by runner: the main thread (runner 0) and the worker on hardware thread 1
+  (runner 3) run a job in about the same time (image 1 0.17 / 0.18 ms, image 4 0.77 / 0.67, image 8 0.49 / 0.58); the
+  worker on 4 (runner 2), beside the sound engine on 5, 20-40% slower (1: 0.21, 4: 1.07, 5: 2.83 against 2.29, 8: 0.73);
+  the worker on 0 (runner 1), the main thread's, 2-3 times slower a job (1: 0.51, 8: 1.60) but only ~9% of the jobs
+  (it runs while the main thread waits). No hardware thread is free: 2 the walk (~88% busy), 3 the backend's worker
+  (on the walk's core; hw35 moved a worker off it for the walk), 5 the sound engine (~96%). hw43b's approximate doubles
+  take load off 5 and so off the worker on 4.
+- **16-bit indices**: "draw call: indices" (the queue's copy) is under 0.8% of hw40b's walk (below the [where] line's
+  last entry); strips drawn as strips cut those bytes to about a third. Halving what is left would change the engine's,
+  the queue's and both backends' index interface for under 0.3% of the walk.
+- **Vertex data passed by address** ("draw call: vertices", 1.9% of hw40b's walk): the guest may rewrite a draw's
+  arrays once the walk has passed the draw and before the worker reads them; write tracking sees the write but can't
+  give back the bytes the draw saw (that would need copy-on-write at the fault).
+
+**Checked:** PC tutorial runs (hidden): pc43l/m (keys by value on/off), pc43n/o (with the sizes by unit;
+off: F360_HW35_OFF 1572864), pc43p (the primitive counts), pc43q/r (strips as strips or as lists). pc43q's tutorial
+screens match pc43j's (6 pixels at flip 5102). plain_run_test on x86 and big-endian (the dispatcher's hashes); the
+test host (qemu) has no draw engine, so it wasn't run. Not checked: the console.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 93dd6e95978d2bb379fc0b2c066f34337e29f46d (8,351,744 bytes), replacing the
+unrun hw43b (copy in work/hw43c). Patches 0006 and 0007 regenerated (the old ones in work/*-before-hw43c.patch); all
+ten reverse-apply, 84 of 84 files.
+
 ## 2026-11-29: hw43b, the round's list worked through (hw43 not run)
 
 hw43 was staged before every candidate on the round's list had been built or ruled out. hw43b replaces it: hw43's
