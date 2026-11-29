@@ -31,6 +31,27 @@ hw43e replaces hw43d (everything since hw43 and this).
 measured); "walk: program inputs": measured (the read is needed: 0 of 238,217 unwritten). Every other row as in
 hw43d's notes.
 
+**The table checked against every report line hw40b's console log has** (each distinct `[tag]`, counted): the costs
+measured there are the ones above; these line types hold costs the table didn't name, now measured:
+- `[RSX vulkan]` (67 lines): the GPU, 31.2 ms a batch at about one batch a frame (flips 4200: 670 batches; the heaviest
+  passes 1280x720 MRT with depth, 9.0 and 7.9 ms). Not the frame's limit while the CPU threads take ~84 ms a frame;
+  the limit near 30 FPS. Not changed (the passes are the game's own; only a lower resolution would cut them).
+- `[time]` / `[beat]`, syscall 141 (sys_timer_usleep): the game's vsync wait (0x36B690) sleeps 300 us at a time; the
+  render thread t11 made 8,045 such calls in 10 s at 79% of its time, ~0.98 ms each (xsdk's sleep granularity, as
+  hw41 measured for usleep(1000)); the main thread 787 at 7.5%. Only the last sleep of a wait delays it: ~0.5 ms
+  past the vblank against ~0.15 with exact 300 us sleeps, ~0.35 ms a frame (0.4%). A spin would cost more: the job
+  workers on hardware threads 0 and 1 run while these threads sleep. Not changed.
+- `[LWM-BLOCK]` (40), `[WAIT]` (64), `[sem]` (32), `[evt]` (70): lock, join, semaphore and event waits, logged for the
+  first ones: the lock blocks at 2-19 s (boot), the rest thread start-up and the decoder's event loop. No frame cost.
+- `[fs]` (56): file opens, 2 failing (ITEM_52.MDL/.GTI at 47 s, a load). No frame cost.
+- `[fault]` (49): demand commits, the first 48 logged, at loads. No frame cost.
+- `[spu_workload]` (257), `[cellSpurs]` (380), `[spurs-job]` (12): the SPU task and job runtime's waits and starts;
+  their time is [spuprof]'s waiting 7% and [jobprof]'s. Covered above.
+- `[rehost]`, `[cellSail]`, `[cellSaveData]`, `[cellSysmodule]`, `[cellAudio]`, `[cellAtrac]`, `[cellPad]`,
+  `[sceNpTrophy]`, `[cellVideoOut]`, `[cellPamf]`, `[shader pack]`, `[hle]`, `[hle-trace]`, `[SYS]`, `[sys_memory]`,
+  `[rwh]`, `[GCM2D]`, `[RSX]`, `[rsx]`, `[spu]`, `[cellGcmSys]`: set-up, movies and diagnostics; no per-frame time
+  reported.
+
 **Checked:** PC tutorial runs (hidden): pc43w/x (program tracking on/off: 0 hits), pc43y/z (index words plain or not).
 pc43y pixel-identical to pc43x (the same scene variant) at all three captures. Not checked: the console.
 **Staged:** E:\Apps\forever360\f360.xex, SHA-1 6f6546d7a4f96a7792cf95f08e37b74fb7d3fec8 (8,359,936 bytes), replacing the
