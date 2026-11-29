@@ -482,7 +482,7 @@ index be77bfdc..a2fec045 100644
          return;
      }
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
-index e5be07d6..ac8d3a18 100644
+index e5be07d6..818450aa 100644
 --- a/runtime/syscalls/lv2_register.c
 +++ b/runtime/syscalls/lv2_register.c
 @@ -49,6 +49,10 @@ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
@@ -586,6 +586,15 @@ index e5be07d6..ac8d3a18 100644
              extern int32_t spu_registry_fallback(uint32_t, uint32_t, uint32_t, void*);
              uint32_t src; uint64_t fp; int iid = 0, registered;
              const size_t isz = spu_thread_image(t, &src, &fp, &iid, &registered);
+@@ -1397,7 +1401,7 @@ static int64_t sys_spu_thread_group_destroy_handler(ppu_context* ctx)
+                     t->local_store = NULL;
+                 }
+                 if (t->sctx) {
+-                    free(t->sctx);
++                    spu_context_free((spu_context*)t->sctx);   /* forever360 (hw42) */
+                     t->sctx = NULL;
+                 }
+                 t->in_use = 0;
 @@ -1935,7 +1939,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
       * query result travels. */
      { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);

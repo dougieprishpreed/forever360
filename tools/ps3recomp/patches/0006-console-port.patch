@@ -830,7 +830,7 @@ index f073f327..e23cfc1c 100644
          s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
          vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
 diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
-index bde031ae..6253b3ed 100644
+index bde031ae..5d211273 100644
 --- a/runtime/memory/vm.h
 +++ b/runtime/memory/vm.h
 @@ -43,17 +43,32 @@ extern "C" {
@@ -909,7 +909,7 @@ index bde031ae..6253b3ed 100644
  
  #define VM_PAGE_SIZE        0x00001000u      /* 4 KB: the GUEST page size */
  
-@@ -303,7 +338,11 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
+@@ -303,7 +338,14 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
      if (!VM_READY) return CELL_EFAULT;
      size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
  
@@ -919,10 +919,13 @@ index bde031ae..6253b3ed 100644
 +    extern int rh_commit(uint32_t addr, uint32_t size);
 +    if (rh_commit(addr, size)) return CELL_ENOMEM;
 +#elif defined(_WIN32)
++    /* forever360 (hw42): pages the draw engine's write tracking made read-only, writable again first (a commit makes
++     * them read-write behind its back; the caller may hand the range to the OS next) */
++    { extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes); rsx_wt_unprotect_range(addr, size); }
      if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
          return CELL_ENOMEM;
  #else
-@@ -314,6 +353,33 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
+@@ -314,6 +356,33 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
      return CELL_OK;
  }
  
@@ -956,7 +959,7 @@ index bde031ae..6253b3ed 100644
  static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int write, int exec)
  {
      if (!VM_READY) return CELL_EFAULT;
-@@ -383,8 +449,13 @@ static inline uint32_t vm_stack_allocate(vm_stack_alloc* sa, uint32_t stack_size
+@@ -383,8 +452,13 @@ static inline uint32_t vm_stack_allocate(vm_stack_alloc* sa, uint32_t stack_size
      uint32_t base = sa->next_addr;
      sa->next_addr += total;
  
@@ -1271,7 +1274,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..20be4861 100644
+index 400b2ba5..73c9cbb4 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1299,14 +1302,28 @@ index 400b2ba5..20be4861 100644
      uint8_t* ls;
  
      /* Program counter (local store address, 0-0x3FFFF) */
-@@ -480,6 +490,20 @@ typedef struct spu_context {
+@@ -480,6 +490,43 @@ typedef struct spu_context {
  void spu_mfc_release(spu_context* ctx);
  void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
  
 +/* forever360: a heap context, 16-byte aligned where u128 is a vector (PS3_U128_VMX): the console's malloc only
 + * guarantees 8, and lvx/stvx ignore the low four address bits. Freed with free(). */
++#if defined(F360_XSDK)
++/* forever360 (hw42): on the console a context comes from 64 KB-page memory (console/platform/rehost_xsdk.c), its
++ * 256 KB local store 4 pages where the heap's 4 KB pages make it 64, every one of the Xenon's D-ERAT entries: the sound
++ * engine reads its store at random all the time. NULL from it: the heap, as before. spu_context_free gives either back. */
++void* f360_spu_ctx_alloc(size_t bytes);
++int f360_spu_ctx_free(void* p);
++#endif
 +static inline spu_context* spu_context_alloc(int zeroed)
 +{
++#if defined(F360_XSDK)
++    {   void* q = f360_spu_ctx_alloc(sizeof(spu_context));
++        if (q) {
++            if (zeroed) memset(q, 0, sizeof(spu_context));
++            return (spu_context*)q;
++        } }
++#endif
 +#if PS3_U128_VMX
 +    void* p = NULL;
 +    if (posix_memalign(&p, 16, sizeof(spu_context)) != 0) return NULL;
@@ -1317,10 +1334,19 @@ index 400b2ba5..20be4861 100644
 +#endif
 +}
 +
++/* forever360 (hw42): a context from spu_context_alloc given back */
++static inline void spu_context_free(spu_context* c)
++{
++#if defined(F360_XSDK)
++    if (c && f360_spu_ctx_free(c)) return;
++#endif
++    free(c);
++}
++
  static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
  {
      memset(ctx, 0, sizeof(*ctx));
-@@ -488,6 +512,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -488,6 +535,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -1341,7 +1367,7 @@ index 400b2ba5..20be4861 100644
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -530,7 +568,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -530,7 +591,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * runs through here). SPU_LS_FAST swaps each word with a bswap; on an SSSE3
   * x86 host SPU_LS_VEC (below) does the whole BE<->LE quadword swizzle as one
   * byte-shuffle, as rev32 does on NEON, with the same per-lane _u32 semantics. */
@@ -1354,7 +1380,7 @@ index 400b2ba5..20be4861 100644
  #include <stdlib.h>
  #define SPU_BSWAP32(x) _byteswap_ulong(x)
  #define SPU_LS_FAST 1
-@@ -1051,6 +1093,14 @@ void spu_direct_init(void);
+@@ -1051,6 +1116,14 @@ void spu_direct_init(void);
  #    define SPU_DIRECT_TAILCALLS 1
  #  endif
  #endif
@@ -1369,7 +1395,7 @@ index 400b2ba5..20be4861 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1081,6 +1131,14 @@ void spu_direct_init(void);
+@@ -1081,6 +1154,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -3384,9 +3410,27 @@ index 9beb8932..8a9da895 100644
      return 0;
  }
 diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
-index 275adfa6..29412200 100644
+index 275adfa6..2cc84db3 100644
 --- a/runtime/spu/spurs_policy.c
 +++ b/runtime/spu/spurs_policy.c
+@@ -110,7 +110,7 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
+             struct PmSlot* slot = &pi->slots[wid][n];
+             if (slot->ctx) {
+                 spu_coh_unregister(slot->ctx);spu_mfc_release(slot->ctx);
+-                free(slot->ctx);slot->ctx = NULL;
++                spu_context_free(slot->ctx);slot->ctx = NULL;
+             }
+             slot->data = 0;slot->pm = NULL;slot->size = 0;
+             slot->entry = NULL;slot->image_id = 0;
+@@ -140,7 +140,7 @@ void spurs_policy_release_instance(uint32_t ea)
+             if (slot->ctx) {
+                 spu_coh_unregister(slot->ctx);
+                 spu_mfc_release(slot->ctx);
+-                free(slot->ctx);
++                spu_context_free(slot->ctx);
+                 slot->ctx = NULL;
+             }
+             slot->data = 0; slot->pm = NULL; slot->size = 0; slot->entry = NULL; slot->image_id = 0;
 @@ -197,7 +197,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
       * state and claim nothing (observed: LBP's second loading queue sat at
       * lanes {0,...} while the first drained fine). */
@@ -3405,6 +3449,23 @@ index 275adfa6..29412200 100644
      if (!ctx) return -1;
      spu_context_init(ctx, 0);
      ctx->image_id    = 100;      /* policy's own indirect-branch table */
+@@ -638,7 +638,7 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
+     /* size 0 = this port linked the default stub blob (spurs_policy_blob_weak.c),
+      * i.e. it has no lifted taskset policy image -- don't run an empty LS. */
+     if (!g_taskset_policy_size ||
+-        g_taskset_policy_size > SPU_LS_SIZE - 0xA00) { free(ctx); return -1; }
++        g_taskset_policy_size > SPU_LS_SIZE - 0xA00) { spu_context_free(ctx); return -1; }
+     memcpy(ctx->ls + 0xA00, g_taskset_policy_bytes, g_taskset_policy_size);
+ 
+     /* SpursKernelContext at LS 0x100 (same layout as spu_run_policy_module). */
+@@ -683,6 +683,6 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
+     int st = (int)ctx->status;
+     spu_coh_unregister(ctx);
+     spu_mfc_release(ctx);
+-    free(ctx);
++    spu_context_free(ctx);
+     return st;
+ }
 diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
 index 9d112f64..050da50b 100644
 --- a/runtime/syscalls/sys_memory.c

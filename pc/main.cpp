@@ -361,6 +361,37 @@ static void arm_text_trap(void)
 static void arm_text_trap(void) {}
 #endif
 
+/* forever360 (hw42): the draw engine's write tracking (rsx_draw_engine.c, "guest write tracking"): guest pages made
+ * read-only and back, and their write faults handed to it. Registered first in the chain when the engine first tracks
+ * a texture, so before vm_commit_veh, which would make such a page writable again behind its back. */
+extern "C" int rsx_wt_fault(uint32_t ea);
+extern "C" void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);
+#ifdef _WIN32
+static LONG WINAPI wt_veh(EXCEPTION_POINTERS* ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !vm_base ||
+        ep->ExceptionRecord->NumberParameters < 2 || ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1], base = (uintptr_t)vm_base;
+    if (fault < base || fault - base >= 0x100000000ull) return EXCEPTION_CONTINUE_SEARCH;
+    return rsx_wt_fault((uint32_t)(fault - base)) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+extern "C" int f360_wt_init(uint32_t* lo, uint32_t* hi)
+{
+    *lo = 0x00010000u;   /* the whole guest space */
+    *hi = 0xFFFF0000u;
+    return AddVectoredExceptionHandler(1, wt_veh) ? 0 : -1;
+}
+extern "C" int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
+{
+    DWORD old;
+    return VirtualProtect(vm_base + ea, bytes, readonly ? PAGE_READONLY : PAGE_READWRITE, &old) ? 0 : -1;
+}
+#else
+extern "C" int f360_wt_init(uint32_t*, uint32_t*) { return -1; }
+extern "C" int f360_wt_protect(uint32_t, uint32_t, int) { return -1; }
+#endif
+
 /* ---------------------------------------------------------------------------
  * forever360: r2 check on every lifted function entry (F360_ENTRY_CHECK builds)
  * -----------------------------------------------------------------------*/
@@ -580,6 +611,8 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
         uintptr_t base  = (uintptr_t)vm_base;
         if (vm_base && fault >= base && fault < base + VM_SIZE) {
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
+            /* forever360 (hw42): tracked pages in the chunk made writable through the tracker first */
+            rsx_wt_unprotect_range((uint32_t)((uintptr_t)page - base), 0x10000u);
             if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
                 return EXCEPTION_CONTINUE_EXECUTION;
         }

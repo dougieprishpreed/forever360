@@ -122,6 +122,8 @@ int rh_commit_lazy(uint32_t addr, uint32_t size)
 /* vm.h vm_decommit_lazy: a freed lazy range's pages go back; the next touch brings zero pages again. */
 void rh_decommit_lazy(uint32_t addr, uint32_t size)
 {
+    {   extern void rsx_wt_forget(uint32_t ea, uint32_t bytes);   /* hw42 */
+        rsx_wt_forget(addr, size); }
     if (!s_lazy || addr < 0x10000000u || addr + size > RH_SELFTEST_PAGE) return;
     void* base = (void*)(uintptr_t)addr;
     uint32_t bytes = size;
@@ -174,8 +176,21 @@ void rh_report_ranges(void)
 }
 
 /* vm_commit (vm.h): commit pages in a reserved range; recommitting is harmless. */
+/* hw42: the draw engine's write tracking (rsx_draw_engine.c): pages made read-only and back; its fault comes to
+ * rh_fault_handler. */
+int f360_wt_init(uint32_t* lo, uint32_t* hi) { *lo = 0x10000000u; *hi = 0x30000000u; return 0; }   /* heap, RSX */
+int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
+{
+    void* base = (void*)(uintptr_t)ea;
+    uint32_t size = bytes, old = 0;
+    const NTSTATUS st = NtProtectVirtualMemory(&base, &size, readonly ? PAGE_READONLY : PAGE_READWRITE, &old, 0);
+    return NT_SUCCESS(st) ? 0 : -1;
+}
+
 int rh_commit(uint32_t addr, uint32_t size)
 {
+    {   extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);   /* hw42: the kernel may write it next */
+        rsx_wt_unprotect_range(addr, size); }
     void* base = (void*)(uintptr_t)(addr & ~0xFFFu);
     uint32_t bytes = ((addr + size + 0xFFFu) & ~0xFFFu) - (addr & ~0xFFFu);
     const NTSTATUS st = NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT, PAGE_READWRITE, 0);
@@ -363,6 +378,56 @@ void* f360_big_alloc(size_t bytes)
     void* p = MmAllocatePhysicalMemoryEx(0, (uint32_t)bytes, PAGE_READWRITE | MEM_LARGE_PAGES, 0, UINT32_MAX, 64u << 10);
     xsdk_log_write("[rehost] %u KB in 64 KB pages at %p", (unsigned)(bytes >> 10), p);
     return p;
+}
+
+/* ---- SPU contexts in 64 KB pages (hw42) ---------------------------------------------------------------------------
+ * spu_context.h's hooks: each context (256 KB of local store and the registers) in cached physical memory in 64 KB
+ * pages, kept for reuse when given back (contexts come and go with SPU threads and policy slots, a few in all). The
+ * sound engine reads its store at random all the time; in the heap's 4 KB pages the store alone is 64 pages, the
+ * whole of the Xenon's D-ERAT. NULL (the heap) past F360_SPU_CTX_POOL blocks or when the kernel has none. */
+enum { F360_SPU_CTX_POOL = 16 };
+static struct { void* p; int used; } s_ctx_pool[F360_SPU_CTX_POOL];
+static uint32_t s_ctx_bytes;
+static volatile uint32_t s_ctx_lock;
+static void ctx_lock(void) { while (__atomic_exchange_n(&s_ctx_lock, 1u, __ATOMIC_ACQUIRE)) { } }
+static void ctx_unlock(void) { __atomic_store_n(&s_ctx_lock, 0u, __ATOMIC_RELEASE); }
+void* f360_spu_ctx_alloc(size_t bytes)
+{
+    static int off = -1;
+    if (off < 0) { const char* e = getenv("F360_SPU_CTX_HEAP"); off = e && *e == '1'; }
+    if (off) return NULL;
+    const uint32_t rounded = ((uint32_t)bytes + 0xFFFFu) & ~0xFFFFu;
+    void* got = NULL;
+    ctx_lock();
+    if (!s_ctx_bytes) s_ctx_bytes = rounded;
+    if (rounded == s_ctx_bytes) {
+        for (int i = 0; i < F360_SPU_CTX_POOL && !got; i++)
+            if (s_ctx_pool[i].p && !s_ctx_pool[i].used) { s_ctx_pool[i].used = 1; got = s_ctx_pool[i].p; }
+        for (int i = 0; i < F360_SPU_CTX_POOL && !got; i++)
+            if (!s_ctx_pool[i].p) {
+                void* p = MmAllocatePhysicalMemoryEx(0, rounded, PAGE_READWRITE | MEM_LARGE_PAGES, 0, UINT32_MAX,
+                                                     64u << 10);
+                if (!p) break;
+                s_ctx_pool[i].p = p;
+                s_ctx_pool[i].used = 1;
+                got = p;
+            }
+    }
+    ctx_unlock();
+    static volatile uint32_t told;
+    if (__atomic_fetch_add(&told, 1u, __ATOMIC_RELAXED) < 8u)
+        xsdk_log_write("[rehost] an SPU context (%u KB) %s %p", (unsigned)(rounded >> 10),
+                       got ? "in 64 KB pages at" : "from the heap: no 64 KB pages,", got);
+    return got;
+}
+int f360_spu_ctx_free(void* p)
+{
+    int mine = 0;
+    ctx_lock();
+    for (int i = 0; i < F360_SPU_CTX_POOL; i++)
+        if (s_ctx_pool[i].p == p) { s_ctx_pool[i].used = 0; mine = 1; break; }
+    ctx_unlock();
+    return mine;
 }
 
 /* ---- the machine's costs, timed once at the start (hw35) -------------------------------------------------------- */
@@ -669,6 +734,9 @@ static int demand_commit(uint32_t a)
 
 static int commit_chunk(uint32_t a)
 {
+    {   /* hw42: a commit over pages the draw engine's write tracking protected would make them writable behind its back */
+        extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);
+        rsx_wt_unprotect_range(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1), RH_DEMAND_CHUNK); }
     void* base = (void*)(uintptr_t)(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1));
     uint32_t size = RH_DEMAND_CHUNK;
     NTSTATUS st = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
@@ -765,6 +833,12 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
     const uint32_t rec = rd32(first), ctx = rd32(first + 4);
     const uint32_t code = rd32(rec), at = rd32(rec + 12), nparams = rd32(rec + 16);
     const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
+    /* hw42: a write to a page the draw engine's write tracking protected (rsx_draw_engine.c rsx_wt_fault): writable
+     * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
+    if (code == 0xC0000005u && nparams > 1 && p0) {
+        extern int rsx_wt_fault(uint32_t ea);
+        if (rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
+    }
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
     /* hw09 (2026-11-20): the handler is the whole title's, and it ended the title for any exception at all, on any
      * thread, logging first. An exception the kernel or XAM raises for itself (a probe of a buffer, a thread's name, a

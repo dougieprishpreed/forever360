@@ -8,6 +8,9 @@
 #include "f360_defaults.h"
 
 #include <pthread.h>
+#if defined(F360_XSDK)
+#include <malloc.h>   /* mallinfo (hw42) */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -351,6 +354,14 @@ static void time_report(void)
 #if defined(F360_XSDK)
     { extern void f360_spu_prof_report(void (*out)(const char*));   /* hw36: the tasks' sampled call sites */
       f360_spu_prof_report(spu_prof_line); }
+    /* hw42: newlib's heap (xsdk's sbrk, 4 KB pages): in use, held from the system, and the most held so far: what a heap
+     * in 64 KB pages, committed ahead (a large-page commit that fails later can't be taken back), would have to hold */
+    {   static size_t held_max;
+        const struct mallinfo mi = mallinfo();
+        if (mi.arena > held_max) held_max = mi.arena;
+        xsdk_log_write("[mem] heap: %u KB in use, %u KB held from the system (most so far %u KB), %u big blocks %u KB",
+                       (unsigned)(mi.uordblks >> 10), (unsigned)(mi.arena >> 10), (unsigned)(held_max >> 10),
+                       (unsigned)mi.hblks, (unsigned)(mi.hblkhd >> 10)); }
 #endif
 }
 

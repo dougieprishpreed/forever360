@@ -2,6 +2,47 @@
 
 Newest first.
 
+## 2026-11-29: hw42, hw41 and the rest of the round's list (hw41 not run on the console)
+
+The user set the round's goal: every speed improvement found, built before the next test build. hw41 was staged with
+some left open; hw42 replaces it (hw41's changes and these).
+
+- **Guest write tracking** (rsx_draw_engine.c "guest write tracking"; F360_WT=0: off): a cached texture's guest pages
+  are made read-only before its bytes are read (the platform's f360_wt_protect: NtProtectVirtualMemory on the console,
+  VirtualProtect on the PC); a write faults, the platform's handler calls rsx_wt_fault (page writable again, marked
+  written, the instruction run again), and a texture whose pages all stayed protected and unwritten since its last
+  check skips the check (the sparse hash, or the full one). A page written 8 times stays writable (dynamic data). No
+  lock: each page's state is one word changed by compare-and-swap (a fault comes on any thread, a low-priority job
+  worker's too, and a lock held by a preempted thread would stall the others). Before anything commits guest memory
+  (vm_commit: the kernel may write the range next, a file read; the console's demand commits and the PC's
+  vm_commit_veh, which would make protected pages writable behind its back) the pages there are made writable through
+  the tracker; a decommitted range is forgotten. PC tutorial: ~98% of texture checks skipped (e.g. 15,065 of 15,364 in
+  600 flips); writes faulted mostly while loading (10,210 in one 600-flip window), 20 pages left writable; the
+  opening movie's pictures still change (its buffers fault, then stay writable).
+- **SPU contexts in 64 KB pages** (spu_context.h spu_context_alloc/spu_context_free, console/platform/rehost_xsdk.c
+  f360_spu_ctx_alloc; F360_SPU_CTX_HEAP=1: the heap): each SPU thread's and policy slot's context (its 256 KB local
+  store) from cached physical memory in 64 KB pages, kept for reuse: the sound engine's store was 64 4 KB pages, the
+  whole of the Xenon's D-ERAT. Every free of a context goes through spu_context_free.
+- **The pipeline key kept across texture changes** (rsx_draw_engine.c s_pkx; F360_HW35_OFF 8192: by nors_epoch only):
+  eight kept keys, each also matched across a change to the texture units' registers while every other key register
+  stands (rsx_dispatch nors_ntx_epoch) and the units' key words match (format less location and, but for depth
+  formats, mip count; address, control 0, remap, filter). The PC tutorial didn't need it (its misses change programs
+  too); the report line counts its hits ("across a texture unit's registers") for level 1.
+- **Disabled texture units not decoded** (eng_unit_on): the full pipeline lookup, the cube, volume and unnormalised
+  scans decoded all sixteen units; a disabled one now gives what its decode would to every one of them.
+- **[mem] heap** every 10 s (console): newlib's heap in use, held and the most held. A heap in 64 KB pages has to be
+  committed ahead (a large-page commit that fails later can't be undone with newlib's sbrk), so its size comes from
+  this line; with hw41's [bench] line (large-page virtual memory and stacks) it decides the next step.
+- spu_workload: the ppc64 test host links again (hw41).
+
+**Checked:** PC tutorial runs pc42a/b/c: captures as pc41b's (the prompt and icon animate); the movie captured at
+flips 1750/1775 with different pictures. plain_run_test with the new epoch (400,000 runs), const_run_test. The test
+host (qemu, SPU_PREF_CHECK on) 180 s: 3,133 flips, no shadow mismatch, clean exit.
+Not checked: the console's protection calls and fault path (the PC's VirtualProtect/VEH stand in; the console's
+handler already resumes kernel-mode faults on guest buffers for its demand commits).
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 42a2ba63108d6d9bf8f6030fe2cdf86d60295988 (8,400,896 bytes), replacing the
+unrun hw41. Patches 0006, 0007 and 0009 regenerated (the old ones in work/*-before-hw42.patch); all ten reverse-apply.
+
 ## 2026-11-28: hw40b's profile and bench; hw41, the lifted SPU code's preferred words
 
 hw40b (81b58f2e). work/hw40b (hashes checked).
