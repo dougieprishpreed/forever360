@@ -2,6 +2,41 @@
 
 Newest first.
 
+## 2026-11-29: hw43e, the table's last two rows measured (hw43d not run)
+
+hw43d's table dismissed "program inputs" and "word by word" on reasoning. Both are measured here; one change kept.
+hw43e replaces hw43d (everything since hw43 and this).
+
+**Built:**
+- **Index array address and format as plain state** (rsx_dispatch.c's effect table; F360_HW35_OFF 16777216: marked
+  again): a new per-method count of the 3D words taken one at a time (a run the plain and constant paths refuse) found,
+  in the PC tutorial's level a 600 flips: DRAW_INDEX_ARRAY (0x1824) 534,098, BEGIN_END (0x1808) 491,986, INDEX_ARRAY
+  address and format (0x181C, 0x1820) ~237,000 each, the vertex program's upload window (0x0B80-0x0BFC) ~22,000 a word.
+  0x181C and 0x1820 are only stored (no case in rsx_dispatch_method, not in gcm_legacy_method_has_effect, the engine
+  reads them at the draw); they were marked as effects with the whole 0x1800-0x1824 block. Now plain: words one at a
+  time 2,101,294 -> 1,614,064 a 600 flips (-23%). A refused run's plain prefix is also stored at once
+  (rsx_dispatch_plain_prefix): none in this level (the game sends those two words in a run of their own).
+  plain_run_test (x86, big-endian, 400,000 runs, 2,605 split at a prefix): every state equal.
+
+**Measured, taken out:**
+- **The fragment program not read again while its pages stand unwritten** ("program inputs", where eng_guest_programs
+  runs first each draw): 0 of 238,217 draws a 600 flips found the program's pages unwritten since its last read; the
+  game patches the programs' inline constants before every draw. The read each draw is the data. Taken out.
+
+**Measured, not changed:**
+- What still goes word by word: the draws themselves (0x1824, 0x1808: ~1.03 million words a 600 flips, ~2 a draw each)
+  and the vertex program uploads (~200,000 words, ~330 a frame, each a program word that changes).
+
+**The table's rows now:** "walk: word by word, 2D words": done (-23%, the rest the draw commands and program uploads,
+measured); "walk: program inputs": measured (the read is needed: 0 of 238,217 unwritten). Every other row as in
+hw43d's notes.
+
+**Checked:** PC tutorial runs (hidden): pc43w/x (program tracking on/off: 0 hits), pc43y/z (index words plain or not).
+pc43y pixel-identical to pc43x (the same scene variant) at all three captures. Not checked: the console.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 6f6546d7a4f96a7792cf95f08e37b74fb7d3fec8 (8,359,936 bytes), replacing the
+unrun hw43d (copy in work/hw43e). Patches 0006 and 0007 regenerated (the old ones in work/*-before-hw43e.patch); all
+ten reverse-apply, 84 of 84 files.
+
 ## 2026-11-29: hw43d, vertex data read in place, 16-bit indices; every profiled cost accounted for (hw43c not run)
 
 hw43c had two candidates rejected on estimates (16-bit indices, vertex data by address); both are built and measured
