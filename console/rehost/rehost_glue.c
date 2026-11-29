@@ -113,7 +113,7 @@ static void rh_prof_add(rh_prof_slot* s, unsigned n, uint32_t key, uint32_t dt)
 void rh_hle_entry(uint64_t nid, uint64_t* save)
 {
     ppu_context* c = cur_ctx();
-    {   rh_trail* t = &g_rh_trail[c->thread_id % RH_TRAIL_SLOTS];
+    {   rh_trail* t = &g_rh_trail[rh_slot(c->thread_id)];
         t->nid = (uint32_t)nid;
         t->nid_lr = rh_guest_code(save[22]);
         t->hle_calls++; }
@@ -123,7 +123,7 @@ void rh_hle_entry(uint64_t nid, uint64_t* save)
     c->gpr[1] = caller_sp;
     c->gpr[2] = vm_read64(caller_sp + 40);   /* the stub saved the guest TOC there */
     c->lr = save[22];
-    rh_prof* p = &g_rh_prof[c->thread_id % RH_TRAIL_SLOTS];
+    rh_prof* p = &g_rh_prof[rh_slot(c->thread_id)];
     const int outer = p->depth++ == 0;
     const uint32_t t0 = rh_tb();
     ps3_hle_call((uint32_t)nid, c);
@@ -163,7 +163,7 @@ void rh_sc_entry(uint64_t* save)
     ppu_context* c = cur_ctx();
     for (int i = 0; i < 9; i++) c->gpr[3 + i] = save[i];
     uint32_t caller;
-    {   rh_trail* t = &g_rh_trail[c->thread_id % RH_TRAIL_SLOTS];
+    {   rh_trail* t = &g_rh_trail[rh_slot(c->thread_id)];
         const uint8_t* tf = (const uint8_t*)(uintptr_t)(save[9] - 512);
         uint64_t site, lr;
         memcpy(&site, tf + 144, 8);
@@ -173,7 +173,7 @@ void rh_sc_entry(uint64_t* save)
         t->sc_lr = caller = rh_guest_code(lr);
         t->sc_calls++; }
     c->gpr[1] = save[9];
-    rh_prof* p = &g_rh_prof[c->thread_id % RH_TRAIL_SLOTS];
+    rh_prof* p = &g_rh_prof[rh_slot(c->thread_id)];
     const int outer = p->depth++ == 0;
     const uint32_t sc = (uint32_t)c->gpr[11];
     const uint32_t t0 = rh_tb();

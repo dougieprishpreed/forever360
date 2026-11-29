@@ -6,6 +6,7 @@
  * is capped (xsdk_heap_reserve_limit) so both fit the title's 767 MB of address space. */
 #include "rehost.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -396,6 +397,97 @@ static double mb_chase(uint8_t* p, uint32_t bytes, uint32_t steps)
     __asm__ volatile("" : : "r"(q));
     return mb_ns(t1 - t0, steps);
 }
+/* forever360 (hw40): accesses to lines picked at random in `bytes` of `p` (a power of two), ns each. mode 0: each load's
+ * value used at once (the renderer's code reads a field and goes on with it); 1: the same with a dcbt 16 accesses
+ * ahead; 2: eight loads issued before any is used (how many misses a thread keeps going at once); 3: a store each. */
+#define MB_NEXT(r) ((r) = (r) * 1664525u + 1013904223u)
+static double mb_scatter(uint8_t* p, uint32_t bytes, uint32_t n, int mode)
+{
+    const uint32_t mask = bytes / 128u - 1u;
+    uint32_t r = 0x2545F491u, ra = r, acc = 0, t0, t1;
+    for (int k = 0; k < 16; k++) MB_NEXT(ra);
+#define MB_AT(x) (p + (((x) >> 8) & mask) * 128u)
+    if (mode == 0) {
+        t0 = mb_tb();
+        for (uint32_t i = 0; i < n; i++) { MB_NEXT(r); acc = acc * 3u + *(volatile uint32_t*)MB_AT(r); }
+        t1 = mb_tb();
+    } else if (mode == 1) {
+        t0 = mb_tb();
+        for (uint32_t i = 0; i < n; i++) {
+            MB_NEXT(r); MB_NEXT(ra);
+            __asm__ volatile("dcbt 0,%0" :: "r"(MB_AT(ra)));
+            acc = acc * 3u + *(volatile uint32_t*)MB_AT(r);
+        }
+        t1 = mb_tb();
+    } else if (mode == 2) {
+        t0 = mb_tb();
+        for (uint32_t i = 0; i < n; i += 8u) {
+            uint32_t v[8];
+            for (int k = 0; k < 8; k++) { MB_NEXT(r); v[k] = *(volatile uint32_t*)MB_AT(r); }
+            acc = acc * 3u + v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7];
+        }
+        t1 = mb_tb();
+    } else {
+        t0 = mb_tb();
+        for (uint32_t i = 0; i < n; i++) { MB_NEXT(r); *(volatile uint32_t*)MB_AT(r) = i; }
+        t1 = mb_tb();
+    }
+#undef MB_AT
+    __asm__ volatile("" : : "r"(acc));
+    return mb_ns(t1 - t0, n);
+}
+
+/* forever360 (hw40): two threads handing a word back and forth, each on the hardware thread asked for: the round trip
+ * in ns, so what passing work between the walk and other threads costs (the same core vs. another core). -1 if one of
+ * them never answered within a second. */
+typedef struct { uint32_t hw, lead, rounds; double ns; volatile uint32_t* line; } mb_pp_arg;
+static int mb_pp_late(uint32_t* guard, uint32_t since)
+{
+    return !(++*guard & 1023u) && mb_tb() - since > 49875000u;
+}
+static void* mb_pp_thread(void* arg)
+{
+    mb_pp_arg* a = (mb_pp_arg*)arg;
+    (void)xsdk_thread_move(a->hw);
+    volatile uint32_t* x = a->line;
+    __atomic_fetch_add(&x[32], 1u, __ATOMIC_SEQ_CST);   /* the ready count, a line (128 bytes) from the word passed */
+    uint32_t guard = 0, since = mb_tb();
+    while (x[32] < 2u) if (mb_pp_late(&guard, since)) { x[0] = 0xFFFFFFFFu; return NULL; }
+    if (a->lead) {
+        const uint32_t t0 = mb_tb();
+        for (uint32_t i = 0; i < a->rounds; i++) {
+            x[0] = 2u * i + 1u;
+            guard = 0; since = mb_tb();
+            while (x[0] != 2u * i + 2u) if (x[0] == 0xFFFFFFFFu || mb_pp_late(&guard, since)) { x[0] = 0xFFFFFFFFu; return NULL; }
+        }
+        a->ns = mb_ns(mb_tb() - t0, a->rounds);
+        x[0] = 0xFFFFFFFFu;
+    } else {
+        uint32_t seen = 0;
+        for (;;) {
+            uint32_t v;
+            guard = 0; since = mb_tb();
+            while ((v = x[0]) == seen) if (mb_pp_late(&guard, since)) return NULL;
+            if (v == 0xFFFFFFFFu) return NULL;
+            x[0] = v + 1u;
+            seen = v + 1u;
+        }
+    }
+    return NULL;
+}
+static double mb_pingpong(uint32_t hw_lead, uint32_t hw_other)
+{
+    static volatile uint32_t line[64] __attribute__((aligned(128)));
+    for (int i = 0; i < 64; i++) line[i] = 0;
+    mb_pp_arg a = { hw_lead, 1u, 20000u, -1.0, line }, b = { hw_other, 0u, 0u, -1.0, line };
+    pthread_t ta, tb;
+    if (pthread_create(&tb, NULL, mb_pp_thread, &b)) return -2.0;
+    if (pthread_create(&ta, NULL, mb_pp_thread, &a)) { line[0] = 0xFFFFFFFFu; pthread_join(tb, NULL); return -2.0; }
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    return a.ns;
+}
+
 void f360_microbench(void)
 {
     enum { N = 1u << 16 };
@@ -424,12 +516,28 @@ void f360_microbench(void)
      * heap), and the same 8 MB in 64 KB pages (physical memory) */
     uint8_t* heap = (uint8_t*)malloc(8u << 20);
     double l1 = -1, l2 = -1, m4 = -1, m64 = -1, cp4 = -1, cp64 = -1;
+    /* hw40: [0..3] by mb_scatter's mode over 8 MB in 4 KB pages, [4..7] in 64 KB pages; stores in 16 and 512 KB */
+    double sc[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, st16 = -1, st512 = -1, set4 = -1, zero4 = -1;
     if (heap) {
         l1 = mb_chase(heap, 16u << 10, N);
         l2 = mb_chase(heap, 512u << 10, N);
         m4 = mb_chase(heap, 8u << 20, N);
         t0 = mb_tb(); memcpy(heap, heap + (4u << 20), 4u << 20); t1 = mb_tb();
         cp4 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+        for (int m = 0; m < 4; m++) sc[m] = mb_scatter(heap, 8u << 20, N, m);
+        st16 = mb_scatter(heap, 16u << 10, N, 3);
+        st512 = mb_scatter(heap, 512u << 10, N, 3);
+        t0 = mb_tb(); memset(heap + (4u << 20), (int)(acc & 0x7Fu), 4u << 20); t1 = mb_tb();
+        set4 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+#if defined(__PPC__) || defined(__powerpc__)
+        t0 = mb_tb();   /* each line made zero in the cache, then written: no read of the line from memory first */
+        for (uint8_t* q = heap; q < heap + (4u << 20); q += 128) {
+            __asm__ volatile("dcbzl 0,%0" :: "r"(q) : "memory");
+            for (int k = 0; k < 32; k++) ((uint32_t*)q)[k] = (uint32_t)k;
+        }
+        t1 = mb_tb();
+        zero4 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+#endif
     }
     uint8_t* phys = (uint8_t*)MmAllocatePhysicalMemoryEx(0, 8u << 20, PAGE_READWRITE | MEM_LARGE_PAGES, 0, UINT32_MAX,
                                                          64u << 10);
@@ -437,11 +545,21 @@ void f360_microbench(void)
         m64 = mb_chase(phys, 8u << 20, N);
         t0 = mb_tb(); memcpy(phys, phys + (4u << 20), 4u << 20); t1 = mb_tb();
         cp64 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
+        for (int m = 0; m < 4; m++) sc[4 + m] = mb_scatter(phys, 8u << 20, N, m);
         MmFreePhysicalMemory(0, phys);
     }
     free(heap);
     xsdk_log_write("[bench] a dependent load, ns: 16 KB %.1f, 512 KB %.1f, 8 MB in 4 KB pages %.1f, 8 MB in 64 KB pages "
                    "%.1f; memcpy of 4 MB, MB/s: 4 KB pages %.0f, 64 KB pages %.0f", l1, l2, m4, m64, cp4, cp64);
+    xsdk_log_write("[bench] random lines in 8 MB, ns each (4 KB pages / 64 KB pages): a load used at once %.1f / %.1f, "
+                   "the same with dcbt 16 ahead %.1f / %.1f, eight loads then their use %.1f / %.1f, a store %.1f / %.1f; "
+                   "a store to random lines in 16 KB %.1f, in 512 KB %.1f; 4 MB written, MB/s: memset %.0f, "
+                   "dcbzl then stores %.0f", sc[0], sc[4], sc[1], sc[5], sc[2], sc[6], sc[3], sc[7], st16, st512, set4,
+                   zero4);
+    /* hw40: a word handed back and forth (the round trip): hardware threads 2 and 3 share a core, 2 and 4 do not */
+    const double pp_core = mb_pingpong(2u, 3u), pp_cross = mb_pingpong(2u, 4u), pp_cross0 = mb_pingpong(2u, 0u);
+    xsdk_log_write("[bench] a word handed to another thread and back, ns: hardware threads 2-3 (one core) %.1f, 2-4 %.1f, "
+                   "2-0 %.1f", pp_core, pp_cross, pp_cross0);
 }
 
 /* ---- CPU faults ---------------------------------------------------------------------------------------------- */

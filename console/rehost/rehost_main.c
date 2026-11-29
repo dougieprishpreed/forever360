@@ -206,11 +206,17 @@ static void* frame_clock(void* arg)
     s_phase = "idle";
     s_ready = rsx_ok ? 1 : 2;
     uint64_t next = now_ms(), shown = next;
+    extern int cellGcm_fifo_more_after_flip(void);
+    extern volatile unsigned g_rsx_where[2];
     for (;;) {
         /* hw22: 1 ms, from 4. The game's main thread waits at the end of each frame for its last flip
          * (sc 141 from 0x36B720, 10-22% of it in hw21) and on labels the drain writes; the renderer, on a hardware
          * thread of its own, saw new commands up to 4 ms late. */
-        usleep(1000);
+        /* hw40: not when the last drain stopped at a flip with the next frame's commands already there: the present
+         * and the next drain follow at once (each frame waited at least this millisecond). */
+        g_rsx_where[0] = 1u;   /* RW_IDLE */
+        if (!cellGcm_fifo_more_after_flip()) usleep(1000);
+        g_rsx_where[0] = 2u;   /* RW_TICK */
         const uint64_t now = now_ms();
         int fired = 0;
         while ((int64_t)(now - next) >= 0 && fired < 240) {
@@ -219,12 +225,14 @@ static void* frame_clock(void* arg)
             if (cellGcm_take_flip_pending()) {
                 s_flips++;
                 if (rsx_ok) {
+                    g_rsx_where[0] = 3u;   /* RW_PRESENT (hw40) */
                     step_begin(FIRST_FLIP); rsx_vulkan_backend_present(); if (flip_at_present()) cellGcmTickFlip(); step_end(FIRST_FLIP);
                     s_presents++;
                     shown = now_ms();
                 }
             }
             step_begin(FIRST_DRAIN); cellGcm_rsx_process_fifo(); step_end(FIRST_DRAIN);
+            g_rsx_where[0] = 2u;
             s_drains++;
             next += 16;
             fired++;
@@ -233,6 +241,7 @@ static void* frame_clock(void* arg)
         if (cellGcm_take_flip_pending()) {
             s_flips++;
             if (rsx_ok) {
+                g_rsx_where[0] = 3u;   /* RW_PRESENT (hw40) */
                 step_begin(FIRST_FLIP); rsx_vulkan_backend_present(); if (flip_at_present()) cellGcmTickFlip(); step_end(FIRST_FLIP);
                 s_presents++;
                 shown = now_ms();
@@ -241,6 +250,7 @@ static void* frame_clock(void* arg)
         step_begin(FIRST_DRAIN); cellGcm_rsx_process_fifo(); step_end(FIRST_DRAIN);
         s_drains++;
         if (rsx_ok && now_ms() - shown >= KEEPALIVE_MS) {
+            g_rsx_where[0] = 3u;   /* RW_PRESENT (hw40) */
             step_begin(FIRST_AGAIN); rsx_vulkan_backend_present_again(); step_end(FIRST_AGAIN);
             s_agains++;
             shown = now_ms();

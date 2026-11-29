@@ -70,6 +70,10 @@ void rh_sc_entry(uint64_t* save);
  * thread polling with a raw sys_timer_usleep shows its loop as sc_site; ppu_context.lr is the last import's. */
 enum { RH_TRAIL_SLOTS = 16 };
 typedef struct { volatile uint32_t nid, hle_calls, sc, sc_calls, nid_lr, sc_site, sc_lr; } rh_trail;
+/* hw40: thread ids 0-11 (the game's long-lived threads, the main thread among them) a slot each, later ones (the sound
+ * streams' short-lived threads, ~850 in 240 s) sharing 12-15. Mod 16 had the main thread's accounting mixed with
+ * threads 17, 33, ..., and its [time] line missing from the levels. */
+static inline unsigned rh_slot(uint32_t tid) { return tid < 12u ? tid : 12u + (tid & 3u); }
 extern rh_trail g_rh_trail[RH_TRAIL_SLOTS];
 
 /* Where each guest thread's time goes (hw16): timebase ticks inside imports and syscalls, outermost calls only (an

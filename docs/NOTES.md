@@ -2,6 +2,42 @@
 
 Newest first.
 
+## 2026-11-28: hw40, the all-in profiling build (hw39 not run on the console)
+
+The user: stuck around 10 FPS for several builds; rather one build that gives every number needed than another round
+that stops for more. hw39 was staged but not run, so hw40 replaces it with hw39's changes plus everything below, in one
+run. What it is meant to answer: where the walk's ~1 us a command header outside draws goes (hw38: handling 20.4 ms a
+flip, decoding 6.3), where inside a draw the time goes by step, what the backend's worker does with its time, and what
+stores, prefetches and handing work to another hardware thread cost on the Xenon (the renderer split's price).
+
+**Added for hw40:**
+- **Where each renderer thread is, sampled** (rsx_draw_engine.h g_rsx_where): the walk's thread and the backend's worker
+  write a tag for the region they are in (one store each; the FIFO loop, NOP runs, jumps, flip words, semaphores,
+  constant and plain runs, word by word, 2D, each step of a draw (entry, program inputs, references, fetch plan, state,
+  pipeline, pipeline built anew, texture binds, hashes, uploads, indices, constants, binds queued, the call's vertex
+  block, vertices, indices, publish, after), waits for the worker, clears; the worker's binds and state, draw entry,
+  descriptors and uniforms, copies into the rings, recording, submits, fence waits, idle). The [spuprof] sampler
+  (hardware thread 0, each ms) counts them: "[where] the walk's thread" and "[where] the backend's worker" lines every
+  10 s, each region's share of the samples.
+- **[bench] lines** (f360_microbench, at the start): random lines in 8 MB (4 KB and 64 KB pages) loaded and used at
+  once, the same with a dcbt 16 ahead, eight loads issued before their use, a store each; random stores within 16 and
+  512 KB; 4 MB written by memset and by dcbzl then stores; a word handed back and forth between hardware threads 2-3
+  (one core), 2-4 and 2-0 (other cores).
+- **A register stored only when its value changes** (rsx_dispatch.c rsx_dispatch_method and the plain runs), the plain
+  runs' counters (state, pipeline, render-state, image-size epochs, the last pipeline register) in locals stored once:
+  hw37-39 read and wrote two of them for every word. On the Xenon each store goes through to L2.
+- **No 1 ms sleep after a drain that stopped at a flip with the next frame's commands already queued**
+  (cellGcm_fifo_more_after_flip): the present and the next drain follow at once.
+- **The rehost profile's slots** (rehost.h rh_slot): thread ids 0-11 one each, later ones 12-15. Mod 16 had the main
+  thread (id 1) share with the sound streams' short-lived threads (17, 33, ...), and its [time] line was gone in levels.
+
+**Checked:** plain_run_test (400,000 runs: registers, seen bits, constants and the four epochs as the per-word path)
+and const_run_test (200,000); be_thread35_test twice on x86 and big-endian under qemu with the line zeroing. PC run pc40a
+(F360_MOVIE_DIR): the tutorial's captures as pc39b's but for the animated prompts (0.17% of pixels); the walk outside
+draws, sampled: decoding 196 ms, handling 376 ms (pc39b 221 and 439). The PC has no [where] or [bench] lines (console
+only). Patches 0006 and 0007 regenerated (the old ones in work/*-before-hw40.patch); all ten reverse-apply.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 790b7ded5154012109cd70305e90b1665283da44 (8,417,280 bytes), replacing the unrun hw39.
+
 ## 2026-11-28: thirty-eighth hardware run (hw38): the opening at ~13 pictures a second; hw39
 
 hw38 (ECBB75ED). work/hw38 (hashes checked, the log and watch file deleted from the USB).
