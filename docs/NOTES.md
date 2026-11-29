@@ -2,6 +2,78 @@
 
 Newest first.
 
+## 2026-11-29: hw43f on the console (and its -O3 twin); hw44 staged
+
+hw43f was the first console run since hw40b: hw41 through hw43e never ran on hardware, so it carried all of them.
+Logs in work/hw43f/console (f360.log: -O2, f360_o3.log: -O3; the opening movie, menus, level 1 to ~180 s).
+
+**What the console said:**
+
+- **Level 1:** ~80 ms a flip at ~817 draws (flips 3000: 47.8 s for 600), against hw40b's ~91 ms at 855.
+  - A draw: 54.9 us against hw40b's 58.3.
+  - Program and pipeline: 10.3 → 4.3 us a draw.
+  - "The program's inputs" rose 2.4 → 6.5 us. That is hw41's fragment program compare and collect, moved there from the pipeline part; the two parts together went 12.7 → 10.8 us.
+  - Outside the draws: 25 ms a flip (0.32 us a method).
+  - The walk takes 87.7% of the time. It is asleep 6-13% of it, waiting for the game's commands.
+- **Write tracking is off on the console.** "[wt] self-test FAILED": the protect call succeeded (8.4 us), but the write after it took 0.6 us and did not fault. Three features therefore fell back: hw42's texture checks, hw43's kept index runs and hw43d's in-place vertex streams.
+  - The texture checks hashed 905 MB a 600 flips (2.8 s).
+  - Vertices were copied into the queue: 1.3 GB, 0.96 s.
+- **hw43's report lines never printed.** The lines for index runs, fetch plans, primitives and word-by-word methods sat inside the write-tracking block.
+- **The [where] lines were cut at 510 characters** (xsdk_log_write's limit). The loop's split shows only in part: the header's decode 7.1-7.5%, its bookkeeping 3.3-3.5%, the word's read under ~2.2%.
+- **The heap in 64 KB pages works.** In the [bench] heap column, a dependent load went 316 → 199.5 ns, and a load with dcbt ahead 246.6 → 38.7 ns. The 4 MB memcpy went 1056 → 1597 MB/s.
+- **16-bit indices** are in use: 485,636 of 490,120 draws.
+- **-O3 shows no gain**, so -O2 stays.
+  - A draw: 55.5-56.3 us at -O3, 54.9-57.7 at -O2.
+  - A method outside draws: 0.35 us at -O3, 0.32 at -O2.
+  - Header decode: 0.092 us at -O3, 0.084 at -O2.
+- **hw43f's SPU DMA copy was slower.** [spuprof] in the level: 2.3-2.6 ms a MB, against hw40b's 1.4-1.7; in the menus 1.5 against 0.9.
+- **The walk waited for the queue to empty** 4362 times a 600 flips, 1176 ms in all (hw40b: 4595 times, 539 ms).
+- **Free memory sat at 20-33 MB** in the level. Under 40 MB, every texture idle for 30 frames is given back every 32 frames: 1055 releases so far. Uploads came to 814 a 600 flips, 2.58 s.
+- **The batch rings were mostly unused.** A batch's most was vertices 4.3 MB of 8 and indices 0.3 MB of 4, across three slots.
+
+**Built (hw44):**
+
+- **DMA copy taken out.** spu_dma.h is back to memcpy and runtime/spu/spu_dma_copy.h is deleted.
+- **Smaller batch rings: 6 MB of vertices and 1 MB of indices a slot** (were 8 + 4). That gives the three slots' 15 MB back to free memory, so the low-memory texture rule should fire less often, with fewer re-uploads and fewer queue drains.
+  - A draw bigger than a ring goes unbatched, and a fuller ring ends the batch early.
+  - F360_HW35_OFF 33554432 restores the hw34 sizes.
+- **Surface views kept in the queue's proxy.** The backend's surface_view is a cached view lookup: no GPU work, and the view lives until its target's release, which drains.
+  - A repeat (surface, remap, format) is answered without a drain. The memo is forgotten at every other drain.
+  - PC tutorial (pc44b against pc44c, memo off): surface_view drains 857 against 1657 a 600 flips, with 1177 answered from the memo.
+  - Level captures 4700 and 4800 match the memo-less build (pc44a) pixel for pixel.
+  - F360_HW35_OFF 67108864 turns it off.
+- **Reports:**
+  - hw43's lines now print whether write tracking is on or off.
+  - [where] lines are split before 440 characters, continuing in "[where] ..., more:" lines.
+  - New: "the waits for the queue to empty, by the call that asked", with the views given without a drain.
+  - New: "texture uploads": contents changed, new, made again after being given back for memory or when idle, and the MB given back for memory.
+- **The write-tracking self-test runs as variants**, each logged before it runs and with what it found. It records the protection read back (NtQueryVirtualMemory, MmQueryAddressProtect) and the write's faults. The variants:
+  - as the engine protects (decides on or off, as before)
+  - a page never touched before the protect
+  - a 1 ms sleep between the protect and the write
+  - the write from another core
+  - a 64 KB page
+
+  A store that keeps faulting, or whose page can't be made writable, is stepped over, so no variant can end the title.
+
+**Checked:**
+
+- work/vmx/be_thread35_test (x86 and the big-endian host) now covers the surface views. A release ends a surface's views in the mock. Results: 16,135 asked, 15,839 sent to the backend, 0 wrong; events equal; no direct call ahead of its queue.
+- PC runs pc44a/b/c on the tutorial: hidden, muted, rendering as before.
+- Not checked: the console.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 f68cc60e877dd49e54880b5ab3e832f3e2df3f50 (8,364,032 bytes), replacing the run hw43f. f360_o3.xex is removed from the USB; its copy is in work/hw43f_o3. Patches 0006 and 0007 are regenerated by work/regen_patches.sh (the old ones in work/*-before-hw44.patch); all ten reverse-apply, 84 of 84 files.
+
+**Read first in hw44's log:**
+
+- the "[wt] self-test" variants
+- "the waits for the queue to empty, by the call that asked"
+- "texture uploads:"
+- free memory in [beat], against 20-33 MB
+- the [where] loop split, now whole
+- [spuprof] DMA ms a MB, expected back near hw40b's
+- "index runs kept" and "fetch plans kept"
+
 ## 2026-11-29: the build flags built: an -O3 XEX beside hw43f; LTO not available
 
 The by-area list left -O3 and link-time inlining for a later console A/B. Both are now tried.

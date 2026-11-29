@@ -1453,7 +1453,7 @@ index 400b2ba5..73c9cbb4 100644
   * leaf/helper calls through r4/r5/r6/r8/r78 (`brsl $r4, helper` ...
   * `bi $r4`); SPU_RET would publish r0 as the return PC, which is not where
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 8c4ccaa8..dbc06c7a 100644
+index 8c4ccaa8..ea2a7be6 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -48,7 +48,11 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
@@ -1469,25 +1469,17 @@ index 8c4ccaa8..dbc06c7a 100644
      /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
       * demand-commit fault handler seeds it, but regions the host commits
       * directly (the D3D12 backend's VRAM window never faults) start unseeded
-@@ -163,6 +167,8 @@ static inline int mfc_is_fence(uint32_t cmd)
+@@ -163,6 +167,9 @@ static inline int mfc_is_fence(uint32_t cmd)
      return (cmd & 0x02) != 0; /* fence variants have bit 1 set */
  }
  
-+#include "spu_dma_copy.h"   /* forever360 (hw43e) */
++/* forever360 (hw44): hw43f's line-by-line DMA copy (dcbt ahead, dcbzl) measured slower on the console than memcpy
++ * ([spuprof] 2.4 ms a MB against hw40b's 1.5 in the level); taken out. */
 +
  /*
   * Execute a single DMA transfer between local store and main memory.
   * Returns 0 on success, -1 on error.
-@@ -596,7 +602,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
-               }
-           } }
-         /* GET: main memory -> local store */
--        memcpy(ls_ptr, ea_ptr, size);
-+        spu_dma_copy(ls_ptr, ea_ptr, size, 1);   /* forever360 (hw43e) */
-         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
-          * dword = the completion-word EA arriving in a job buffer. */
-         { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
-@@ -680,6 +686,17 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -680,6 +687,17 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              extern void spu_lockline_unlock(void);
              extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
              spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
@@ -1505,61 +1497,6 @@ index 8c4ccaa8..dbc06c7a 100644
              uint32_t a0 = (uint32_t)ea & ~127u;
              uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
              int span_reserved = 0;
-@@ -723,7 +740,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
-                 }
-                 spu_lockline_unlock();
-             } else {
--                memcpy(ea_ptr, ls_ptr, size);
-+                spu_dma_copy(ea_ptr, ls_ptr, size, 0);   /* forever360 (hw43e) */
-                 for (uint32_t a = a0; ; a += 128u) {
-                     if (spu_coh_is_reserved(a)) {
-                         spu_lockline_lock();
-diff --git a/runtime/spu/spu_dma_copy.h b/runtime/spu/spu_dma_copy.h
-new file mode 100644
-index 00000000..88d0ba8c
---- /dev/null
-+++ b/runtime/spu/spu_dma_copy.h
-@@ -0,0 +1,40 @@
-+/* forever360 (hw43e): spu_dma_copy, the DMA engine's copy (spu_dma.h), in a header of its own so work/vmx/dma_copy_test.c
-+ * tests this code itself. */
-+#ifndef SPU_DMA_COPY_H
-+#define SPU_DMA_COPY_H
-+#include <stdint.h>
-+#include <stdlib.h>
-+#include <string.h>
-+/* forever360 (hw43e): a DMA's copy on the console. A transfer's source lines came one cache miss at a time (memcpy, an
-+ * in-order core: the sound engine's ~3.9 KB transfers took ~5.9 us each, 640 ms of every 10 s, [spuprof]); hw40b's
-+ * [bench]: a line asked for 16 ahead (dcbt) costs ~39 ns against ~190, once its page is in the TLB (a dcbt to a page
-+ * that isn't is dropped: the line copied first in each page is the plain miss that loads it). Here each 128-byte line
-+ * is copied with the source line 8 ahead asked for; a GET's destination lines (local store, this SPU's own) wholly
-+ * inside the transfer are zeroed first (dcbzl: not fetched to be overwritten); a PUT's (guest memory, other threads
-+ * may read it) asked for as stores (dcbtst), never zeroed. F360_SPU_DMA_PLAIN=1: memcpy. */
-+#if defined(F360_XSDK) && (defined(__PPC__) || defined(__powerpc__))
-+static inline int spu_dma_plain(void)
-+{
-+    static int s_p = -1;
-+    if (s_p < 0) { const char* e = getenv("F360_SPU_DMA_PLAIN"); s_p = e && *e == '1'; }
-+    return s_p;
-+}
-+static inline void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n, int to_ls)
-+{
-+    if (n < 256u || spu_dma_plain() || (((uintptr_t)d ^ (uintptr_t)s) & 15u)) { memcpy(d, s, n); return; }
-+    /* the head up to the source's next line boundary, as it is */
-+    const uint32_t head = (uint32_t)(((uintptr_t)s + 127u) & ~(uintptr_t)127u) - (uint32_t)(uintptr_t)s;
-+    if (head) { memcpy(d, s, head); d += head; s += head; n -= head; }
-+    while (n >= 128u) {
-+        __asm__ volatile("dcbt 0,%0" :: "r"(s + 8u * 128u));
-+        if (!to_ls) __asm__ volatile("dcbtst 0,%0" :: "r"(d + 4u * 128u));
-+        else if (!((uintptr_t)d & 127u)) __asm__ volatile("dcbzl 0,%0" :: "r"(d) : "memory");   /* a whole line of ours */
-+        memcpy(d, s, 128u);
-+        d += 128u; s += 128u; n -= 128u;
-+    }
-+    if (n) memcpy(d, s, n);
-+}
-+#else
-+#define spu_dma_copy(d, s, n, to_ls) memcpy((d), (s), (n))
-+#endif
-+#endif /* SPU_DMA_COPY_H */
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
 index 49bc2b94..4a9e4f33 100644
 --- a/runtime/spu/spu_drain.c
@@ -3052,7 +2989,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..e2eb6e01 100644
+index f922b745..2a013206 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3217,7 +3154,7 @@ index f922b745..e2eb6e01 100644
              }
          }
      }
-@@ -1467,6 +1586,142 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,151 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3312,13 +3249,22 @@ index f922b745..e2eb6e01 100644
 +            char b[900];
 +            size_t n = (size_t)snprintf(b, sizeof b, "[where] %s, %u samples:", t ? "the backend's worker" : "the walk's thread",
 +                                        s_rw_samples);
-+            for (int k = 0; k < 24 && n < sizeof b; k++) {
++            /* forever360 (hw44): xsdk_log_write keeps 510 characters of a line (hw43f's [where] lines ended there, the
++             * loop's split among the parts cut off): a line is ended before it would pass 440 and the rest go on in
++             * "[where] ..., more:" lines */
++            for (int k = 0; k < 32 && n < sizeof b; k++) {
 +                unsigned best = 64u;
 +                for (unsigned j = 0; j < 64u; j++)
 +                    if (s_rw_hist[t][j] && (best == 64u || s_rw_hist[t][j] > s_rw_hist[t][best])) best = j;
 +                if (best == 64u) break;
-+                n += (size_t)snprintf(b + n, sizeof b - n, " %s %.1f%%;", rsx_where_name(t, best),
-+                                      100.0 * s_rw_hist[t][best] / s_rw_samples);
++                char e[96];
++                const int en = snprintf(e, sizeof e, " %s %.1f%%;", rsx_where_name(t, best),
++                                        100.0 * s_rw_hist[t][best] / s_rw_samples);
++                if (en > 0 && n + (size_t)en > 440u) {
++                    out(b);
++                    n = (size_t)snprintf(b, sizeof b, "[where] %s, more:", t ? "the backend's worker" : "the walk's thread");
++                }
++                if (en > 0 && n + (size_t)en < sizeof b) { memcpy(b + n, e, (size_t)en + 1u); n += (size_t)en; }
 +                s_rw_hist[t][best] = 0;
 +            }
 +            out(b);
@@ -3360,7 +3306,7 @@ index f922b745..e2eb6e01 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1734,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1743,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3372,7 +3318,7 @@ index f922b745..e2eb6e01 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +1943,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +1952,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

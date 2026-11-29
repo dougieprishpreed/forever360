@@ -197,41 +197,99 @@ int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 /* hw43: the whole console path checked once before the draw engine relies on it (hw42 had it run first on the game's
  * own pages): a page of its own made read-only, written by title code, the fault taken by rh_fault_handler (made
  * writable again, the store run again), the value read back. Timed in timebase ticks (49.875 MHz): one protect call,
- * one fault's round trip. Any step failing leaves write tracking off (each texture checked as before hw42). */
-static volatile uint32_t s_wt_test_page, s_wt_test_faults;
-int f360_wt_init(uint32_t* lo, uint32_t* hi)
+ * one fault's round trip. Any step failing leaves write tracking off (each texture checked as before hw42).
+ * hw44: hw43f's console said the protect call succeeded (8.4 us) and the write after it took 0.6 us with no fault. The
+ * test now runs as variants, each on memory of its own, each logged before it runs and with what it found: the
+ * protection read back (NtQueryVirtualMemory, MmQueryAddressProtect), a page never touched before the protect (no
+ * translation of it cached), a 1 ms sleep between protect and write, the write made by a thread on another core, and a
+ * 64 KB page. Write tracking stays on the first variant's answer (the one the engine's use is like). A store that
+ * keeps faulting after its page was made writable again is stepped over (rh_fault_handler), so no variant can loop. */
+static volatile uint32_t s_wt_test_page, s_wt_test_bytes, s_wt_test_faults, s_wt_test_skips;
+typedef struct { volatile uint32_t* w; uint32_t value; uint32_t t0, t1; } wt_writer;
+static uint32_t wt_writer_entry(void* c)
+{
+    wt_writer* t = (wt_writer*)c;
+    t->t0 = rh_tb();
+    t->w[1] = t->value;
+    t->t1 = rh_tb();
+    return 0;
+}
+enum { WTV_TOUCHED = 1, WTV_SLEEP = 2, WTV_OTHER_CORE = 4, WTV_LARGE = 8 };
+static int wt_variant(const char* name, unsigned how)
 {
     void* base = NULL;
-    uint32_t size = 0x1000u;
-    if (!NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0)) || !base) {
-        xsdk_log_write("[wt] self-test: no page to test on: write tracking off");
-        return -1;
+    const uint32_t bytes = (how & WTV_LARGE) ? 0x10000u : 0x1000u;
+    uint32_t size = bytes;
+    const NTSTATUS sa = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT |
+                                                ((how & WTV_LARGE) ? MEM_LARGE_PAGES : 0u), PAGE_READWRITE, 0);
+    if (!NT_SUCCESS(sa) || !base) {
+        xsdk_log_write("[wt] self-test, %s: no memory to test on (0x%08X)", name, (unsigned)sa);
+        return 0;
     }
     volatile uint32_t* const w = (volatile uint32_t*)base;
     const uint32_t ea = (uint32_t)(uintptr_t)base;
-    w[0] = 0xF360F360u;
-    w[1] = 0;
+    if (how & WTV_TOUCHED) { w[0] = 0xF360F360u; w[1] = 0; }
+    xsdk_log_write("[wt] self-test, %s: at 0x%08X, %u KB; next its protect and a write", name, (unsigned)ea,
+                   (unsigned)(bytes >> 10));
     const uint32_t t0 = rh_tb();
-    const int prot = f360_wt_protect(ea, 0x1000u, 1) == 0;
+    const int prot = f360_wt_protect(ea, bytes, 1) == 0;
     const uint32_t t1 = rh_tb();
-    uint32_t t2 = t1, t3 = t1;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    const NTSTATUS sq = NtQueryVirtualMemory(ea, &mbi, 0);
+    const uint32_t mm = MmQueryAddressProtect(ea);
+    if (how & WTV_SLEEP) (void)xsdk_thread_sleep(1);
+    s_wt_test_faults = 0;   /* this variant's own (rh_fault_handler) */
+    s_wt_test_skips = 0;
+    uint32_t t2 = 0, t3 = 0, on = 0;
+    int wrote = 0;
     if (prot) {
-        /* said first: a fault that never reached the handler would end the title here (F360_WT=0 skips all this) */
-        xsdk_log_write("[wt] self-test: a write to read-only 0x%08X next", (unsigned)ea);
+        s_wt_test_bytes = bytes;
         s_wt_test_page = ea;
         __asm__ volatile("sync" ::: "memory");
-        t2 = rh_tb();
-        w[1] = 0x43434343u;   /* faults: rh_fault_handler makes the page writable, the store runs again */
-        t3 = rh_tb();
+        if (how & WTV_OTHER_CORE) {
+            wt_writer t = { w, 0x43434343u, 0, 0 };
+            on = (xsdk_thread_hardware_thread() + 2u) % 6u;
+            HANDLE h = 0;
+            if (NT_SUCCESS(xsdk_thread_create_on(&h, 16u << 10, wt_writer_entry, &t, on)) && h) {
+                const int64_t timeout = -10000000;   /* 1 s, in 100 ns units */
+                wrote = NtWaitForSingleObjectEx(h, 0, 0, &timeout) == STATUS_WAIT_0;
+                (void)NtClose(h);
+                t2 = t.t0; t3 = t.t1;
+            }
+        } else {
+            t2 = rh_tb();
+            w[1] = 0x43434343u;   /* faults: rh_fault_handler makes it writable, the store runs again */
+            t3 = rh_tb();
+            wrote = 1;
+        }
+        __asm__ volatile("sync" ::: "memory");
         s_wt_test_page = 0;
     }
-    const int ok = prot && s_wt_test_faults == 1 && w[1] == 0x43434343u && w[0] == 0xF360F360u;
-    xsdk_log_write("[wt] self-test %s: a protect call %u ticks (%.1f us), a write's fault and resume %u ticks (%.1f us), "
-                   "%u faults -> write tracking %s", ok ? "passed" : "FAILED", (unsigned)(t1 - t0),
-                   (double)(t1 - t0) / 49.875, (unsigned)(t3 - t2), (double)(t3 - t2) / 49.875,
-                   (unsigned)s_wt_test_faults, ok ? "on" : "off");
+    const uint32_t faults = s_wt_test_faults, skips = s_wt_test_skips;
+    const int ok = prot && wrote && faults == 1 && !skips && w[1] == 0x43434343u &&
+                   (!(how & WTV_TOUCHED) || w[0] == 0xF360F360u);
+    xsdk_log_write("[wt] self-test, %s: %s; the protect call %s in %.1f us, read back as 0x%X (query status 0x%08X, "
+                   "the kernel's own 0x%X); the write%s in %.1f us, %u faults%s", name, ok ? "passed" : "FAILED",
+                   prot ? "succeeded" : "failed", (double)(t1 - t0) / 49.875, (unsigned)mbi.protect, (unsigned)sq,
+                   (unsigned)mm, (how & WTV_OTHER_CORE) ? " (on the other core)" : "",
+                   (double)(t3 - t2) / 49.875, (unsigned)faults,
+                   skips ? ", stepped over after faulting again" : "");
+    if (how & WTV_OTHER_CORE) xsdk_log_write("[wt] self-test, %s: the writer ran on hardware thread %u (%s)", name,
+                                             (unsigned)on, wrote ? "finished" : "not finished in 1 s");
+    (void)f360_wt_protect(ea, bytes, 0);   /* writable again, whatever happened */
     size = 0;
-    (void)NtFreeVirtualMemory(&base, &size, MEM_RELEASE, 0);
+    if (wrote || !(how & WTV_OTHER_CORE)) (void)NtFreeVirtualMemory(&base, &size, MEM_RELEASE, 0);
+    return ok;
+}
+int f360_wt_init(uint32_t* lo, uint32_t* hi)
+{
+    const int ok = wt_variant("as the engine protects (a page written first)", WTV_TOUCHED);
+    (void)wt_variant("a page never touched before its protect", 0);
+    (void)wt_variant("a 1 ms sleep between the protect and the write", WTV_TOUCHED | WTV_SLEEP);
+    (void)wt_variant("the write from another core", WTV_TOUCHED | WTV_OTHER_CORE);
+    (void)wt_variant("a 64 KB page", WTV_TOUCHED | WTV_LARGE);
+    xsdk_log_write("[wt] self-test %s -> write tracking %s", ok ? "passed" : "FAILED", ok ? "on" : "off");
     if (!ok) return -1;
     *lo = 0x10000000u;   /* the game's heap, the RSX spans */
     *hi = 0x30000000u;
@@ -888,11 +946,14 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
      * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
     if (code == 0xC0000005u && nparams > 1 && p0) {
         extern int rsx_wt_fault(uint32_t ea);
-        if (s_wt_test_page && (p1 & ~0xFFFu) == s_wt_test_page) {   /* hw43: f360_wt_init's self-test */
-            if (f360_wt_protect(s_wt_test_page, 0x1000u, 0) == 0) {
-                s_wt_test_faults++;
+        if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {   /* hw43: f360_wt_init's self-test */
+            /* hw44: the variant's whole region made writable and the store run again; a store faulting a fourth time
+             * in one variant, or one whose page can't be made writable, is stepped over (never the title's end) */
+            if (++s_wt_test_faults <= 3u && f360_wt_protect(s_wt_test_page, s_wt_test_bytes, 0) == 0)
                 return RH_CONTINUE_EXECUTION;
-            }
+            s_wt_test_skips++;
+            *(volatile uint32_t*)(uintptr_t)(ctx + 0x08) = rd32(ctx + 0x08) + 4u;
+            return RH_CONTINUE_EXECUTION;
         }
         if (rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
     }
