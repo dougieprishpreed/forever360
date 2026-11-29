@@ -2,6 +2,69 @@
 
 Newest first.
 
+## 2026-11-29: hw44 on the console; hw45 staged
+
+Logs in work/hw44/console (the opening movie, menus, level 1 to ~210 s). f360.prev.log on the USB is hw43f's.
+
+**What the console said:**
+
+- **Write tracking can't work by read-only pages.** In all five variants the kernel recorded the protection (read back as 0x1002 by NtQueryVirtualMemory and by MmQueryAddressProtect), and the write went through with no fault: 0.3 us, or 0.6 from another core. The variants were the engine's own way, a page never touched before the protect, a 1 ms sleep before the write, the write from another core, and a 64 KB page.
+- **Free memory in the level: 35-44 MB** (hw43f: 20-33). The smaller rings gave back their 15 MB.
+- **Level frames:**
+  - flips 3000: 84.2 ms at 876 draws, 53.8 us a draw
+  - flips 3600: 85.8 ms at 947 draws, 52.1 us a draw
+  - hw43f: 79.7 ms at 817 draws, 54.9 us a draw
+  - hw40b: ~102 ms at ~940 draws
+- **Textures:** 2.83 s of checks a 600 flips; uploads fell from 1.03 s to 0.39 s.
+  - Low-memory releases: 738 at flips 3000, of which 428 were made again; 325 at flips 3600, of which 267.
+  - Each re-made texture's texture_create empties the queue: 565 waits and 443 ms at flips 3000.
+- **The waits for the queue to empty, by the call that asked** (a 600 flips): surface_view still waited the most.
+  - flips 3000: 2125 waits, 1172 ms, with 1712 answered from the memo
+  - flips 3600: 2012 waits, 307 ms, with 1892 from the memo
+  - Next: texture_create 565 and 258; depth_as_color ~0.8 a flip, at only 16-20 ms.
+- **The [where] split, whole for the first time:**
+  - FIFO and register work: plain runs 12.8%, the header's decode 7.7%, constant runs 4.1%, the header's bookkeeping 2.3%, word by word 2.2%, the FIFO word's read 0.8%
+  - Draws: program inputs 8.2%, binds queued 6.6%, texture binds 6.3%, the index scan 5.4%, pipeline 4.3%
+  - Asleep: 4.9%
+  - The worker is idle 67-69% of the time.
+- **[spuprof] DMA back to hw40b's:** 1.3-1.7 ms a MB.
+- **3D words one at a time:** BEGIN_END (0x1808) ~1.1 M and 0x1824 0.7-1.0 M a 600 flips; the rest is the vertex program's upload (0x0B80-).
+
+**Built (hw45):**
+
+- **Surface views kept across drains that can't end them.** hw44 emptied the memo at every drain.
+  - The backend frees a colour object, and its views with it, only in a release (texture, target, depth target) or at init or shutdown.
+  - depth_as_color, depth_snapshot and color_snapshot free only an object they made in the same call and are failing to return, or an old depth snapshot (a texture, with no views).
+  - So drains for those, and for creates, uploads, pipelines, readbacks and direct draws, keep the memo (drain_keep). The releases, init, shutdown, submit_and_wait and the outside drain still empty it.
+  - PC tutorial, a 600 flips: surface_view waits 17 (hw44's memo: 842; none: 1662). The memo was emptied 4 times, and 2976 views came from it.
+  - Flip-clocked A/B (pc45e against pc45f, the keep off): the same scenes at flips 6000-8500. They differ by 900-5400 px, all in animated places (the hint icon's swirl, the figures along the top, the rolling katamari).
+  - F360_HW35_OFF 134217728 empties the memo at every drain again.
+- **The low-memory texture rule releases the longest-idle textures first, and only enough to get back to 44 MB** (their guest spans as the estimate). hw44 released every texture idle 30 frames each 32 frames.
+  - Released entries stay as dead slots, as the emergency path's do.
+  - F360_HW35_OFF 268435456 restores hw44's rule.
+- **The write-tracking self-test adds a PAGE_NOACCESS variant.** The page is made read-write again before anything reads it, and the fault handler's test path takes reads as well as writes.
+- **Profiling:**
+  - New: the fragment program's part of the program's inputs, with times and bytes each.
+  - New: the full hashes' part of the texture checks.
+  - New: plain runs, with words a run and words that stored a new value. PC tutorial: 1.2 words a run, 18% of words a new value, so the plain-run share is per-header cost.
+  - New: the surface-view misses split into new views and views asked again after the memo was emptied, with how many times it was emptied.
+
+**Checked:**
+
+- be_thread35_test on x86 and the big-endian host: 16,135 asked, 15,410 sent to the backend, 0 wrong; events equal and in order.
+- PC runs pc45a-f, hidden and muted.
+- Not checked: the console.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 f04d56c53300e7981e49f7ea532100d7d6389edf (8,364,032 bytes). Patch 0007 regenerated (the old one in work/*-before-hw45.patch); all ten reverse-apply, 84 of 84 files.
+
+**Read first in hw45's log:**
+
+- "the memo emptied", and the surface_view and depth_as_color waits
+- "texture uploads:" (made again after being given back for memory) and [beat] free MB
+- the PAGE_NOACCESS variant
+- "the fragment program found": its time against the program's inputs (7 us a draw)
+- "plain runs": words a run on the console
+
 ## 2026-11-29: hw43f on the console (and its -O3 twin); hw44 staged
 
 hw43f was the first console run since hw40b: hw41 through hw43e never ran on hardware, so it carried all of them.

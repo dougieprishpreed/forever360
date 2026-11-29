@@ -214,7 +214,7 @@ static uint32_t wt_writer_entry(void* c)
     t->t1 = rh_tb();
     return 0;
 }
-enum { WTV_TOUCHED = 1, WTV_SLEEP = 2, WTV_OTHER_CORE = 4, WTV_LARGE = 8 };
+enum { WTV_TOUCHED = 1, WTV_SLEEP = 2, WTV_OTHER_CORE = 4, WTV_LARGE = 8, WTV_NOACCESS = 16 };
 static int wt_variant(const char* name, unsigned how)
 {
     void* base = NULL;
@@ -232,7 +232,14 @@ static int wt_variant(const char* name, unsigned how)
     xsdk_log_write("[wt] self-test, %s: at 0x%08X, %u KB; next its protect and a write", name, (unsigned)ea,
                    (unsigned)(bytes >> 10));
     const uint32_t t0 = rh_tb();
-    const int prot = f360_wt_protect(ea, bytes, 1) == 0;
+    int prot;
+    if (how & WTV_NOACCESS) {   /* hw45: no access at all, not read-only */
+        void* pb = base;
+        uint32_t ps = bytes, old = 0;
+        prot = NT_SUCCESS(NtProtectVirtualMemory(&pb, &ps, PAGE_NOACCESS, &old, 0));
+    } else {
+        prot = f360_wt_protect(ea, bytes, 1) == 0;
+    }
     const uint32_t t1 = rh_tb();
     MEMORY_BASIC_INFORMATION mbi;
     memset(&mbi, 0, sizeof mbi);
@@ -264,6 +271,10 @@ static int wt_variant(const char* name, unsigned how)
             wrote = 1;
         }
         __asm__ volatile("sync" ::: "memory");
+        /* hw45: back to read-write before anything reads it (an inaccessible page would fault on the read), the
+         * fault handler still taking this region's faults, reads included, until then */
+        if (!(how & WTV_OTHER_CORE) || wrote) (void)f360_wt_protect(ea, bytes, 0);
+        __asm__ volatile("sync" ::: "memory");
         s_wt_test_page = 0;
     }
     const uint32_t faults = s_wt_test_faults, skips = s_wt_test_skips;
@@ -289,6 +300,10 @@ int f360_wt_init(uint32_t* lo, uint32_t* hi)
     (void)wt_variant("a 1 ms sleep between the protect and the write", WTV_TOUCHED | WTV_SLEEP);
     (void)wt_variant("the write from another core", WTV_TOUCHED | WTV_OTHER_CORE);
     (void)wt_variant("a 64 KB page", WTV_TOUCHED | WTV_LARGE);
+    /* hw45: hw44's console read every read-only page back as 0x1002 and took every write without a fault, in each
+     * variant above: a page with no access at all is the one left to try (a fault on any access would track writes
+     * at the cost of also catching reads) */
+    (void)wt_variant("a page made inaccessible (PAGE_NOACCESS)", WTV_TOUCHED | WTV_NOACCESS);
     xsdk_log_write("[wt] self-test %s -> write tracking %s", ok ? "passed" : "FAILED", ok ? "on" : "off");
     if (!ok) return -1;
     *lo = 0x10000000u;   /* the game's heap, the RSX spans */
@@ -944,9 +959,10 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
     const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
     /* hw42: a write to a page the draw engine's write tracking protected (rsx_draw_engine.c rsx_wt_fault): writable
      * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
-    if (code == 0xC0000005u && nparams > 1 && p0) {
+    if (code == 0xC0000005u && nparams > 1 && (p0 || (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes))) {
         extern int rsx_wt_fault(uint32_t ea);
-        if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {   /* hw43: f360_wt_init's self-test */
+        /* hw43: f360_wt_init's self-test (hw45: a read too, for an inaccessible page) */
+        if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {
             /* hw44: the variant's whole region made writable and the store run again; a store faulting a fourth time
              * in one variant, or one whose page can't be made writable, is stepped over (never the title's end) */
             if (++s_wt_test_faults <= 3u && f360_wt_protect(s_wt_test_page, s_wt_test_bytes, 0) == 0)
@@ -955,7 +971,7 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
             *(volatile uint32_t*)(uintptr_t)(ctx + 0x08) = rd32(ctx + 0x08) + 4u;
             return RH_CONTINUE_EXECUTION;
         }
-        if (rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
+        if (p0 && rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
     }
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
     /* hw09 (2026-11-20): the handler is the whole title's, and it ended the title for any exception at all, on any
