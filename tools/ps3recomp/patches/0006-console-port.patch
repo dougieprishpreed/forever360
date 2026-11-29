@@ -406,7 +406,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..71321844 100644
+index f073f327..55965d66 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -749,7 +749,7 @@ index f073f327..71321844 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2791,6 +2985,73 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +2985,98 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -785,6 +785,31 @@ index f073f327..71321844 100644
 +                        GCM_RUN_WORDS(words, dea, count);   /* forever360 (hw41) */
 +                        if (rsx_draw_engine_plain_run(sub | method, words, count, type == 0)) {
 +                            s_fifo_getoff += 4 + count * 4;
++                            /* forever360 (hw46): the plain runs right after it, in one call, in the IO page the walk
++                             * is now in and short of put where put lies ahead in it (rsx_dispatch_plain_follow); the
++                             * first header it doesn't take comes back to this loop */
++                            if (budget > 0 && s_fifo_getoff != put) {
++                                extern u32 rsx_draw_engine_plain_follow(const u8* page, u32 off, u32 lim, u32 max,
++                                                                        int sub1, u32* headers, u32* last_hdr);
++                                extern u8* vm_base;
++                                const u32 pio = s_fifo_getoff & ~0xFFFFFu, pea = gcm_io2ea(pio);
++                                if (pea) {
++                                    const u32 pend = pio + 0x100000u;
++                                    const u32 lim = (put > s_fifo_getoff && put < pend) ? put : pend;
++                                    u32 nh = 0, lh = 0;
++                                    RSX_WHERE(RW_PLAIN_FOLLOW);
++                                    const u32 next = rsx_draw_engine_plain_follow(vm_base + pea, s_fifo_getoff, lim,
++                                                                                  (u32)budget, !s1_2d, &nh, &lh);
++                                    if (nh) {
++                                        budget -= (int)nh;
++                                        s_fifo_getoff = next;
++                                        if (lh < put) s_last_ring_off = lh + 4;
++                                        s_tr_off[s_tr_i % GCM_TRACE_N] = lh;
++                                        s_tr_w[s_tr_i % GCM_TRACE_N] = gcm_rd(gcm_io2ea(lh));
++                                        s_tr_i++;
++                                    }
++                                }
++                            }
 +                            continue;
 +                        }
 +                        /* forever360 (hw43d): refused for a later word (an effect): the words before it at once. The
@@ -823,7 +848,7 @@ index f073f327..71321844 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3067,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3092,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -831,7 +856,7 @@ index f073f327..71321844 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3186,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3211,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -841,7 +866,7 @@ index f073f327..71321844 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3229,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3254,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -856,7 +881,7 @@ index f073f327..71321844 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3785,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3810,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);

@@ -2,6 +2,58 @@
 
 Newest first.
 
+## 2026-11-29: hw45 on the console; hw46 staged
+
+Logs in work/hw45/console (the opening movie, menus, level 1 to ~260 s). f360.prev.log on the USB is hw44's.
+
+**What the console said:**
+
+- **PAGE_NOACCESS faults.** The new variant passed: the protect took 5.0 us, the page read back as 0x1 (both queries), and the write faulted once and went through after the handler made the page writable again (36.1 us for the round trip). The five read-only variants failed again as in hw44 (0x1002, no fault). Write tracking stays off, because the engine's variant is the read-only one.
+  - So tracking is possible on the console, but any access faults, reads included. The engine's caches read a range after protecting it, so they would fault on their own reads; they need reading before protecting, and pages shared between entries need care (see "Next").
+- **surface_view waits: 2,100 -> 56-318 a 600 flips** (the memo kept across drains). The memo was emptied 15-83 times a 600 flips (by texture_release and the outside drain).
+  - The queue waits that remain, a 600 flips: texture_create 396-653 (65-463 ms), depth_as_color ~570 (~105 ms), texture_release 7-12 (20-118 ms).
+- **Level frames about as hw44:**
+  - flips 3600: 68.3 ms at 691 draws
+  - flips 4200: 84.8 ms at 884 draws (hw44 flips 3600: 85.8 ms at 947)
+  - flips 4800: 79.0 ms at 696 draws
+  - The walk 80-91% busy; the worker idle ~68%.
+- **Textures:** free 28-45 MB in the level. Low-memory releases 487-577 a 600 flips (27-30 MB), 338-448 of them made again (0.17-0.67 s), and each new texture empties the queue (texture_create above).
+- **New lines (flips 4200):**
+  - the fragment program found and its constants collected: 3.03 s of the program's inputs' 3.75 s (530,157 finds, 663 bytes each: 5.7 us a find; the PC takes 0.12 us)
+  - the texture checks' full hashes: 1.54 s of 2.83 s
+  - plain runs: 25.1 M runs, 28.3 M words (1.1 a run), 3.5 M of them a new value: ~47 headers a draw
+- **[where] (the walk's thread):** plain runs 11.4%, program inputs 7.8%, the header's decode 7.6%, binds queued 7.4%, asleep 7.2%, the index scan 5.8%, texture binds 5.4%, pipeline 4.2%, texture hashes 3.8%, constant runs 3.3%, word by word 3.1%, constants 3.0%, the header's bookkeeping 2.6%. The loop and plain runs together: ~25%.
+
+**Built (hw46):**
+
+- **Plain runs taken one after another** (rsx_dispatch.c rsx_dispatch_plain_follow). After the walk's loop takes a plain run, the headers that follow are read straight from the FIFO's IO page and taken in one call while each is a 1-64 word method header on subchannel 0 or 1 whose methods are all plain, short of put and the page's end. The epochs and hashes stay in locals across the runs. The first header it doesn't take goes back to the loop.
+  - PC tutorial, a 600 flips: 10.7 M of 11.8 M plain runs taken this way, ~10.5 a call; the call stops at an effect (51%), a NOP or return (25%), another subchannel (24%). The walk's time outside draws 0.6-0.7 -> 0.4 s.
+  - F360_HW35_OFF 536870912: every run through the loop again.
+  - [where] tag "plain runs, one after another".
+- **The fragment program compared by its slots** (rsx_fp_decompiler.c rsx_fp_constant_slots, rsx_fp_same_structure_slots). Each kept copy's constant slots are worked out once; at the draw the other slots are compared 16 bytes at a time and the constants copied, with no instruction decoded. The constant check (finite, within +-3.0e38) works on the bits, with no float register (on the console a load-hit-store a word).
+  - F360_FP_VERIFY=1 checks each compare against the decoding one: PC tutorial 0 of ~250,000 differ a 600 flips.
+  - The tile table's search for the program's range (a shared lock, for a program in main memory) only after a tile binding changes (rsx_tiling_gen).
+  - F360_HW35_OFF 1073741824: decoded as before, the tiles searched at each find.
+- **Profiling:** slots and constants a find, programs in main memory, the follow loop's headers, calls and stops.
+
+**Checked:**
+
+- PC runs pc46a (F360_FP_VERIFY=1), pc46b and pc46d (both changes off), pc46c (on), hidden and muted, flip-clocked captures at 6000-8500.
+- Not checked: the console.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 8718d467cea1e177b2aac502fd7e5022be2497f3 (8,376,320 bytes). Patches 0006 and 0007 regenerated (the old ones in work/*-before-hw46.patch); all ten reverse-apply, 84 of 84 files.
+
+**Read first in hw46's log:**
+
+- "plain runs one after another": how many of the runs, and the walk's [where] shares for plain runs, the loop and "plain runs, one after another" against hw45's ~25%
+- "fragment programs by their slots", and "the fragment program found" time against hw45's 3.03 s (5.7 us a find)
+- frame times against hw45 (~85 ms at ~880 draws)
+
+**Next:**
+
+- Write tracking by PAGE_NOACCESS. Read a range before protecting it, and keep state per page so one entry's read can't end another's: per-page hashes for textures, a shadow copy for index runs. The streams read in place stay off, because the worker would fault on its own reads.
+- texture_create without a queue wait (handles the proxy gives out ahead).
+
 ## 2026-11-29: hw44 on the console; hw45 staged
 
 Logs in work/hw44/console (the opening movie, menus, level 1 to ~210 s). f360.prev.log on the USB is hw43f's.
