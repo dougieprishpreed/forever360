@@ -2038,10 +2038,10 @@ index 9691a152..4fd5593e 100644
  #endif /* SPU_HELPERS_H */
 diff --git a/runtime/spu/spu_helpers_vmx.h b/runtime/spu/spu_helpers_vmx.h
 new file mode 100644
-index 00000000..abc20ca6
+index 00000000..002ffc47
 --- /dev/null
 +++ b/runtime/spu/spu_helpers_vmx.h
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,894 @@
 +/*
 + * forever360: VMX forms of the SPU helpers on big-endian AltiVec hosts -- the Xbox 360 (xsdk, -mcpu=cell) and the
 + * ppc64 test host under qemu (built with -mcpu=cell too). Included at the end of spu_helpers.h.
@@ -2698,6 +2698,40 @@ index 00000000..abc20ca6
 + * the default QNaN 0x7FF8000000000000, a denormal operand reads as a zero of its sign, the multiply-adds fused, the
 + * negated forms the result's sign flipped (not a NaN's), frds's NaN 0x7FC00000; the FPSCR's rounding, as there. */
 +SPU_VI double spu__vd_in(double d) { return __builtin_fabs(d) < 2.2250738585072014e-308 ? d * 0.0 : d; }
++#if defined(SPU_VMX_APPROX_DOUBLE)
++/* forever360 (hw43b): the SPU's doubles as the host's, as SPU_VMX_APPROX_FLOAT does floats (RPCS3's way). The exact
++ * forms below test each operand and each result for a NaN and each operand for a denormal: five FPU compares a lane,
++ * each a branch waiting on the FPU's condition register, ~15 instructions a lane where the op is one. Here: the op,
++ * then a result below the smallest normal double flushed to a zero of its sign without a branch (fsel), so the next op
++ * never reads a denormal (the SPU reads one as zero; the Xenon's FPU would take its slow path). Differences from the
++ * exact forms: a NaN keeps the host's payload, a denormal loaded from memory is used as it is. Normal operands and
++ * results: bit for bit (work/vmx/spu_dpa_test.c). -DF360_SPU_EXACT_DOUBLE=ON: the exact forms. */
++SPU_VI double spu__vd_ftz(double v)
++{
++#if defined(__PPC__) || defined(__powerpc__)
++    double r;
++    __asm__("fsel %0,%1,%2,%3" : "=d"(r) : "d"(__builtin_fabs(v) - 2.2250738585072014e-308), "d"(v), "d"(v * 0.0));
++    return r;   /* |v| >= the smallest normal: v; else v * 0: a zero of its sign (a NaN stays one) */
++#else
++    return __builtin_fabs(v) >= 2.2250738585072014e-308 ? v : v * 0.0;
++#endif
++}
++#define SPU__VD2(name, op) SPU_VI u128 name(u128 a, u128 b) { u128 r; \
++    r._f64[0] = spu__vd_ftz(a._f64[0] op b._f64[0]); r._f64[1] = spu__vd_ftz(a._f64[1] op b._f64[1]); return r; }
++SPU__VD2(spu_vmx_dfa, +)
++SPU__VD2(spu_vmx_dfs, -)
++SPU__VD2(spu_vmx_dfm, *)
++#undef SPU__VD2
++SPU_VI u128 spu__vdfmx(u128 a, u128 b, u128 c, int negate, int subtract)
++{
++    u128 r;
++    for (int i = 0; i < 2; i++) {
++        const double v = __builtin_fma(a._f64[i], b._f64[i], subtract ? -c._f64[i] : c._f64[i]);
++        r._f64[i] = spu__vd_ftz(negate ? -v : v);
++    }
++    return r;
++}
++#else
 +#define SPU__VD2(name, op) SPU_VI u128 name(u128 a, u128 b) { u128 r; \
 +    for (int i = 0; i < 2; i++) { \
 +        const double x = a._f64[i], y = b._f64[i]; \
@@ -2722,6 +2756,7 @@ index 00000000..abc20ca6
 +    }
 +    return r;
 +}
++#endif   /* SPU_VMX_APPROX_DOUBLE */
 +SPU_VI u128 spu_vmx_dfma(u128 a, u128 b, u128 t)  { return spu__vdfmx(a, b, t, 0, 0); }
 +SPU_VI u128 spu_vmx_dfms(u128 a, u128 b, u128 t)  { return spu__vdfmx(a, b, t, 0, 1); }
 +SPU_VI u128 spu_vmx_dfnms(u128 a, u128 b, u128 t) { return spu__vdfmx(a, b, t, 1, 1); }

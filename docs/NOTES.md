@@ -2,6 +2,74 @@
 
 Newest first.
 
+## 2026-11-29: hw43b, the round's list worked through (hw43 not run)
+
+hw43 was staged before every candidate on the round's list had been built or ruled out. hw43b replaces it: hw43's
+changes and these. Each candidate below comes from hw40b's console profile ([where], [time], [jobprof], [spuprof]) and
+the earlier rounds' notes; each was built and measured, or ruled out for a stated reason.
+
+**Built:**
+- **The sound engine's doubles as the host's** (spu_helpers_vmx.h SPU_VMX_APPROX_DOUBLE; console/CMakeLists.txt
+  F360_SPU_EXACT_DOUBLE=ON: the exact forms): the exact forms tested every operand and result for a NaN and every
+  operand for a denormal, five FPU compares a lane, each a branch waiting on the FPU's condition register. Now the op,
+  then a result below the smallest normal flushed to a zero of its sign without a branch (fsel), so no op reads a
+  denormal. 0xBA90 (the sound engine's hot routine, ~100 double ops): 14,142 -> 11,562 instructions, FPU compares 556
+  -> 112, branches 1,099 -> 446; the XEX 60 KB smaller. work/vmx/spu_dpa_test.c on the big-endian test host: 2,506,450
+  lanes of normal operands and results bit for bit; the rest differ only where an operand is denormal or the result
+  is a NaN (its payload). The sound engine shares core 2 with a job worker (hardware thread 4), so its time is the
+  worker's too.
+- **The vertex fetch plan kept from the draw before** (rsx_draw_engine.c dc_plan_kept; F360_HW35_OFF 32768: set up every
+  draw): rsx_vertex_fetch_plan_init_layout cleared the ~1.2 KB plan and decoded every attribute's format, offset and
+  defaults at each draw ("draw: fetch plan", 4-5% of hw40b's walk). Kept when the layout and every register the set-up
+  reads are as at the last set-up and neither draw had inline vertices. PC tutorial: 68% of draws (166,763 of 246,120
+  a 600 flips).
+- **Four memo entries a texture unit** (sink_bind_textures s_um[u][4]; F360_HW35_OFF 131072: one): a unit taking turns
+  between textures found its one entry holding the other and took the whole path (decode, surface and depth scans,
+  cache lookup; ~2.4 us a bind on hw31's console). PC tutorial: binds kept 422,676 -> 450,870 of ~481,000; whole-path
+  binds 58,191 -> 30,079.
+- **The present queued** (rsx_be_thread.c px_present, OP_PRESENT; F360_HW35_OFF 262144: drain and present): the walk
+  waited at each flip for the backend's worker to empty the queue, then presented itself ("presents", 4-5% of hw40b's
+  walk) while the worker sat idle. Now the worker presents in order behind the frame's draws and the walk goes on
+  (the queue's room bounds how far ahead it runs). be_thread35_test (x86 and big-endian): 279,044 calls made in order,
+  the backend's state equal at every call.
+- New report lines: "fetch plans kept from the draw before ... binds kept in a unit's other memo entries"; the pipeline
+  line's "the last kept key not taken, by why".
+
+**Built, measured, taken out:**
+- **SPU registers in C locals (the lifter's register cache)**: whole functions (each exit and call writing back every
+  register) grew the sound engine's code 45% (328,855 -> 477,673 instructions; 0x93C8 14,166 -> 50,102); per loop, the
+  FFT loop (281 instructions a pass) went to 353: it uses more SPU registers than the 32 vector registers GCC
+  allocates, and they spilled to the stack, no cheaper than ctx->gpr. Capped at the 24 or 12 most used: 283, 279. GCC already keeps a
+  register's value between its store and the next load where no local-store write intervenes. Reverted.
+- **The vertex block sent once while the constants stand**: 0 of 246,120 draws had the same block (the game writes
+  vertex constants, each object's matrices, before every draw). Taken out.
+
+**Looked into, not changed:**
+- **The kept pipeline keys across a program change**: of ~15,500 full lookups a 600 flips (PC tutorial), the last kept
+  key failed for the vertex program (~7,900), the fragment program (~4,700) or the sizes (~2,900); never for texture
+  words or another register. The programs take turns in the same slots, and the epochs a kept key holds move with the
+  registers written alongside (0x1FF4 among them) even when every value returns to the kept key's. Catching that needs
+  a cache keyed by the values of every register the key reads (any one missed: a wrong pipeline drawn). Next round,
+  with the console's "by why" counts.
+- **Vertex and index data passed by address instead of copied into the queue** ("vertices" + "indices" ~3.7% of the
+  walk): the guest may overwrite a draw's arrays as soon as the walk has passed it, before the worker reads them;
+  write tracking can't close that window.
+- **16-bit indices** (half the index bytes copied): about half of "indices" (~0.9% of the walk), a change across the
+  engine, the queue and the backend.
+- **Thread placement** (job workers on 0, 4, 1; the sound engine 5; the walk 2; its worker 3): each placement was
+  set by a console measurement (hw22-hw39); no new data says another is better.
+- **The decode loop and plain runs** (~25% of the walk): hw36-hw41 took its costs one by one; no single cost stands out
+  in hw40b's samples without a finer console profile.
+
+**Checked:** PC tutorial runs (hidden): pc43g/h (plan memo and unit entries on/off), pc43i/j (present queued or not),
+pc43k (all, with the pipeline counters). pc43i (all on) reached the paused scene and matches pc43a at all six
+captures to 15 pixels (max 1); pc43k matches pc43j's tutorial screens (6 pixels at flip 5102). The scenes differ
+between runs as before: the wall-clock pad script ends in START presses around flip 4600.
+Not checked: the console. The XEX holds every report line above, and 0xBA90 at 11,562 instructions.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 4aa2aea8475066c9834f9a516e62559944b16095 (8,343,552 bytes), replacing the
+unrun hw43 (copy in work/hw43b). Patches 0006 and 0007 regenerated (the old ones in work/*-before-hw43b.patch); all
+ten reverse-apply, 84 of 84 files.
+
 ## 2026-11-29: hw43, the heap in 64 KB pages, kept index runs, write tracking checked at boot (hw42 not run)
 
 The round's goal stands (every speed improvement built before the test build). hw42 was staged with the heap in

@@ -130,12 +130,18 @@ set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;
 # each frame waits for (images 2, 7, 8) and the sound engine are full of them. work/vmx/spu_vmxa_test.c: within 1 ulp
 # of the exact forms, 2 for a reciprocal square root step. -DF360_SPU_EXACT_FLOAT=ON builds the exact forms.
 option(F360_SPU_EXACT_FLOAT "lifted SPU code with the SPU's exact float rounding" OFF)
+# hw43b: the lifted SPU code's doubles as the host's (spu_helpers_vmx.h SPU_VMX_APPROX_DOUBLE): the sound engine's
+# double routines without five FPU compares and branches a lane. work/vmx/spu_dpa_test.c. ON: the exact forms.
+option(F360_SPU_EXACT_DOUBLE "lifted SPU code with the SPU's exact double NaN and denormal handling" OFF)
 # hw41: F360_SPU_PREF_CHECK=ON (the ppc64 test host): every preferred-word shadow of the lifted code (tools/spu_lifter.py)
 # checked against its register where it is used ([spu-pref] MISMATCH lines). build_console.sh passes the environment's.
 option(F360_SPU_PREF_CHECK "check the lifted SPU code's preferred-word shadows (a test)" OFF)
 set(_f360_spu_defs "")
 if(NOT F360_SPU_EXACT_FLOAT)
     list(APPEND _f360_spu_defs "SPU_VMX_APPROX_FLOAT=1")
+endif()
+if(NOT F360_SPU_EXACT_DOUBLE)
+    list(APPEND _f360_spu_defs "SPU_VMX_APPROX_DOUBLE=1")
 endif()
 if(F360_SPU_PREF_CHECK)
     list(APPEND _f360_spu_defs "SPU_PREF_CHECK")
