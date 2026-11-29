@@ -43,7 +43,13 @@ if /i "%1"=="approx" (
 	set EXTRA=-DF360_PC_APPROX_FLOAT=ON
 	shift
 )
-if /i "%BDIR%"=="%ROOT%\pc\build" if not defined EXTRA set EXTRA=-DF360_PC_APPROX_FLOAT=OFF
+rem tools\build_pc.cmd prefcheck: pc\build with every preferred-word shadow of the lifted SPU code checked where it is
+rem used (hw41, [spu-pref] MISMATCH lines on stderr); only the SPU sources rebuild. The plain build turns it off.
+if /i "%1"=="prefcheck" (
+	set EXTRA=-DF360_PC_PREF_CHECK=ON -DF360_PC_APPROX_FLOAT=OFF
+	shift
+)
+if /i "%BDIR%"=="%ROOT%\pc\build" if not defined EXTRA set EXTRA=-DF360_PC_APPROX_FLOAT=OFF -DF360_PC_PREF_CHECK=OFF
 if /i not "%1"=="build" (
 	rem PORT_SPU_INPUTS: the game's embedded SPU programs, lifted at configure time (ps3recomp PS3RecompSPU.cmake)
 	cmake -S "%ROOT%\pc" -B "%BDIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^

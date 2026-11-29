@@ -207,6 +207,9 @@ static void* frame_clock(void* arg)
     s_ready = rsx_ok ? 1 : 2;
     uint64_t next = now_ms(), shown = next;
     extern int cellGcm_fifo_more_after_flip(void);
+    extern int cellGcm_fifo_put_moved(void);
+    /* hw41: F360_IDLE_SLEEP=1: the plain millisecond's sleep as before */
+    const int idle_sleep = getenv("F360_IDLE_SLEEP") && *getenv("F360_IDLE_SLEEP") == '1';
     extern volatile unsigned g_rsx_where[2];
     for (;;) {
         /* hw22: 1 ms, from 4. The game's main thread waits at the end of each frame for its last flip
@@ -215,7 +218,23 @@ static void* frame_clock(void* arg)
         /* hw40: not when the last drain stopped at a flip with the next frame's commands already there: the present
          * and the next drain follow at once (each frame waited at least this millisecond). */
         g_rsx_where[0] = 1u;   /* RW_IDLE */
-        if (!cellGcm_fifo_more_after_flip()) usleep(1000);
+        /* hw41: or until the game moves put (new commands), polled every ~10 us with the PPE's delay hint. On xsdk a 1 ms
+         * sleep is ~2 ms (docs/HARDWARE.md, "Sleeps"), and while the walk slept the main thread's render thread polled its
+         * label (frame chain: t11 waits for our drain to pass label 128). */
+        if (!cellGcm_fifo_more_after_flip()) {
+#if defined(F360_XSDK)
+            if (!idle_sleep) {
+                const uint32_t t0 = rh_tb();
+                while (!cellGcm_fifo_put_moved() && rh_tb() - t0 < 49875u) {
+                    const uint32_t t1 = rh_tb();
+                    /* db16cyc (or 31,31,31): the PPE's delay hint, the core's other thread (the backend's worker) takes
+                     * the issue slots; the thread's priority is left as it is. A nop where it means nothing. */
+                    while (rh_tb() - t1 < 500u) __asm__ volatile("or 31,31,31");
+                }
+            } else
+#endif
+            usleep(1000);
+        }
         g_rsx_where[0] = 2u;   /* RW_TICK */
         const uint64_t now = now_ms();
         int fired = 0;

@@ -2,6 +2,77 @@
 
 Newest first.
 
+## 2026-11-28: hw40b's profile and bench; hw41, the lifted SPU code's preferred words
+
+hw40b (81b58f2e). work/hw40b (hashes checked).
+
+**[bench]** (the console's own costs, at boot): random lines in 8 MB, 4 KB pages / 64 KB pages: a load used at once
+304 / 187 ns, with a dcbt 16 ahead 247 / 39, eight loads before their use 306 / 190 (no overlap: the in-order core
+stalls on the first), a store 133 / 29; stores within 16 KB 9.2 ns, 512 KB 15.3. 4 MB by memset 1,438 MB/s, by
+dcbzl then stores 1,972. A word handed to another hardware thread and back: 68 ns on one core (2-3), 111 (2-4),
+160 (2-0). So: prefetch works only in 64 KB pages (in 4 KB ones the TLB miss drops it); everything the game's guest
+memory holds is in 4 KB pages (0x00000000-0x3FFFFFFF is the kernel's 4 KB-page range, and the re-host maps guest
+addresses one to one); passing work between threads is cheap.
+
+**[where]** (the renderer's threads, sampled each ~2 ms), the first level: the walk's thread the loop's own decoding
+15-18%, plain runs 8-11%, the draw's pipeline 6-8% (+3-4% built anew), texture binds 6-15%, binds queued 5-7%,
+references (the index scan) 4-7%, fetch plan 4-6%, constant runs 2-4%, texture hashes 2-3%, program inputs 2-3%,
+asleep 2-12%: no single step dominates. The backend's worker idle ~70-77%: recording 10-13%, descriptors and uniforms
+6-9%, copies into the rings 3-4%. The pipeline lookup's parts (600 flips): the programs 2.5 s (~4 ms a flip: each
+fragment program read twice a draw), the texture units' state 1.0-1.2 s, the key 0.3, the table 0.08.
+
+**The main thread** ([time] t1): imports 61-66%, nearly all cellSpursRunJobChain (SPURS_JC_SYNC walks the chain there);
+it ran ~13% of the jobs itself (runner 0), so ~50% is waiting for the workers at lists and SYNCs; game code ~25%.
+Jobs: ~11.8 s of work every 10 s (image 5 6.0 s, 4 2.2, 1 2.0, 8 0.7, 2 0.5); the sound engine 9.6 s.
+Both the walk and the main thread are near full at ~12 flips a second: speeding one alone moves the rate little.
+
+**Lifted SPU code on the Xenon:** the sound engine's hot routine (0xBA90's FFT loop, ~36% of its time) is 281 PowerPC
+instructions a pass for 59 SPU ones, with ~6 load-hit-stores a pass: every `ctx->gpr[N]._u32[0]` (an LS address, a
+branch condition) was the vector stored to the stack and a word loaded back, ~50 cycles each.
+
+**Changed for hw41:**
+- **Preferred-word shadows** (tools/spu_lifter.py; SPU_LIFT_SHADOW=0 lifts as before): each SPU register's preferred
+  word kept in a C scalar beside the vector where the instruction is simple to follow (immediates, add/subtract,
+  logic, compares, shifts, moves, selb, 16-bit multiplies, carry/borrow, clz, xshw, local-store loads (the first word
+  read again from the same bytes), rdch/rchcnt). LS addresses, branch conditions, indirect targets, returns and channel
+  writes use it; a register without one is read from its slot in the context (spu_helpers.h spu_pref_ld: a plain
+  load on the console, not the stack round trip). Labels, calls and stops forget them. Image 5 compiled: stack round
+  trips 486/380 -> 306/213 (stores/loads), instructions -2%; the sound engine's FFT loop 6 -> 0 a pass (same 281
+  instructions). The console's sound engine lift is work/spu_elf, a copy of the PC build's pc/build/generated_spu
+  (re-copied; the old one in work/spu_elf_before_hw41); the jobs' lift is re-run each time now (--relift).
+- **Channel ops without the register by value** (spu_wrch_u32, spu_rdch_u32): the DMA parameter channels (LSA, EAH,
+  EAL, size, tag, tag mask), which spu_wrch only latched in the context, are plain stores in the lifted code; reads
+  return a scalar, the vector built from it.
+- spu_drain.c: the drain's second thread-local looked up at its first hop (each an emutls call on xsdk, after every
+  lifted call).
+- **The fragment program found at its last address first** (rsx_draw_engine.c eng_fp_fast; F360_HW35_OFF 4096: off):
+  when the bytes there still match the kept copy, that is the program and its size; no size scan, no search. Words
+  read whole on big-endian hosts (rsx_fp_decompiler.c fp_rd) and compared four at a time.
+- rsx_be_thread.c native_ok: the last layout's answer kept, the memo exact (whole layouts), a 32-bit hash: hw40 hashed
+  the 74-byte layout a byte at a time with 64-bit FNV every native draw.
+- cellGcmSys.c: on big-endian hosts plain and constant runs read the FIFO's words in place (they were copied to a stack
+  array and read straight back, a load-hit-store a word).
+- rehost_main.c: the renderer's idle wait polls put every ~10 us with the PPE's delay hint (db16cyc, or 31,31,31: the
+  core's other thread takes the slots), up to 1 ms, instead of usleep(1000) (~2 ms on xsdk) (F360_IDLE_SLEEP=1: the
+  sleep).
+- New lines: "[jobprof] the chain's walker waited" (at SYNCs and lists, and how soon after the last job it woke);
+  [bench] a thread's stack and NtAllocateVirtualMemory with MEM_LARGE_PAGES (8 MB each, random loads and stores):
+  whether job contexts (on the workers' stacks) and the heap could have 64 KB pages.
+- The ppc64 test host builds again (the [spuprof] sampler's placement is console-only).
+
+**Checked:** SPU_PREF_CHECK (each shadow compared with its register at every use; tools\build_pc.cmd prefcheck,
+F360_SPU_PREF_CHECK=ON for the test host): the PC tutorial to flip 9000 twice and the ppc64 test host under qemu 240 s
+four times (up to 4,088 flips; the last with the re-lifted sound engine, 52,227 checks compiled in): no mismatch. be_thread35_test on x86 and big-endian with line zeroing
+(81,137 native draws). bench_test under qemu. PC run pc41b: the tutorial's captures as pc40a's but for the animated prompts (the pause menu's prompt cycles
+between "Select / Back" and "Retry"; this run caught it at another phase) and the spinning icon.
+The test host's new line: the chain's walker waited at SYNCs ~2.8 s of every 10 s (~1,950 waits), woken ~40 us after
+the last job finished: the waits are the jobs' own time, not the hand-off.
+Not changed, and why: guest memory in 64 KB pages (impossible: the identity mapping sits in the 4 KB range); the
+heap's pages (this round's [bench] line decides); textures' and index buffers' per-frame checks (need write tracking);
+a pipeline key memo across texture format changes (~3% of the walk, needs per-unit derived state).
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 682c2d037f341f759c3485ce7e80298fa252498e (8,392,704 bytes); hw40b's log and
+watch file deleted from the USB (copied to work/hw40b first, hashes checked).
+
 ## 2026-11-28: hw40 back to the dashboard at once; hw40b
 
 hw40 (790b7ded). work/hw40 (hashes checked, the log and watch file deleted from the USB). The first [bench] line, then

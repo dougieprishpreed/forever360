@@ -83,7 +83,7 @@ reg = os.path.join(out, "spu_jobs.c")
 r = subprocess.run([sys.executable, "-I", os.path.join(sdk_tools, "build_spu_workloads.py"),
                     "--images", os.path.join(out, "images"), "--lifted", os.path.join(out, "lifted"),
                     "--out", reg, "--register-fn", "f360_spu_jobs_register", "--constructor",
-                    "--title", "Katamari Forever SPURS jobs"] + (["--merge-chunks"] if merge else []),
+                    "--title", "Katamari Forever SPURS jobs", "--relift"] + (["--merge-chunks"] if merge else []),
                    capture_output=True, text=True)
 sys.stdout.write(r.stdout[-3000:])
 if r.returncode != 0:

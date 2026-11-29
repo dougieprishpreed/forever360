@@ -406,7 +406,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..e375ab98 100644
+index f073f327..e23cfc1c 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -453,7 +453,7 @@ index f073f327..e375ab98 100644
              gwrite32(opd + 0x4, 0);                              /* toc (unused) */
              gwrite32(cdata + 0xC, opd);                          /* callback OPD */
          } else {
-@@ -1050,6 +1061,11 @@ static u32 gcm_io2ea(u32 io)
+@@ -1050,6 +1061,15 @@ static u32 gcm_io2ea(u32 io)
      return ((u32)ea_page << 20) | (io & 0xFFFFFu);
  }
  
@@ -461,11 +461,15 @@ index f073f327..e375ab98 100644
 + * once instead of sleeping its millisecond) */
 +static int s_drain_stopped_at_flip;
 +int cellGcm_fifo_more_after_flip(void) { return s_drain_stopped_at_flip; }
++/* forever360 (hw41): put as the last drain read it, and whether the game has moved it since (new commands): the
++ * renderer's loop polls this instead of sleeping a whole millisecond (rehost_main.c). */
++static volatile u32 s_drain_put;
++int cellGcm_fifo_put_moved(void) { return vm_read32(GCM_CONTROL_GUEST_ADDR + 0) != s_drain_put; }
 +
  /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
  u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
  
-@@ -1662,6 +1678,25 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1662,6 +1682,25 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                 subch, method);
  }
  
@@ -491,7 +495,7 @@ index f073f327..e375ab98 100644
  /* Present gate for the ticker: a flip is ready once the drain has consumed
   * everything up to put. The guest blocks in its own WaitFlip right after
   * flipping, so the FIFO holds EXACTLY the completed frame -- no guest-side
-@@ -2179,7 +2214,12 @@ void cellGcm_rsx_process_fifo(void)
+@@ -2179,7 +2218,12 @@ void cellGcm_rsx_process_fifo(void)
      g_gcm_drain_tid = GetCurrentThreadId();
      const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
      AcquireSRWLockExclusive(&s_gcm_fifo_lock);
@@ -505,10 +509,22 @@ index f073f327..e375ab98 100644
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
          const uint64_t t1 = ps3_ft_now();
-@@ -2225,6 +2265,43 @@ static int gcm_word_diag(void)
+@@ -2225,6 +2269,55 @@ static int gcm_word_diag(void)
      return on;
  }
  
++/* forever360 (hw41): a run's words for the engine's run calls: on a big-endian host the FIFO's own (host order there,
++ * word-aligned), where they were copied to a stack array and read straight back, a load-hit-store a word on the Xenon
++ * (~50 cycles); elsewhere byte-swapped into one as before. */
++extern u8* vm_base;
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#define GCM_RUN_WORDS(name, ea, n) \
++    const u32* const name = (const u32*)(const void*)(vm_base + (ea)); (void)(n)
++#else
++#define GCM_RUN_WORDS(name, ea, n) \
++    u32 name[64]; for (u32 i_ = 0; i_ < (n); i_++) name[i_] = gcm_rd((ea) + i_ * 4)
++#endif
++
 +/* forever360 (hw35): a FIFO word straight from guest memory (big-endian), no call. vm_read32 is out of line on the
 + * console (rehost_glue.c), a call for each of ~80,000 words a flip. */
 +static inline u32 gcm_rd(u32 ea)
@@ -549,7 +565,7 @@ index f073f327..e375ab98 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,6 +2387,17 @@ static int gcm_report_hold(void)
+@@ -2310,6 +2403,17 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -567,7 +583,15 @@ index f073f327..e375ab98 100644
  /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
   * on every semaphore method. getenv walks the whole environment and showed in
   * RSX-thread profiles, so each is read once and cached, like the other knobs. */
-@@ -2450,7 +2538,54 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2359,6 +2463,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+      * own command ring, so everything after the jump (including the reference
+      * writes its waits spin on) silently never executed. */
+     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++    s_drain_put = put;   /* forever360 (hw41) */
+     /* The words behind `put` were stored by another thread (the title, or the
+      * recycle below) before it stored `put`. On x86 the hardware keeps loads
+      * in order; on arm64 it does not, so without an acquire here the ring
+@@ -2450,7 +2555,54 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -622,7 +646,7 @@ index f073f327..e375ab98 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +2612,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2629,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -638,7 +662,7 @@ index f073f327..e375ab98 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,11 +2666,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,11 +2683,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -656,7 +680,7 @@ index f073f327..e375ab98 100644
              if (s_fifo_getoff < put) s_last_ring_off = off;
              s_fifo_getoff = off;
              continue;
-@@ -2555,6 +2701,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2555,6 +2718,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * on would mix the next frame's head into the batch (wave: every
               * frame split across 4 presents, layout flashing/zooming). */
              extern s32 cellGcmSetFlipCommand(u32 bufferId);
@@ -664,7 +688,7 @@ index f073f327..e375ab98 100644
              s_fifo_getoff += 4;
              gcm_fifo_flip_resets_state(&s_state);
              /* Count the flip WORDS the title actually writes into the FIFO,
-@@ -2597,11 +2744,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2597,11 +2761,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * then crawled ~1 KB a tick while the title wrote over the
               * commands ahead of it. */
              if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
@@ -678,7 +702,7 @@ index f073f327..e375ab98 100644
              { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
-@@ -2677,6 +2825,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2677,6 +2842,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
              continue;
          }
          if (type == 0 || type == 2) {          /* method (incrementing / NI) */
@@ -686,7 +710,7 @@ index f073f327..e375ab98 100644
              u32 count  = (w >> 18) & 0x7FF;
              u32 method = w & 0x1FFCu;
              u32 subch  = (w >> 13) & 7;
-@@ -2716,6 +2865,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2716,6 +2882,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -694,7 +718,7 @@ index f073f327..e375ab98 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2791,6 +2941,64 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +2958,62 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -715,9 +739,8 @@ index f073f327..e375ab98 100644
 +                    const int is3d = subch == 0 || (subch == 1 && !s1_2d);
 +                    if (is3d && type == 0 && !legacy_state_live && method >= 0x1EFCu && count <= 64u &&
 +                        method + count * 4u <= 0x1F80u) {
-+                        u32 words[64];
 +                        RSX_WHERE(RW_CONST);   /* forever360 (hw40) */
-+                        for (u32 i = 0; i < count; i++) words[i] = gcm_rd(dea + i * 4);
++                        GCM_RUN_WORDS(words, dea, count);   /* forever360 (hw41) */
 +                        if (rsx_draw_engine_const_run(sub | method, words, count)) {
 +                            s_fifo_getoff += 4 + count * 4;
 +                            continue;
@@ -726,9 +749,8 @@ index f073f327..e375ab98 100644
 +                        /* forever360 (hw32): a run of state words with no effect beyond the register file
 +                         * (rsx_dispatch_plain_run's test, which also stands for gcm_3d_method's: its effects are in
 +                         * the same table) stored in one call. */
-+                        u32 words[64];
 +                        RSX_WHERE(RW_PLAIN);   /* forever360 (hw40) */
-+                        for (u32 i = 0; i < count; i++) words[i] = gcm_rd(dea + i * 4);
++                        GCM_RUN_WORDS(words, dea, count);   /* forever360 (hw41) */
 +                        if (rsx_draw_engine_plain_run(sub | method, words, count, type == 0)) {
 +                            s_fifo_getoff += 4 + count * 4;
 +                            continue;
@@ -759,7 +781,7 @@ index f073f327..e375ab98 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3014,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3029,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -767,7 +789,7 @@ index f073f327..e375ab98 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3133,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3148,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -777,7 +799,7 @@ index f073f327..e375ab98 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3176,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3191,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -792,7 +814,7 @@ index f073f327..e375ab98 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3732,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3747,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -1249,7 +1271,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..9592d287 100644
+index 400b2ba5..20be4861 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1347,6 +1369,21 @@ index 400b2ba5..9592d287 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
+@@ -1081,6 +1131,14 @@ void spu_direct_init(void);
+         return;                                                \
+     } while (0)
+ 
++/* forever360 (hw41): SPU_RET with the return pc given (spu_lifter.py's preferred-word shadow of the link register). */
++#define SPU_RET_V(ctx, v) do {                                  \
++        (ctx)->pc = (v);                                         \
++        if ((ctx)->host_depth == 0)                              \
++            g_spu_trampoline_fn = spu_indirect_branch;           \
++        return;                                                  \
++    } while (0)
++
+ /* Host return through a NON-r0 link register. Sony's SPU compiler links
+  * leaf/helper calls through r4/r5/r6/r8/r78 (`brsl $r4, helper` ...
+  * `bi $r4`); SPU_RET would publish r0 as the return PC, which is not where
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
 index 8c4ccaa8..f6bfeb4f 100644
 --- a/runtime/spu/spu_dma.h
@@ -1383,7 +1420,7 @@ index 8c4ccaa8..f6bfeb4f 100644
              uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
              int span_reserved = 0;
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index 49bc2b94..4436aaf9 100644
+index 49bc2b94..4a9e4f33 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
 @@ -149,9 +149,13 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
@@ -1400,8 +1437,27 @@ index 49bc2b94..4436aaf9 100644
      /* Read the live gate each hop. -1 still takes the original initialization
       * path; a callee can enable lockstep before the next checkpoint. */
      if (g_yz_lockstep_on != 0) yz_lockstep_tick(ctx);
+@@ -555,7 +559,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+     f.prev = 0; f.depth = 0; f.image_id = 0;
+     /* Nested contexts/drains share this thread's cursor. Only its address is
+      * stable across guest calls and IRQ longjmps, never the stored contents. */
+-    spu_recent_history* const recent = &t_recent;
++    /* forever360 (hw41): looked up at the first hop: a call that returned plainly (most) has none, and on xsdk each
++     * thread-local's address is an emutls call */
++    spu_recent_history* recent = NULL;
+     /* The pending-transfer slot is thread-local, and on Darwin every access
+      * to a thread-local is a call to the TLV resolver. The slot's address is
+      * fixed for the life of this host thread, and a drain never leaves its
+@@ -574,6 +580,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             void (*fn)(spu_context*) = *tramp;
+             *tramp = 0;
+             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
++            if (!recent) recent = &t_recent;
+             spu_drain_hop_inline(ctx, fn, recent);
+             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
+                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 9691a152..44f73456 100644
+index 9691a152..4fd5593e 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -54,6 +54,8 @@ static inline void spu_arch_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST
@@ -1840,7 +1896,7 @@ index 9691a152..44f73456 100644
  
  /* ---- Phase 3: borrow-generate extended ---- */
  static inline u128 spu_bgx_ref(u128 a, u128 b, u128 t) {
-@@ -2493,4 +2500,76 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
+@@ -2493,4 +2500,113 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
  static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  #endif
  
@@ -1914,6 +1970,43 @@ index 9691a152..44f73456 100644
 +/* forever360: VMX forms on big-endian AltiVec hosts (the console), which the lifted code's names are sent to. */
 +#if PS3_U128_VMX && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 +#include "spu_helpers_vmx.h"
++#endif
++
++/* forever360 (hw41): the preferred word of a register (spu_lifter.py's p<N> shadows).
++ * spu_pref_ld: read from the register's slot in the context. On a big-endian AltiVec host an asm load, so GCC takes
++ * the word from memory where `reg._u32[0]` had it store the vector to the stack and load the word back (a
++ * load-hit-store, ~50 cycles on the Xenon); the slot was stored when the register was written, usually long before.
++ * Not volatile: an unused one is dropped.
++ * spu_ls_pref32: the first word of the quadword spu_ls_read128 reads at lsa (a load's preferred word), from the same
++ * bytes, with the same masking. */
++#if PS3_U128_VMX && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT) && \
++    (defined(__PPC__) || defined(__powerpc__) || defined(__ppc__))
++static inline uint32_t spu_pref_ld(const u128* r)
++{
++    uint32_t v;
++    __asm__("lwz%U1%X1 %0,%1" : "=r"(v) : "m"(r->_u32[0]));
++    return v;
++}
++static inline uint32_t spu_ls_pref32(const spu_context* ctx, uint32_t lsa)
++{
++    uint32_t v;
++    memcpy(&v, &ctx->ls_vec[(lsa & SPU_LS_MASK) >> 4], 4);
++    return v;
++}
++#else
++static inline uint32_t spu_pref_ld(const u128* r) { return r->_u32[0]; }
++static inline uint32_t spu_ls_pref32(const spu_context* ctx, uint32_t lsa)
++{
++    return spu_ls_read32(ctx, lsa & SPU_LS_MASK & ~0xFu);
++}
++#endif
++/* SPU_PREF_CHECK (a test build): each shadow checked against its register where the lifted code uses it. */
++#if defined(SPU_PREF_CHECK)
++void spu_pref_mismatch(const spu_context* ctx, unsigned reg, uint32_t shadow, uint32_t pc);
++#define SPU_PREF_CHK(c, r, p, pc) \
++    do { if ((p) != (c)->gpr[r]._u32[0]) spu_pref_mismatch((c), (r), (p), (pc)); } while (0)
++#else
++#define SPU_PREF_CHK(c, r, p, pc) ((void)0)
 +#endif
 +
  #endif /* SPU_HELPERS_H */
@@ -2783,10 +2876,28 @@ index 00000000..abc20ca6
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..5afa8cc4 100644
+index f922b745..e2eb6e01 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
-@@ -1021,7 +1021,95 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+@@ -26,6 +26,17 @@
+ static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+                                      uint32_t owner_ea);   /* below */
+ 
++/* forever360 (hw41): a preferred-word shadow of the lifted code (tools/spu_lifter.py) that differs from its register
++ * where it is used; only SPU_PREF_CHECK builds call it (spu_helpers.h SPU_PREF_CHK). */
++void spu_pref_mismatch(const spu_context* ctx, unsigned reg, uint32_t shadow, uint32_t pc)
++{
++    static volatile long n;
++    const long k = (long)__atomic_add_fetch(&n, 1L, __ATOMIC_RELAXED);
++    if (k <= 64 || (k & (k - 1)) == 0)
++        fprintf(stderr, "[spu-pref] MISMATCH image %d pc 0x%05X $r%u: shadow 0x%08X, register 0x%08X (%ld so far)\n",
++                (int)ctx->image_id, (unsigned)pc, reg, (unsigned)shadow, (unsigned)ctx->gpr[reg]._u32[0], k);
++}
++
+ #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
+ 
+ /* Set by the MFC DMA engine (spu_dma.h) when the cri task (image 22) issues a
+@@ -1021,7 +1032,95 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
      return 0;
  }
  #else
@@ -2883,7 +2994,7 @@ index f922b745..5afa8cc4 100644
  #endif
  
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
-@@ -1085,20 +1173,40 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1085,20 +1184,40 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      static int s_prof = -1;
      if (s_prof < 0) { const char* e = ps3_env_once("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
      struct timespec t0, t1;
@@ -2930,7 +3041,7 @@ index f922b745..5afa8cc4 100644
              }
          }
      }
-@@ -1467,6 +1575,140 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,142 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -2960,7 +3071,9 @@ index f922b745..5afa8cc4 100644
 +static void* sp_thread(void* arg)
 +{
 +    (void)arg;
++#if defined(F360_XSDK)   /* forever360 (hw41): the console's placement; the ppc64 test host has none */
 +    { extern void f360_thread_place(unsigned); f360_thread_place(8u /* F360_HW_SAMPLER */); }
++#endif
 +    for (;;) {
 +        struct timespec ts = { 0, 1000000 };
 +        nanosleep(&ts, NULL);
@@ -3071,7 +3184,7 @@ index f922b745..5afa8cc4 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1721,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1734,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3083,7 +3196,7 @@ index f922b745..5afa8cc4 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +1930,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +1943,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -4879,3 +4992,333 @@ index 3a022815..857aff65 100644
  #endif
      write_be32(zone_addr, (uint32_t)standard_minutes);
      write_be32(dst_addr, (uint32_t)daylight_minutes);
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 4610a361..05c80f38 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -119,8 +119,10 @@ void spu_halt(spu_context* ctx);
+ /* Channel access -- implemented by the runtime (MFC DMA engine, mailboxes,
+  * signal notification, decrementer). See runtime/spu/spu_dma.h. */
+ u128 spu_rdch(spu_context* ctx, uint32_t channel);
++uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel);   /* forever360 (hw41) */
+ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
+ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
++void spu_wrch_u32(spu_context* ctx, uint32_t channel, uint32_t value);   /* forever360 (hw41) */
+ 
+ /* Execution trace (only emitted when the lifter was invoked with --trace). */
+ void spu_trace_init(const char* path);
+@@ -505,6 +507,12 @@ class SPULifter:
+         self.branch_targets: set[int] = set()
+         self.unsupported: dict[str, int] = {}
+         self.trace = trace
++        # forever360 (hw41): preferred-word shadows (_P, _shadow_def); SPU_LIFT_SHADOW=0 lifts without them
++        self.shadow = os.environ.get("SPU_LIFT_SHADOW", "1") != "0"
++        self._sh_valid: set = set()
++        self._sh_used: set = set()
++        self._sh_pre: list = []
++        self._cur_addr = 0
+         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
+         # Lets multiple lifted SPU images link into one binary without collisions
+         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
+@@ -557,25 +565,39 @@ class SPULifter:
+         # each merged chunk entry hands back to the drain when one is pending.
+         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
+         last_insn = None
++        self._sh_valid = set()   # forever360 (hw41): registers whose p<N> holds the preferred word here
++        self._sh_used = set()
+         for insn in insns:
+             if insn.addr < start or insn.addr >= end:
+                 continue
+             if insn.addr in internal or insn.addr in merged_starts:
+                 func.body_lines.append(f"loc_{insn.addr:08X}:")
++                self._sh_valid.clear()   # forever360 (hw41): a join: what the other paths left is unknown
+             if insn.addr in merged_starts:
+                 func.body_lines.append(
+                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
+                     f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
+                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
++            self._sh_pre = []
++            self._cur_addr = insn.addr
+             c = self._translate(insn, func)
++            d = self._shadow_def(insn) if c else None
+             if c:
+                 if self.trace:
+                     func.body_lines.append(f"    spu_trace_pc(ctx, {self._pc(insn.addr)});")
++                for pre in self._sh_pre:
++                    func.body_lines.append(f"    {pre}")
+                 func.body_lines.append(f"    {c}")
++                if d:
++                    func.body_lines.append(f"    {d}")
+                 if self.trace and insn.mnemonic not in _NO_RT_WRITE:
+                     rt_idx = insn.raw & 0x7F
+                     func.body_lines.append(f"    spu_trace_rt(ctx, {rt_idx});")
++            elif self._sh_on():
++                self._sh_valid.clear()
+             last_insn = insn
++        if self._sh_on() and self._sh_used:   # forever360 (hw41): before the first label
++            func.body_lines.insert(0, "uint32_t " + ", ".join(f"p{r}" for r in sorted(self._sh_used)) + ";")
+ 
+         # Fall-through chaining: if the final instruction does NOT unconditionally
+         # end the basic block (i.e. it's a normal op, a call brsl/bisl, or a
+@@ -652,6 +674,132 @@ class SPULifter:
+         return None
+ 
+     # ------------------------------------------------------------------ #
++    # forever360 (hw41): the preferred word (word lane 0, what addresses and branches read) of a register kept in a
++    # C scalar p<N> beside the vector, where the instruction that wrote it is simple to follow (integer arithmetic,
++    # logic, compares, immediates, shifts, moves, local-store loads). On the Xbox 360 the read `ctx->gpr[N]._u32[0]`
++    # was a vector stored to the stack and a word loaded back, a load-hit-store of ~50 cycles at every address and
++    # every conditional branch: the sound engine's FFT loop paid ~6 a pass. A register without a shadow is read from
++    # its slot in the context (spu_pref_ld: a plain load, no store before it unless just written). Shadows hold only
++    # on straight-line code: each label (a join) and each call or stop forgets them. SPU_LIFT_SHADOW=0 lifts as before;
++    # SPU_PREF_CHECK (a compile define) checks every shadow against the register at each use.
++    def _sh_on(self) -> bool:
++        return getattr(self, "shadow", False)
++
++    def _P(self, r) -> str:
++        """The preferred word of register r as a C expression (a use)."""
++        r = int(r)
++        if not self._sh_on():
++            return f"ctx->gpr[{r}]._u32[0]"
++        self._sh_used.add(r)
++        if r in self._sh_valid:
++            self._sh_pre.append(f"SPU_PREF_CHK(ctx, {r}, p{r}, 0x{self._cur_addr:X});")
++        else:
++            self._sh_pre.append(f"p{r} = spu_pref_ld(&ctx->gpr[{r}]);")
++            self._sh_valid.add(r)
++        return f"p{r}"
++
++    _SH_CALLS = {"brsl", "brasl", "bisl", "bisled", "stop", "stopd"}
++    _SH_NO_WRITE = {"mtspr", "fscrwr"}
++
++    def _shadow_def(self, insn: SPUInstruction):
++        """After an instruction: its destination's new shadow (a statement), or the shadow forgotten."""
++        if not self._sh_on():
++            return None
++        mn = insn.mnemonic
++        if mn in self._SH_CALLS:
++            self._sh_valid.clear()
++            return None
++        if mn in _NO_RT_WRITE or mn in self._SH_NO_WRITE:
++            return None
++        ops = _ops(insn.operands)
++        if not ops or not re.match(r"\$r\d+$", ops[0].strip()):
++            self._sh_valid.clear()
++            return None
++        rt = int(_reg(ops[0]))
++        try:
++            e = self._sh_expr(mn, ops, rt)
++        except (IndexError, ValueError):
++            e = None
++        if e is None:
++            self._sh_valid.discard(rt)
++            return None
++        self._sh_used.add(rt)
++        self._sh_valid.add(rt)
++        return f"p{rt} = {e};"
++
++    def _sh_expr(self, mn: str, ops: list, rt: int):
++        """The destination's preferred word from the sources' (the helpers' word-lane semantics, their parameter
++        types included), or None."""
++        P = self._P
++        def I(i): return _imm(ops[i])
++        def S32(x): return f"(uint32_t)(int32_t)({x})"
++        T = "0xFFFFFFFFu : 0u)"
++        if mn in ("rdch", "rchcnt"): return f"p{rt}"   # set by the instruction's code (hw41)
++        if mn == "il":   return S32(I(1))
++        if mn == "ila":  return f"((uint32_t)({I(1)}) & 0x3FFFFu)"
++        if mn == "ilh":  return f"((uint32_t)(uint16_t)({I(1)}) * 0x10001u)"
++        if mn == "ilhu": return f"((uint32_t)(uint16_t)({I(1)}) << 16)"
++        if mn == "iohl": return f"({P(rt)} | (uint32_t)(uint16_t)({I(1)}))"
++        two = {"a": "({a} + {b})", "sf": "({b} - {a})", "and": "({a} & {b})", "or": "({a} | {b})",
++               "xor": "({a} ^ {b})", "nand": "~({a} & {b})", "nor": "~({a} | {b})", "andc": "({a} & ~{b})",
++               "orc": "({a} | ~{b})", "eqv": "~({a} ^ {b})",
++               "ceq": "(({a} == {b}) ? " + T, "cgt": "(((int32_t){a} > (int32_t){b}) ? " + T,
++               "clgt": "(({a} > {b}) ? " + T,
++               "shl": "((({b} & 0x3Fu) > 31u) ? 0u : ({a} << ({b} & 0x3Fu)))",
++               "rotm": "((((0u - {b}) & 0x3Fu) > 31u) ? 0u : ({a} >> ((0u - {b}) & 0x3Fu)))",
++               "rotma": "((((0u - {b}) & 0x3Fu) > 31u) ? (uint32_t)((int32_t){a} >> 31) : "
++                        "(uint32_t)((int32_t){a} >> ((0u - {b}) & 0x3Fu)))"}
++        # hw41: the multiplies (index scaling), carry and borrow, as the reference helpers (spu_helpers.h *_ref) take
++        # each word's low halfword (mpyh the high one of a)
++        two.update({
++            "mpy": "(uint32_t)((int32_t)(int16_t)({a} & 0xFFFFu) * (int32_t)(int16_t)({b} & 0xFFFFu))",
++            "mpyu": "(({a} & 0xFFFFu) * ({b} & 0xFFFFu))",
++            "mpyh": "((uint32_t)((int32_t)(int16_t)({a} >> 16) * (int32_t)(int16_t)({b} & 0xFFFFu)) << 16)",
++            "cg": "((({a} + {b}) < {a}) ? 1u : 0u)",
++            "bg": "(({b} >= {a}) ? 1u : 0u)"})
++        if mn in two:
++            return two[mn].format(a=P(_reg(ops[1])), b=P(_reg(ops[2])))
++        if mn == "mpyi":
++            return f"(uint32_t)((int32_t)(int16_t)({P(_reg(ops[1]))} & 0xFFFFu) * (int32_t)(int16_t)({I(2)}))"
++        if mn == "mpyui":
++            return f"(({P(_reg(ops[1]))} & 0xFFFFu) * (uint32_t)(uint16_t)({I(2)}))"
++        if mn == "mpya":
++            a, b, c = P(_reg(ops[1])), P(_reg(ops[2])), P(_reg(ops[3]))
++            return f"((uint32_t)((int32_t)(int16_t)({a} & 0xFFFFu) * (int32_t)(int16_t)({b} & 0xFFFFu)) + {c})"
++        if mn == "clz":
++            return f"(uint32_t)spu_clz32({P(_reg(ops[1]))})"
++        if mn == "xshw":
++            return f"(uint32_t)(int32_t)(int16_t)({P(_reg(ops[1]))} & 0xFFFFu)"
++        imm = {"ai": "({a} + {k})", "sfi": "({k} - {a})", "andi": "({a} & {k})", "ori": "({a} | {k})",
++               "xori": "({a} ^ {k})", "ceqi": "(({a} == {k}) ? " + T,
++               "cgti": "(((int32_t){a} > (int32_t){k}) ? " + T, "clgti": "(({a} > {k}) ? " + T}
++        if mn in imm:
++            return imm[mn].format(a=P(_reg(ops[1])), k=S32(I(2)))
++        if mn in ("shli", "rotmi", "rotmai", "shlqbyi", "rotqbyi", "shlqbii", "rotqbii"):
++            tok = ops[2].strip()
++            tok = tok[2:] if tok.startswith("$r") else _imm(tok)
++            if mn in ("shlqbyi", "rotqbyi", "shlqbii", "rotqbii"):
++                return P(_reg(ops[1])) if int(tok, 0) == 0 else None   # a move
++            a = P(_reg(ops[1]))
++            if mn == "shli":
++                return f"(((({tok}) & 0x3F) > 31) ? 0u : ({a} << (({tok}) & 0x3F)))"
++            if mn == "rotmi":
++                return f"((((0 - ({tok})) & 0x3F) > 31) ? 0u : ({a} >> ((0 - ({tok})) & 0x3F)))"
++            return (f"((((0 - ({tok})) & 0x3F) > 31) ? (uint32_t)((int32_t){a} >> 31) : "
++                    f"(uint32_t)((int32_t){a} >> ((0 - ({tok})) & 0x3F)))")
++        if mn == "selb":
++            a, b, c = P(_reg(ops[1])), P(_reg(ops[2])), P(_reg(ops[3]))
++            return f"(({a} & ~{c}) | ({b} & {c}))"
++        if mn == "lqd":
++            disp, base = _disp_base(ops[1])
++            return None if disp is None else f"spu_ls_pref32(ctx, {P(base)} + {disp})"
++        if mn == "lqx":
++            return f"spu_ls_pref32(ctx, {P(_reg(ops[1]))} + {P(_reg(ops[2]))})"
++        if mn in ("lqa", "lqr"):
++            a = self._pc(int(_imm(ops[1]), 0)) if mn == "lqr" and self.reloc else _imm(ops[1])
++            return f"spu_ls_pref32(ctx, {a})"
++        return None
++
+     def _translate(self, insn: SPUInstruction, func: LiftedFunction) -> str:
+         mn = insn.mnemonic
+         ops = _ops(insn.operands)
+@@ -714,7 +862,7 @@ class SPULifter:
+         # SPU at the faulty data; emitting a no-op here let bad data sail
+         # into silent million-iteration wedges. Honor the halt with a log.
+         if mn in ("hgti", "hlgti", "heqi", "hgt", "hlgt", "heq"):
+-            pw = lambda i: f"{g(i)}._u32[0]"
++            pw = lambda i: self._P(i)   # forever360 (hw41)
+             if mn == "heqi":
+                 cond = f"(int32_t){pw(ra())} == (int32_t)({_imm(ops[2])})"
+             elif mn == "hgti":
+@@ -873,11 +1021,11 @@ class SPULifter:
+         if mn == "lqd":
+             disp, base = _disp_base(ops[1])
+             if disp is not None:
+-                return f"{g(rt())} = spu_ls_read128(ctx, {g(base)}._u32[0] + {disp});"
++                return f"{g(rt())} = spu_ls_read128(ctx, {self._P(base)} + {disp});"
+         if mn == "stqd":
+             disp, base = _disp_base(ops[1])
+             if disp is not None:
+-                return f"spu_ls_write128(ctx, {g(base)}._u32[0] + {disp}, {g(rt())});"
++                return f"spu_ls_write128(ctx, {self._P(base)} + {disp}, {g(rt())});"
+         if mn in ("lqa", "lqr"):
+             # lqr's address is pc-relative (the disassembler gives it absolute): under --reloc it moves with the code
+             a = self._pc(int(_imm(ops[1]), 0)) if mn == "lqr" and self.reloc else _imm(ops[1])
+@@ -886,20 +1034,40 @@ class SPULifter:
+             a = self._pc(int(_imm(ops[1]), 0)) if mn == "stqr" and self.reloc else _imm(ops[1])
+             return f"spu_ls_write128(ctx, {a}, {g(rt())});"
+         if mn == "lqx":
+-            return f"{g(rt())} = spu_ls_read128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0]);"
++            return f"{g(rt())} = spu_ls_read128(ctx, {self._P(ra())} + {self._P(rb())});"
+         if mn == "stqx":
+-            return f"spu_ls_write128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0], {g(rt())});"
++            return f"spu_ls_write128(ctx, {self._P(ra())} + {self._P(rb())}, {g(rt())});"
+ 
+         # ---- channel ops ----
+         if mn == "rdch":
++            if self._sh_on():   # forever360 (hw41): the value as a scalar, its shadow (spu_rdch returned it by value)
++                r = int(rt())
++                self._sh_used.add(r)
++                return f"p{r} = spu_rdch_u32(ctx, {_chan(ops[1])}); {g(r)} = spu_pref_u32(p{r});"
+             return f"{g(rt())} = spu_rdch(ctx, {_chan(ops[1])});"
+         if mn == "rchcnt":
+             # CBEA: the count lands in the PREFERRED word, remaining slots ZERO
+             # (splatting it is the spu_link bug class; RPCS3 = v128::from32r).
++            if self._sh_on():   # forever360 (hw41): its shadow too
++                r = int(rt())
++                self._sh_used.add(r)
++                return f"p{r} = spu_rchcnt(ctx, {_chan(ops[1])}); {g(r)} = spu_pref_u32(p{r});"
+             return f"{g(rt())} = spu_pref_u32(spu_rchcnt(ctx, {_chan(ops[1])}));"
+         if mn == "wrch":
+             # operands: channel, $rt
+-            return f"spu_wrch(ctx, {_chan(ops[0])}, {g(_reg(ops[1]))});"
++            ch, r = _chan(ops[0]), _reg(ops[1])
++            if self._sh_on():
++                # forever360 (hw41): the preferred word as a scalar (spu_wrch took the register by value, through the
++                # stack); the DMA parameter channels, which spu_wrch only latches in the context, stored here without
++                # a call (each DMA writes five or six of them).
++                latch = {"MFC_LSA": "mfc_lsa", "MFC_EAH": "mfc_eah", "MFC_EAL": "mfc_eal", "MFC_Size": "mfc_size",
++                         "MFC_WrTagMask": "mfc_tag_mask"}
++                if ch in latch:
++                    return f"ctx->{latch[ch]} = {self._P(r)};"
++                if ch == "MFC_TagID":
++                    return f"ctx->mfc_tag = {self._P(r)} & 0x1Fu;"
++                return f"spu_wrch_u32(ctx, {ch}, {self._P(r)});"
++            return f"spu_wrch(ctx, {ch}, {g(r)});"
+ 
+         # ---- branches ----
+         if mn in ("br", "bra"):
+@@ -987,11 +1155,13 @@ class SPULifter:
+                 # A return through a NON-r0 link (compute_link_returns) must
+                 # publish THAT register as the return PC: SPU_RET publishes r0,
+                 # and spu_drain_call restarts dispatch when pc != return_pc.
++                if self._sh_on():   # forever360 (hw41): the link's shadow
++                    return f"{_ied}SPU_RET_V(ctx, {self._P(tgt_reg)});"
+                 if tgt_reg != "0":
+                     return f"{_ied}SPU_RET_REG(ctx, {tgt_reg});"
+                 return f"{_ied}SPU_RET(ctx);"
+             # Computed indirect tail: set pc + trampoline to the dispatcher, unwind.
+-            return (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
++            return (f"{_ied}ctx->pc = {self._P(tgt_reg)}; "
+                     f"g_spu_trampoline_fn = spu_indirect_branch; return;")
+         # iret: interrupt return -> branch to the saved interrupt PC (SRR0).
+         if mn == "iret":
+@@ -1011,7 +1181,7 @@ class SPULifter:
+             # here and its `bi $r0` returns via host return.
+             # read the target BEFORE writing the link: rt may be the same register as ra
+             rs, rr = ("const int32_t _rd = ctx->reloc_delta; ", " ctx->reloc_delta = _rd;") if self.reloc else ("", "")
+-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
++            return (f"{{ uint32_t _tg = {self._P(tgt_reg)}; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
+                     f"int32_t _si = (int32_t)ctx->image_id; {rs}"
+                     f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
+                     f"spu_indirect_branch(ctx); spu_drain_call(ctx, {self._pc(addr + 4)}); "
+@@ -1021,7 +1191,7 @@ class SPULifter:
+             link_rt = insn.raw & 0x7F            # rt = link
+             tgt_reg = (insn.raw >> 7) & 0x7F     # ra = target (the disassembler's last operand is rb, not the target)
+             # read the target before writing the link: rt may alias ra
+-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
++            return (f"{{ uint32_t _tg = {self._P(tgt_reg)}; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
+                     f"if ((ctx->event_status & ctx->event_mask) != 0) {{ "
+                     f"{_ied}ctx->pc = _tg; "
+                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }} }}")
+@@ -1036,10 +1206,12 @@ class SPULifter:
+             # land on an unregistered mid-function PC.
+             if (tgt_reg == "0" and addr not in self.bi_r0_jump) \
+                     or addr in self.link_return:
++                if self._sh_on():   # forever360 (hw41)
++                    return f"if ({cond}) {{ {_ied}SPU_RET_V(ctx, {self._P(tgt_reg)}); }}"
+                 if tgt_reg != "0":
+                     return f"if ({cond}) {{ {_ied}SPU_RET_REG(ctx, {tgt_reg}); }}"
+                 return f"if ({cond}) {{ {_ied}SPU_RET(ctx); }}"
+-            return (f"if ({cond}) {{ {_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
++            return (f"if ({cond}) {{ {_ied}ctx->pc = {self._P(tgt_reg)}; "
+                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }}")
+ 
+         # hint-for-branch: pure performance hint, safe to drop
+@@ -1057,8 +1229,12 @@ class SPULifter:
+     # ------------------------------------------------------------------ #
+     def _cond(self, mn: str, reg: str) -> str:
+         """Condition expression on preferred slot for conditional branches."""
+-        word = f"ctx->gpr[{reg}]._u32[0]"
+-        half = f"ctx->gpr[{reg}]._u16[0]"   # preferred halfword = BE bytes 2-3 = LOW half of native _u32[0]
++        if self._sh_on():   # forever360 (hw41): the shadow; the preferred halfword is its low half on any host
++            word = self._P(reg)
++            half = f"(uint16_t){word}"
++        else:
++            word = f"ctx->gpr[{reg}]._u32[0]"
++            half = f"ctx->gpr[{reg}]._u16[0]"   # preferred halfword = BE bytes 2-3 = LOW half of native _u32[0]
+         table = {
+             "brz": f"{word} == 0",      "brnz": f"{word} != 0",
+             "brhz": f"{half} == 0",     "brhnz": f"{half} != 0",

@@ -258,10 +258,16 @@ target_link_libraries(${PROJECT_NAME} PRIVATE forever360_lifted)
 #                          the game with them; only the SPU sources rebuild. tools\build_pc.cmd approx turns it on,
 #                          the plain build off.
 option(F360_PC_APPROX_FLOAT "lifted SPU code with the console's approximate floats (a test)" OFF)
+#   F360_PC_PREF_CHECK (hw41) -- each preferred-word shadow (tools/spu_lifter.py) checked against its register where
+#                          the lifted code uses it ([spu-pref] MISMATCH lines); tools\build_pc.cmd prefcheck.
+option(F360_PC_PREF_CHECK "check the lifted SPU code's preferred-word shadows (a test)" OFF)
 if(SPU_SOURCES)
     set(_spu_defs SPU_USE_DISPATCH_MT)
     if(F360_PC_APPROX_FLOAT)
         list(APPEND _spu_defs SPU_PC_APPROX_FLOAT)
+    endif()
+    if(F360_PC_PREF_CHECK)
+        list(APPEND _spu_defs SPU_PREF_CHECK)
     endif()
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"

@@ -488,6 +488,21 @@ static double mb_pingpong(uint32_t hw_lead, uint32_t hw_other)
     return a.ns;
 }
 
+/* forever360 (hw41): random loads and stores over 8 MB of a thread's own stack (the job workers keep their SPU contexts,
+ * a 256 KB local store each, there): which page size the kernel gives stacks. */
+static double s_mb_stack[2];
+static void* mb_stack_thread(void* arg)
+{
+    (void)arg;
+    uint8_t buf[(8u << 20) + 128u];
+    uint8_t* p = (uint8_t*)(((uintptr_t)buf + 127u) & ~(uintptr_t)127u);
+    memset(p, 1, 8u << 20);
+    s_mb_stack[0] = mb_scatter(p, 8u << 20, 1u << 16, 0);
+    s_mb_stack[1] = mb_scatter(p, 8u << 20, 1u << 16, 3);
+    __asm__ volatile("" : : "r"(p) : "memory");
+    return NULL;
+}
+
 void f360_microbench(void)
 {
     enum { N = 1u << 16 };
@@ -564,6 +579,33 @@ void f360_microbench(void)
     const double pp_core = mb_pingpong(2u, 3u), pp_cross = mb_pingpong(2u, 4u), pp_cross0 = mb_pingpong(2u, 0u);
     xsdk_log_write("[bench] a word handed to another thread and back, ns: hardware threads 2-3 (one core) %.1f, 2-4 %.1f, "
                    "2-0 %.1f", pp_core, pp_cross, pp_cross0);
+    /* hw41: a thread's stack (9 MB asked for), and 8 MB of virtual memory asked for in 64 KB pages (MEM_LARGE_PAGES):
+     * whether the kernel gives either, and what random accesses cost there, against the heap's and physical memory's
+     * lines above (4 KB pages: a load ~300 ns, a store ~130; 64 KB pages ~190 and ~30). */
+    {
+        s_mb_stack[0] = s_mb_stack[1] = -1.0;
+        pthread_attr_t at;
+        pthread_t th;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 9u << 20);
+        const int rc = pthread_create(&th, &at, mb_stack_thread, NULL);
+        pthread_attr_destroy(&at);
+        if (!rc) pthread_join(th, NULL);
+        void* base = NULL;
+        uint32_t size = 8u << 20;
+        const NTSTATUS st = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                                                    PAGE_READWRITE, 0);
+        double lp[2] = { -1.0, -1.0 };
+        if (NT_SUCCESS(st) && base) {
+            lp[0] = mb_scatter((uint8_t*)base, 8u << 20, 1u << 16, 0);
+            lp[1] = mb_scatter((uint8_t*)base, 8u << 20, 1u << 16, 3);
+            uint32_t z = 0;
+            (void)NtFreeVirtualMemory(&base, &z, MEM_RELEASE, 0);
+        }
+        xsdk_log_write("[bench] random lines in 8 MB, ns (a load used at once / a store): a thread's stack (create %d) "
+                       "%.1f / %.1f; virtual memory asked for in 64 KB pages (status 0x%08X, at %p) %.1f / %.1f", rc,
+                       s_mb_stack[0], s_mb_stack[1], (unsigned)st, base, lp[0], lp[1]);
+    }
 }
 
 /* ---- CPU faults ---------------------------------------------------------------------------------------------- */

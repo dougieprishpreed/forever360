@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..7e128747 100644
+index b09220e2..0b589089 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4324 @@
+@@ -1,3774 +1,4366 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6612,6 +6612,44 @@ index b09220e2..7e128747 100644
 +static u32 s_jca_bins[JC_ASYNC_BINS];
 +static int s_jca_nbins = -1;
 +
++/* forever360 (hw41): how long the walking thread (the game's main thread under SPURS_JC_SYNC) waits on the workers, at
++ * a SYNC for the jobs sent off and at a list's end, and how long after the last of them finished it was running again
++ * (the wake), told every 10 s: hw40's main thread spent ~65% of its time inside cellSpursRunJobChain, ~13% of it
++ * running jobs itself. */
++static volatile double s_jw_done[2];
++static double s_jw_t[2], s_jw_wake[2], s_jw_last;
++static unsigned s_jw_n[2];
++static double jc_now(void)
++{
++#ifdef _WIN32
++    LARGE_INTEGER f, c;
++    QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&c);
++    return (double)c.QuadPart / (double)f.QuadPart;
++#else
++    struct timespec t;
++    timespec_get(&t, TIME_UTC);
++    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
++#endif
++}
++static void jc_wait_note(int kind, double t0)
++{
++    const double now = jc_now();
++    s_jw_t[kind] += now - t0;
++    s_jw_n[kind]++;
++    const double d = s_jw_done[kind];
++    if (d >= t0 && d <= now) s_jw_wake[kind] += now - d;
++    if (now - s_jw_last >= 10.0) {
++        if (s_jw_last > 0.0)
++            fprintf(stderr, "[jobprof] the chain's walker waited: at a SYNC for the jobs sent off %u times, %.2f s "
++                    "(woken %.1f ms after the last finished, in all); at a list's end %u times, %.2f s (woken %.1f ms "
++                    "after)\n", s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1], s_jw_t[1], s_jw_wake[1] * 1e3);
++        s_jw_t[0] = s_jw_t[1] = s_jw_wake[0] = s_jw_wake[1] = 0.0;
++        s_jw_n[0] = s_jw_n[1] = 0;
++        s_jw_last = now;
++    }
++}
++
 +static DWORD WINAPI jc_pool_worker(LPVOID p)
 +{
 +    const unsigned id = (unsigned)(uintptr_t)p;
@@ -6631,7 +6669,7 @@ index b09220e2..7e128747 100644
 +            ReleaseSRWLockExclusive(&s_jcp.lock);
 +            jc_run_one_job(ea, (int)idx, stride);
 +            AcquireSRWLockExclusive(&s_jcp.lock);
-+            if (++s_jcp.finished == s_jcp.count) WakeAllConditionVariable(&s_jcp.done);
++            if (++s_jcp.finished == s_jcp.count) { s_jw_done[1] = jc_now(); WakeAllConditionVariable(&s_jcp.done); }
 +            continue;
 +        }
 +        const u32 slot = s_jcp.a_head++ % JC_ASYNC_MAX;
@@ -6639,7 +6677,7 @@ index b09220e2..7e128747 100644
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
 +        jc_run_one_job(ea, (int)idx, stride);
 +        AcquireSRWLockExclusive(&s_jcp.lock);
-+        if (--s_jcp.a_out == 0) WakeAllConditionVariable(&s_jcp.adone);
++        if (--s_jcp.a_out == 0) { s_jw_done[0] = jc_now(); WakeAllConditionVariable(&s_jcp.adone); }   /* hw41 */
 +    }
 +    return 0;
 +}
@@ -6711,6 +6749,7 @@ index b09220e2..7e128747 100644
 +    if (s_jca_nbins <= 0) return;
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    int slices = 0;
++    const double t0 = s_jcp.a_out ? jc_now() : 0.0;   /* hw41 */
 +    while (s_jcp.a_out) {
 +        if (!SleepConditionVariableSRW(&s_jcp.adone, &s_jcp.lock, 1000, 0) && ++slices == 3) {
 +            static int said;
@@ -6718,6 +6757,7 @@ index b09220e2..7e128747 100644
 +        }
 +    }
 +    ReleaseSRWLockExclusive(&s_jcp.lock);
++    if (t0 > 0.0) jc_wait_note(0, t0);
 +}
 +
 +/* hw26: the heartbeat's check (console and test host): a walk 3 s on one command, told once a stall. */
@@ -6775,8 +6815,9 @@ index b09220e2..7e128747 100644
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
 +        jc_run_one_job(arr + k * stride, (int)(first_idx + k), stride);
 +        AcquireSRWLockExclusive(&s_jcp.lock);
-+        if (++s_jcp.finished == s_jcp.count) WakeAllConditionVariable(&s_jcp.done);
++        if (++s_jcp.finished == s_jcp.count) { s_jw_done[1] = jc_now(); WakeAllConditionVariable(&s_jcp.done); }
 +    }
++    const double lt0 = s_jcp.finished < s_jcp.count ? jc_now() : 0.0;   /* hw41 */
 +    { int slices = 0;   /* hw26: in 1 s slices, the state told once past 3 s */
 +      while (s_jcp.finished < s_jcp.count)
 +          if (!SleepConditionVariableSRW(&s_jcp.done, &s_jcp.lock, 1000, 0) && ++slices == 3) {
@@ -6786,6 +6827,7 @@ index b09220e2..7e128747 100644
 +    s_jcp.count = 0; s_jcp.next = 0; s_jcp.finished = 0;
 +    ReleaseSRWLockExclusive(&s_jcp.lock);
 +    _InterlockedExchange(&s_jcp_busy, 0);
++    if (lt0 > 0.0) jc_wait_note(1, lt0);
 +}
 +
 +/* Walk one chain's command stream. Bounded: a malformed or self-looping stream
