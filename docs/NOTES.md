@@ -2,6 +2,42 @@
 
 Newest first.
 
+## 2026-11-29: hw47 staged (checks for the next big changes; replaces unrun hw46)
+
+The user asked for checks on three things before any big change: how many draws repeat (for translating each draw once and keeping it on the GPU), write tracking by inaccessible pages, and the passes past eDRAM. hw46 was not run; hw47 carries its changes.
+
+**Built (hw47):**
+
+- **The draw census** (rsx_draw_engine.c cen_draw). Every 16th frame with draws, each native draw's vertex streams and indices are hashed: where they lie, what they hold, and the draw's state. Each draw is looked up in the census of the frame sampled before. Draws of 6 vertices or fewer are counted by fragment program and target, which names the screen effects' programs (and the HUD's quads).
+  - PC tutorial, consecutive drawn frames (F360_CENSUS=2): 807-834 draws a frame, all native. 90-95% draw the same bytes from the same ranges as the frame before, and 84-93% have the same state too. ~7.0 of 7.1 MB of vertex and index bytes a frame are unchanged.
+  - 16 flips apart: 98-100% from the same ranges, 95-98% the same bytes.
+  - The PC draws every other flip (each game frame presented twice), so a sampled frame with no draws passes the sample on.
+- **Write tracking by inaccessible pages, checking only** (rehost_xsdk.c, rsx_draw_engine.c). On the console, read-only pages fail the self-test and PAGE_NOACCESS passes, so tracking now takes PAGE_NOACCESS. It covers RSX local memory only (0x20000000-0x2DA00000): the PS3's Cell reads local memory slowly, so the game hardly reads it, and no kernel call takes a buffer from it.
+  - A texture's pages are protected after its bytes are read and uploaded.
+  - The engine's own reads of protected pages "peek": the pages are made accessible and protected again, not marked written. So a check doesn't end the tracking it checks, and a neighbour's read doesn't end a texture's.
+  - The fault handler passes reads through as well as writes (rsx_wt_fault_rw).
+  - Every check still hashes, and the line counts what trusting the tracker would have skipped and any change it missed. The kept index runs and the streams read in place stay off: their reads come after the protect.
+  - PC with F360_WT_NOACCESS=1: 98% of texture checks would have been skipped; 0 of ~16,000-18,000 verified checks a 600 flips found a change; 0 faults; ~32,000 protect calls a 600 flips.
+  - Expected console cost of checking: two protect calls (~5 us each) a would-skip check, ~2-3 ms a frame. F360_WT_TRUST=1 would skip instead (not on the console yet).
+- **The passes past eDRAM** (tools/xsdk/patches-v4x/0002, rsx_vulkan_backend.c vk_band_ab). hw45's log already says vulkan4xenon draws ~2.1 passes a present past eDRAM, in bands. These are the 1280x720 passes into two colour targets with depth: 2,160 tiles against eDRAM's 2,048. Each band runs all the pass's draws again.
+  - On every other present, those framebuffers are made in three bands instead of two (v4x_force_bands_now, set while vkCreateFramebuffer runs). They are kept under a key of their own and timed apart in the pass trace ("3 bands").
+  - The third band's cost is one more run of the pass's draws and resolves: about what fitting eDRAM would save.
+  - F360_BAND_AB=0: off. GPU only; the frame is limited by the walk, so it shouldn't change the frame rate.
+- **The screen effects:** hw45's trace has single-draw 1280x720 passes at 2-3.5 ms of GPU each, a 640x360 and 320x180 chain, and a depth-to-colour copy: ~7-8 ms of ~35 ms of GPU a frame. The census's short-draw list names their fragment programs; the PC tutorial's: adf19b35 (1280x720, ~22 a frame: the HUD?), 9f69a351 (6), e61f6aa1 (3), 6937ecdb (640x360 and 320x180), 27e58207, 911dc843 (640x360), 5967cfd6, 578ae7d7, 68de36e2, 4e96905a (1280x720, one each).
+
+**Checked:** PC pc47c (census every 2 frames) and pc47d (F360_WT_NOACCESS=1), hidden and muted, logs only. hw46's flip-clocked captures had shown only fade-timing noise, so no capture A/B this round.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 8ee254296542fa470ce2196f63c9a9cf40f3c456 (8,380,416 bytes). Patches 0006 and 0007 regenerated, 84 of 84 files. The new vulkan4xenon patch is tools/xsdk/patches-v4x/0002.
+
+**Test:** the opening movie, the menus, level 1 for 2-3 minutes in the default look, then the same level a while in Classic mode (if it's reachable) for the effects' share.
+
+**Read first in hw47's log:**
+
+- "[wt] self-test: ... inaccessible pages passed" and "write tracking by inaccessible pages": would-skip %, changes missed (must be 0), faults, protect time
+- "draw census": the level's repeats
+- "draws of 6 vertices or fewer": the effect programs; and the pass trace's "3 bands" entries against the two-band ones
+- "plain runs one after another" and "fragment programs by their slots" (hw46's changes, first time on the console)
+
 ## 2026-11-29: hw45 on the console; hw46 staged
 
 Logs in work/hw45/console (the opening movie, menus, level 1 to ~260 s). f360.prev.log on the USB is hw44's.

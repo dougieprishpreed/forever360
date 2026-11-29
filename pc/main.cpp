@@ -365,27 +365,42 @@ static void arm_text_trap(void) {}
  * read-only and back, and their write faults handed to it. Registered first in the chain when the engine first tracks
  * a texture, so before vm_commit_veh, which would make such a page writable again behind its back. */
 extern "C" int rsx_wt_fault(uint32_t ea);
+extern "C" int rsx_wt_fault_rw(uint32_t ea, int write);
 extern "C" void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);
+/* forever360 (hw47): F360_WT_NOACCESS=1 tracks as the console does (its read-only pages never fault): inaccessible
+ * pages over RSX local memory, reads faulting as well as writes */
+static int wt_noaccess(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("F360_WT_NOACCESS"); v = e && *e == '1'; }
+    return v;
+}
+extern "C" int f360_wt_noaccess(void) { return wt_noaccess(); }
 #ifdef _WIN32
 static LONG WINAPI wt_veh(EXCEPTION_POINTERS* ep)
 {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !vm_base ||
-        ep->ExceptionRecord->NumberParameters < 2 || ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        ep->ExceptionRecord->NumberParameters < 2 ||
+        (ep->ExceptionRecord->ExceptionInformation[0] != 1 &&
+         !(wt_noaccess() && ep->ExceptionRecord->ExceptionInformation[0] == 0)))
         return EXCEPTION_CONTINUE_SEARCH;
     const uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1], base = (uintptr_t)vm_base;
     if (fault < base || fault - base >= 0x100000000ull) return EXCEPTION_CONTINUE_SEARCH;
-    return rsx_wt_fault((uint32_t)(fault - base)) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    return rsx_wt_fault_rw((uint32_t)(fault - base), ep->ExceptionRecord->ExceptionInformation[0] == 1)
+               ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 extern "C" int f360_wt_init(uint32_t* lo, uint32_t* hi)
 {
     *lo = 0x00010000u;   /* the whole guest space */
     *hi = 0xFFFF0000u;
+    if (wt_noaccess()) { *lo = 0xC0000000u; *hi = 0xCDA00000u; }   /* hw47: RSX local memory, as the console's window */
     return AddVectoredExceptionHandler(1, wt_veh) ? 0 : -1;
 }
 extern "C" int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 {
     DWORD old;
-    return VirtualProtect(vm_base + ea, bytes, readonly ? PAGE_READONLY : PAGE_READWRITE, &old) ? 0 : -1;
+    return VirtualProtect(vm_base + ea, bytes, readonly ? (wt_noaccess() ? PAGE_NOACCESS : PAGE_READONLY) : PAGE_READWRITE,
+                          &old) ? 0 : -1;
 }
 #else
 extern "C" int f360_wt_init(uint32_t*, uint32_t*) { return -1; }

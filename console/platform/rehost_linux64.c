@@ -37,6 +37,7 @@ void rh_code_flush(void* p, size_t bytes) { __builtin___clear_cache((char*)p, (c
 /* forever360 (hw42): no write tracking on the test host (it runs no draw engine) */
 int f360_wt_init(uint32_t* lo, uint32_t* hi) { (void)lo; (void)hi; return -1; }
 int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly) { (void)ea; (void)bytes; (void)readonly; return -1; }
+int f360_wt_noaccess(void) { return 0; }
 
 static uint32_t rd(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void wr(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }

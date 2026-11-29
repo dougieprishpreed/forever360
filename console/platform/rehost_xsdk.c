@@ -187,11 +187,17 @@ void rh_report_ranges(void)
 /* vm_commit (vm.h): commit pages in a reserved range; recommitting is harmless. */
 /* hw42: the draw engine's write tracking (rsx_draw_engine.c): pages made read-only and back; its fault comes to
  * rh_fault_handler. */
+/* hw47: s_wt_na, write tracking by inaccessible pages (f360_wt_init): "read-only" is PAGE_NOACCESS, and the fault handler
+ * takes reads of a tracked page as well as writes */
+static volatile int s_wt_na;
+int f360_wt_noaccess(void) { return s_wt_na; }
 int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 {
     void* base = (void*)(uintptr_t)ea;
     uint32_t size = bytes, old = 0;
-    const NTSTATUS st = NtProtectVirtualMemory(&base, &size, readonly ? PAGE_READONLY : PAGE_READWRITE, &old, 0);
+    const NTSTATUS st = NtProtectVirtualMemory(&base, &size,
+                                               readonly ? (s_wt_na ? PAGE_NOACCESS : PAGE_READONLY) : PAGE_READWRITE,
+                                               &old, 0);
     return NT_SUCCESS(st) ? 0 : -1;
 }
 /* hw43: the whole console path checked once before the draw engine relies on it (hw42 had it run first on the game's
@@ -303,7 +309,19 @@ int f360_wt_init(uint32_t* lo, uint32_t* hi)
     /* hw45: hw44's console read every read-only page back as 0x1002 and took every write without a fault, in each
      * variant above: a page with no access at all is the one left to try (a fault on any access would track writes
      * at the cost of also catching reads) */
-    (void)wt_variant("a page made inaccessible (PAGE_NOACCESS)", WTV_TOUCHED | WTV_NOACCESS);
+    const int na = wt_variant("a page made inaccessible (PAGE_NOACCESS)", WTV_TOUCHED | WTV_NOACCESS);
+    /* hw47: hw45's console passed the inaccessible page alone (a fault in 36 us), so tracking takes it when read-only
+     * fails: RSX local memory only (textures, vertex arrays, programs; the PS3's Cell reads it very slowly, so the game
+     * hardly reads it, and no kernel call takes a buffer from it), each read before it is protected (rsx_draw_engine.c) */
+    if (!ok && na) {
+        s_wt_na = 1;
+        xsdk_log_write("[wt] self-test: read-only pages FAILED, inaccessible pages passed -> write tracking on, by "
+                       "inaccessible pages, over RSX local memory 0x%08X-0x%08X", (unsigned)RSX_LOCAL,
+                       (unsigned)(RSX_LOCAL + 0x0DA00000u));
+        *lo = RSX_LOCAL;
+        *hi = RSX_LOCAL + 0x0DA00000u;   /* k_rsx_spans' end */
+        return 0;
+    }
     xsdk_log_write("[wt] self-test %s -> write tracking %s", ok ? "passed" : "FAILED", ok ? "on" : "off");
     if (!ok) return -1;
     *lo = 0x10000000u;   /* the game's heap, the RSX spans */
@@ -959,8 +977,8 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
     const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
     /* hw42: a write to a page the draw engine's write tracking protected (rsx_draw_engine.c rsx_wt_fault): writable
      * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
-    if (code == 0xC0000005u && nparams > 1 && (p0 || (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes))) {
-        extern int rsx_wt_fault(uint32_t ea);
+    if (code == 0xC0000005u && nparams > 1 && (p0 || s_wt_na || (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes))) {
+        extern int rsx_wt_fault_rw(uint32_t ea, int write);   /* hw47: reads too, for inaccessible pages */
         /* hw43: f360_wt_init's self-test (hw45: a read too, for an inaccessible page) */
         if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {
             /* hw44: the variant's whole region made writable and the store run again; a store faulting a fourth time
@@ -971,7 +989,7 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
             *(volatile uint32_t*)(uintptr_t)(ctx + 0x08) = rd32(ctx + 0x08) + 4u;
             return RH_CONTINUE_EXECUTION;
         }
-        if (p0 && rsx_wt_fault(p1)) return RH_CONTINUE_EXECUTION;
+        if ((p0 || s_wt_na) && rsx_wt_fault_rw(p1, p0 != 0)) return RH_CONTINUE_EXECUTION;
     }
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
     /* hw09 (2026-11-20): the handler is the whole title's, and it ended the title for any exception at all, on any
