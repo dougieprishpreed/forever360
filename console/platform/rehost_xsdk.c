@@ -530,8 +530,12 @@ void f360_microbench(void)
         t0 = mb_tb(); memset(heap + (4u << 20), (int)(acc & 0x7Fu), 4u << 20); t1 = mb_tb();
         set4 = (double)(4u << 20) / (mb_ns(t1 - t0, 1u) / 1e9) / 1048576.0;
 #if defined(__PPC__) || defined(__powerpc__)
-        t0 = mb_tb();   /* each line made zero in the cache, then written: no read of the line from memory first */
-        for (uint8_t* q = heap; q < heap + (4u << 20); q += 128) {
+        /* each line made zero in the cache, then written: no read of the line from memory first. hw40b: from the first
+         * whole 128-byte line of the block: dcbzl zeroes the line an address falls in, and hw40 started at malloc's
+         * pointer, whose line holds the block's header (its free() faulted on the console). */
+        uint8_t* const z0 = (uint8_t*)(((uintptr_t)heap + 127u) & ~(uintptr_t)127u);
+        t0 = mb_tb();
+        for (uint8_t* q = z0; q + 128 <= z0 + (4u << 20) - 128; q += 128) {
             __asm__ volatile("dcbzl 0,%0" :: "r"(q) : "memory");
             for (int k = 0; k < 32; k++) ((uint32_t*)q)[k] = (uint32_t)k;
         }

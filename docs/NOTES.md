@@ -2,6 +2,22 @@
 
 Newest first.
 
+## 2026-11-28: hw40 back to the dashboard at once; hw40b
+
+hw40 (790b7ded). work/hw40 (hashes checked, the log and watch file deleted from the USB). The first [bench] line, then
+a fault on hardware thread 0: a write to 0x0000000C in newlib's _free_r, from f360_microbench's free(heap)
+(rehost_xsdk.c). hw40's dcbzl fill started at malloc's pointer: dcbzl zeroes the whole 128-byte line an address falls
+in, and the line holding the block's first bytes also holds its header, so free() read a zeroed size. The PC build
+has no f360_microbench, so only the console ran it.
+
+**Fixed for hw40b:** the fill starts at the block's first whole 128-byte line (and stops a line short of 4 MB).
+Everything else as hw40.
+**Checked:** work/vmx/bench_test.sh: the bench's code cut from rehost_xsdk.c, its xsdk calls stubbed, run under
+qemu-ppc64 (big-endian, dcbzl): hw40's code aborts in glibc's free ("free(): invalid pointer"), hw40b's runs to the end
+with the heap sound afterwards, the ping-pong threads started and joined. Any dcbzl on memory not from f360_big_alloc
+or an aligned allocation needs the same rounding.
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 81b58f2e49fd2f2411c53802a3f50c69941d1766 (8,417,280 bytes).
+
 ## 2026-11-28: hw40, the all-in profiling build (hw39 not run on the console)
 
 The user: stuck around 10 FPS for several builds; rather one build that gives every number needed than another round
