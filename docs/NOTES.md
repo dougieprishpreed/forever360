@@ -2,6 +2,37 @@
 
 Newest first.
 
+## 2026-11-28: hw38 (replaces hw37, not run): the movies on a free hardware thread, a faster picture conversion
+
+The user, before running hw37: can the slow movies play at their speed even with the game slow, the files being
+converted already? hw37's changes are all in hw38.
+
+**From hw36's log (the opening movie, skipped after 3.2 s):** "97 calls in 3.2 s, 63 decoded, 16 converted, 15
+shown; decode 42.8 ms a frame, convert 31.9 ms, copy 2.3 ms": ~5 pictures a second for a 29.97 fps movie. The
+renderer presented ~32 times a second meanwhile, so it wasn't the limit. hw13 (before hw22 moved every SPU thread to
+hardware thread 5) decoded in 16.6 ms and converted in 13.2: cellSail's decoder thread sits on 5 as well
+(F360_HW_SERVICE), beside the sound engine that works ~95% of the time, and the two took turns.
+
+**Changed for hw38:**
+- **The decoder on hardware thread 3** (F360_HW_MOVIE, rehost_xsdk.c): the renderer backend's, which a movie leaves
+  nearly idle.
+- **The picture's conversion** (libs/codec/sail_convert.h sail_frame_convert, patch 0008; F360_SAIL_PLM_CONVERT=1:
+  pl_mpeg's own): the chroma terms per 2x2 block as pl_mpeg has them, each luma and clamp from a table, a pixel one
+  word store instead of three byte stores, and on the console each destination line zeroed in place (dcbz128) before
+  it is written. The stage pictures are 128-byte aligned and start zeroed; the alpha byte (pl_mpeg leaves it as it
+  was) is written 0, as it was in them. The synchronous fallback (F360_SAIL_SYNC=1) keeps pl_mpeg's.
+
+**Checked:** work/vmx/sail_convert_test.c against plm_frame_to_argb and plm_frame_to_rgba on the converted
+OPENING.mpg: all 1,841 frames in both orders byte for byte on x86 (0.71 ms a frame against 1.11), 120 frames
+big-endian under qemu-ppc64 (2.95 against 7.90 ms), and again with the line zeroing (F360_CONSOLE, dcbzl). PC runs: pc38a (the
+tutorial, captures as pc37a's but for the animated prompts and the spinning object) and pc38b with F360_MOVIE_DIR at
+work/movies (the opening and MAIN_01 through the decoder thread: 54 decoded, 54 converted, 50 shown in 1.8 s, the
+conversion 0.9 ms a frame).
+Patch 0008 regenerated with sail_convert.h (the old one in work/0008-cellsail-movie-player-before-hw38.patch); all
+ten reverse-apply.
+Not checked: the console (whether the decode alone, ~17 ms by hw13, now keeps up).
+**Staged:** hw38, E:\Apps\forever360\f360.xex, SHA-1 ECBB75ED (work/hw38_f360.xex); hw37 (72E44FCC) was never run.
+
 ## 2026-11-28: thirty-sixth hardware run (hw36): where the sound engine's time goes; hw37
 
 hw36 (551F72FD). work/hw36 (hashes checked, the log and watch file deleted from the USB). shader_misses.txt grows by

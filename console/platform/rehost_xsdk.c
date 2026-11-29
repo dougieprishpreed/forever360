@@ -334,6 +334,7 @@ void f360_thread_place(unsigned role)
     case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
                             hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 3u; break; }
     case F360_HW_SAMPLER: hw = 0; break;   /* hw36: wakes each ms for a few loads; beside the main thread */
+    case F360_HW_MOVIE:   hw = 3; break;   /* hw38: the movie decoder, beside the renderer's backend (idle in movies) */
     default:              hw = 5; break;
     }
     const NTSTATUS st = xsdk_thread_move(hw);
