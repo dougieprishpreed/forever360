@@ -3014,7 +3014,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..2a013206 100644
+index f922b745..b39f5ed1 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3179,7 +3179,7 @@ index f922b745..2a013206 100644
              }
          }
      }
-@@ -1467,6 +1586,151 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,203 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3206,6 +3206,36 @@ index f922b745..2a013206 100644
 +extern volatile unsigned g_rsx_where[2] __attribute__((weak));
 +extern const char* rsx_where_name(int slot, unsigned tag) __attribute__((weak));
 +static unsigned s_rw_hist[2][64], s_rw_samples;
++/* forever360 (hw48): the SPURS job workers too. hw47's [jobprof] had ~13 s of job work every 10 s (image 5 alone
++ * 5.3 s), with the game's main thread waiting on it for most of its frame. spurs_job.c publishes each runner's
++ * running job (its SPU context and image) around the run (f360_spu_job_running), and the sampler counts that job's
++ * link register by image, in 16-byte buckets. A context read just as its job ends may give one stray sample. */
++enum { SJ_RUNNERS = 8, SJ_IMAGES = 16 };
++static struct { spu_context* volatile ctx; volatile int image; } s_sj[SJ_RUNNERS];
++static unsigned short* s_sj_hist[SJ_IMAGES];
++static unsigned s_sj_samples[SJ_IMAGES];
++static void* sp_thread(void* arg);
++static void sp_start(void)
++{
++    if (__atomic_exchange_n(&s_sp_started, 1, __ATOMIC_ACQ_REL)) return;
++    pthread_t t;
++    pthread_attr_t a;
++    pthread_attr_init(&a);
++    pthread_attr_setstacksize(&a, 64u << 10);
++    if (pthread_create(&t, &a, sp_thread, NULL) == 0) pthread_detach(t);
++    pthread_attr_destroy(&a);
++}
++void f360_spu_job_running(void* ctx, int image, unsigned runner)
++{
++    const unsigned r = runner % SJ_RUNNERS;
++    if (ctx) {
++        s_sj[r].image = image;
++        __atomic_store_n(&s_sj[r].ctx, (spu_context*)ctx, __ATOMIC_RELEASE);
++        if (!s_sp_started) sp_start();
++    } else {
++        __atomic_store_n(&s_sj[r].ctx, (spu_context*)NULL, __ATOMIC_RELEASE);
++    }
++}
 +static void* sp_thread(void* arg)
 +{
 +    (void)arg;
@@ -3228,6 +3258,17 @@ index f922b745..2a013206 100644
 +            if (s_sp[i].parked) { s_sp[i].waiting++; continue; }
 +            const uint32_t lr = ((volatile const uint32_t*)&c->gpr[0])[0] & 0x3FFFFu;
 +            s_sp[i].hist[lr >> 4]++;
++        }
++        for (int r = 0; r < SJ_RUNNERS; r++) {   /* hw48: the job workers */
++            spu_context* const c = __atomic_load_n(&s_sj[r].ctx, __ATOMIC_ACQUIRE);
++            const int im = s_sj[r].image;
++            if (!c || im <= 0 || im >= SJ_IMAGES) continue;
++            if (!s_sj_hist[im]) s_sj_hist[im] = (unsigned short*)calloc(SP_BUCKETS, sizeof(unsigned short));
++            if (!s_sj_hist[im]) continue;
++            const uint32_t lr = ((volatile const uint32_t*)&c->gpr[0])[0] & 0x3FFFFu;
++            unsigned short* const h = &s_sj_hist[im][lr >> 4];
++            if (*h < 0xFFFFu) (*h)++;
++            s_sj_samples[im]++;
 +        }
 +    }
 +    return NULL;
@@ -3256,14 +3297,7 @@ index f922b745..2a013206 100644
 +        s_sp[i].taskset = taskset;
 +        s_sp[i].parked = parked;
 +        s_sp[i].ctx = (spu_context*)ctx;
-+        if (!__atomic_exchange_n(&s_sp_started, 1, __ATOMIC_ACQ_REL)) {
-+            pthread_t t;
-+            pthread_attr_t a;
-+            pthread_attr_init(&a);
-+            pthread_attr_setstacksize(&a, 64u << 10);
-+            if (pthread_create(&t, &a, sp_thread, NULL) == 0) pthread_detach(t);
-+            pthread_attr_destroy(&a);
-+        }
++        sp_start();   /* hw48: shared with the job workers' */
 +    }
 +    s_sp[i].parked = parked;
 +}
@@ -3325,13 +3359,31 @@ index f922b745..2a013206 100644
 +        memset(s_sp[i].hist, 0, sizeof s_sp[i].hist);
 +        s_sp[i].samples = s_sp[i].waiting = 0;
 +    }
++    for (int im = 1; im < SJ_IMAGES; im++) {   /* hw48: the SPURS jobs, by image ([jobprof]'s numbers) */
++        unsigned short* const h = s_sj_hist[im];
++        if (!h || !s_sj_samples[im]) continue;
++        char b[700];
++        size_t n = (size_t)snprintf(b, sizeof b, "[spuprof] job image %d: %u samples (~1 a ms a worker running it), by the "
++                                    "last call's return address:", im, s_sj_samples[im]);
++        for (int k = 0; k < 16 && n < sizeof b; k++) {
++            unsigned best = SP_BUCKETS;
++            for (unsigned j = 0; j < SP_BUCKETS; j++)
++                if (h[j] && (best == SP_BUCKETS || h[j] > h[best])) best = j;
++            if (best == SP_BUCKETS) break;
++            n += (size_t)snprintf(b + n, sizeof b - n, " %05X %.1f%%", best << 4, 100.0 * h[best] / s_sj_samples[im]);
++            h[best] = 0;
++        }
++        out(b);
++        memset(h, 0, SP_BUCKETS * sizeof(unsigned short));
++        s_sj_samples[im] = 0;
++    }
 +}
 +#endif
 +
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1743,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1795,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3343,7 +3395,7 @@ index f922b745..2a013206 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +1952,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2004,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -3360,7 +3412,7 @@ index f922b745..2a013206 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..8a9da895 100644
+index 9beb8932..d8bacc4b 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -3450,16 +3502,25 @@ index 9beb8932..8a9da895 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +406,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +406,16 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
 -    spu_run_with_halt(entry, &ctx);
++#if defined(F360_CONSOLE)
++    /* forever360 (hw48): the running job for the sampler (spu_workload.c f360_spu_job_running) */
++    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
++      f360_spu_job_running(ctxp, image_id, spurs_job_spu_num_get()); }
++#endif
 +    spu_run_with_halt(entry, ctxp);
++#if defined(F360_CONSOLE)
++    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
++      f360_spu_job_running(NULL, 0, spurs_job_spu_num_get()); }
++#endif
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +414,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +423,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -3482,7 +3543,7 @@ index 9beb8932..8a9da895 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +434,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +443,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -3508,7 +3569,7 @@ index 9beb8932..8a9da895 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +455,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +464,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -3517,7 +3578,7 @@ index 9beb8932..8a9da895 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +470,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +479,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  

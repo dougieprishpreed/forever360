@@ -2,6 +2,45 @@
 
 Newest first.
 
+## 2026-12-02: hw47 on the console; hw48 staged
+
+Logs in work/hw47/console (the opening movie, menus, level 1 to ~3,900 flips). f360.prev.log on the USB is hw45's (hw46 was not run).
+
+**What hw47's console said:**
+
+- **Write tracking by inaccessible pages works.** The self-test chose it, over RSX local memory.
+  - Level, a 600 flips: 99% of ~150,000 texture checks found their pages unwritten; 0 of ~142,000 hashed anyway found a change; 0 faults.
+  - Menus (flips 1200): 1 change missed of 9,888, with 4,944 write faults (the game writing local memory).
+  - Checking cost 0.75 s of protect calls a 600 flips; with the page loops, the textures part rose 5.5 -> 8.9 s.
+- **The census, level 1** (16 frames apart, ~1.3 s at 12 fps): 762-818 draws a frame, all native. 81-86% come from the same ranges, 71-79% with the same bytes, but only 8-12% with the same state too (likely texture handles re-made after low-memory releases). 2.1-2.8 of 2.5-3.3 MB a frame are unchanged.
+- **One fragment program, 8715de12, draws 50-200 draws a frame of 6 vertices or fewer** (up to a quarter of the frame's draws).
+- **Passes past eDRAM:** a third band adds 0.04-0.4 ms a pass (#0 10.70 against 10.66, #6 9.21 against 8.82). Fitting eDRAM would save under 1 ms a frame; the two-target passes are pixel-limited.
+- **hw46's changes, first on the console:**
+  - Time outside draws per draw: 33.5 -> 25 us (plain runs one after another: 91% of runs).
+  - Finding the fragment program: 5.7 -> 3.3 us a find.
+  - The check mode's cost cancelled them: flips 3600, 85 ms a flip at 822 draws (hw45: ~85 at ~880).
+- **The game side is near the limit:**
+  - The walk's thread was asleep 16.6% of the time (hw45: 7.2%), waiting for the game's commands.
+  - t1 ran ~27% game code (~23 ms a frame) and spent most of the rest waiting on its job chain (4.2 s a 10 s at SYNCs).
+  - [jobprof]: ~12.9 s of job work a 10 s (image 5: 5.3 s, image 4: 2.9 s, image 1: 2.6 s).
+
+**Built (hw48):**
+
+- **Write tracking trusted once settled** (rsx_draw_engine.c). With inaccessible pages, a texture's check is skipped when the tracker finds its pages unwritten, it has settled (8 frames since its bytes last changed or its pages were found written), and it isn't its turn to be checked anyway (one frame in 64, by its slot). A miss is logged ("write tracking missed a change", 8 at most).
+  - F360_WT_TRUST=0 checks them all (hw47's mode).
+  - PC (F360_WT_NOACCESS=1): 98% unwritten, ~96% skipped, 0 missed, ~1,200 protect calls a 600 flips.
+- **The tiny-draw probe** (prb_draw). At each census report, the busiest program with 4+ draws a frame of 6 vertices or fewer, not probed yet, is picked (4 at most). On the next sampled frame every draw with it is recorded: vertices, target, first texture, blend, depth, stream place and first vertex, and how its constants differ from the one before. The frame's end prints the sums and records, and the fragment and vertex programs' source.
+- **SPURS jobs sampled by image** (spu_workload.c f360_spu_job_running, spurs_job.c). Each worker publishes its running job; the 1 ms sampler counts the job's link register by image: "[spuprof] job image N: ... by the last call's return address".
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 1272f4faf90ed558b811031c72a70523837d373b (8,388,608 bytes). Patches 0006 and 0007 regenerated, 84 of 84 files.
+
+**Read first in hw48's log:**
+
+- "write tracking by inaccessible pages, trusted once settled", and any "missed a change"; the textures part against hw45's 5.5 s
+- "[rsx probe] fp 8715de12..." and its source
+- "[spuprof] job image 5/4/1"
+- frame times against hw45 (~85 ms at ~880 draws)
+
 ## 2026-11-29: hw47 staged (checks for the next big changes; replaces unrun hw46)
 
 The user asked for checks on three things before any big change: how many draws repeat (for translating each draw once and keeping it on the GPU), write tracking by inaccessible pages, and the passes past eDRAM. hw46 was not run; hw47 carries its changes.
