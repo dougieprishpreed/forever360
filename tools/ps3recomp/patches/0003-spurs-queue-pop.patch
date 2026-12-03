@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..0b589089 100644
+index b09220e2..cdb700f6 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4366 @@
+@@ -1,3774 +1,4396 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6619,6 +6619,26 @@ index b09220e2..0b589089 100644
 +static volatile double s_jw_done[2];
 +static double s_jw_t[2], s_jw_wake[2], s_jw_last;
 +static unsigned s_jw_n[2];
++/* forever360 (hw49): whether a list's walker (the game's main thread) takes the list's jobs too. On the console it
++ * shares hardware thread 0 with the first worker (rehost_xsdk.c k_job_hw), at a higher priority: hw48's level had that
++ * worker running the per-frame jobs 2-4x slower than the others (images 1, 2, 7, 8), and the walker then waited for its
++ * straggler at the list's end. SPURS_JOB_WALKER=1: always takes them (as before); 0: never, the workers take them all;
++ * ab: an A/B in one run, the two each 10 s in turn, told in [jobprof]'s walker line (the console's default). */
++static int s_jw_walker_mode = -1;
++extern unsigned rsx_draw_engine_frames(void) __attribute__((weak));   /* forever360 (hw50) */
++static volatile int s_jw_walker_takes = 1;
++int cellSpurs_walker_takes(void) { return s_jw_walker_takes; }   /* forever360 (hw50): for the watch */
++static void jw_walker_init(void)
++{
++    if (s_jw_walker_mode >= 0) return;
++    const char* e = getenv("SPURS_JOB_WALKER");
++#if defined(F360_XSDK)
++    s_jw_walker_mode = e && *e == '1' ? 1 : e && *e == '0' ? 0 : 2;
++#else
++    s_jw_walker_mode = e && *e == '0' ? 0 : e && *e == 'a' ? 2 : 1;
++#endif
++    s_jw_walker_takes = s_jw_walker_mode != 0;
++}
 +static double jc_now(void)
 +{
 +#ifdef _WIN32
@@ -6632,9 +6652,12 @@ index b09220e2..0b589089 100644
 +    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 +#endif
 +}
++/* forever360 (hw51): the walker's waits (at SYNCs and lists' ends) by spu_dma.h's DMA mode, for the console's A/B line */
++double g_jw_wait_by_mode[3];
 +static void jc_wait_note(int kind, double t0)
 +{
 +    const double now = jc_now();
++    { extern volatile int g_spu_dma_mode; const int m = g_spu_dma_mode; g_jw_wait_by_mode[m > 0 ? m % 3 : 0] += now - t0; }
 +    s_jw_t[kind] += now - t0;
 +    s_jw_n[kind]++;
 +    const double d = s_jw_done[kind];
@@ -6643,7 +6666,12 @@ index b09220e2..0b589089 100644
 +        if (s_jw_last > 0.0)
 +            fprintf(stderr, "[jobprof] the chain's walker waited: at a SYNC for the jobs sent off %u times, %.2f s "
 +                    "(woken %.1f ms after the last finished, in all); at a list's end %u times, %.2f s (woken %.1f ms "
-+                    "after)\n", s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1], s_jw_t[1], s_jw_wake[1] * 1e3);
++                    "after); it %s a list's jobs these 10 s\n", s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1],
++                    s_jw_t[1], s_jw_wake[1] * 1e3, s_jw_walker_takes ? "took" : "left the workers");
++        /* forever360 (hw49): the A/B's turn. hw50: only once 2400 frames are past (the first level's play): hw49's
++         * load froze the console 5 s after the first turn to "leave" (its cause not found), and a load ran as hw48's. */
++        if (s_jw_walker_mode == 2)
++            s_jw_walker_takes = (rsx_draw_engine_frames && rsx_draw_engine_frames() >= 2400u) ? !s_jw_walker_takes : 1;
 +        s_jw_t[0] = s_jw_t[1] = s_jw_wake[0] = s_jw_wake[1] = 0.0;
 +        s_jw_n[0] = s_jw_n[1] = 0;
 +        s_jw_last = now;
@@ -6806,11 +6834,13 @@ index b09220e2..0b589089 100644
 +        for (u32 k = 0; k < n; k++) jc_run_one_job(arr + k * stride, (int)(first_idx + k), stride);
 +        return;
 +    }
++    jw_walker_init();   /* forever360 (hw49) */
++    const int takes = s_jw_walker_takes;
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    s_jcp.base = arr; s_jcp.stride = stride; s_jcp.first_idx = first_idx;
 +    s_jcp.next = 0; s_jcp.finished = 0; s_jcp.count = n;
 +    WakeAllConditionVariable(&s_jcp.work);
-+    while (s_jcp.next < s_jcp.count) {            /* the walker takes jobs too */
++    while (takes && s_jcp.next < s_jcp.count) {   /* the walker takes jobs too (hw49: unless the A/B's turn says not) */
 +        const u32 k = s_jcp.next++;
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
 +        jc_run_one_job(arr + k * stride, (int)(first_idx + k), stride);

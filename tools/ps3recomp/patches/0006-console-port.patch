@@ -1341,7 +1341,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..f520fb03 100644
+index 400b2ba5..d5acaac2 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1369,7 +1369,7 @@ index 400b2ba5..f520fb03 100644
      uint8_t* ls;
  
      /* Program counter (local store address, 0-0x3FFFF) */
-@@ -433,6 +443,11 @@ typedef struct spu_context {
+@@ -433,7 +443,18 @@ typedef struct spu_context {
       * spu_coh_reserve_fast). Written under that lock, read by the context's
       * own thread. */
      int coh_listed;
@@ -1378,10 +1378,17 @@ index 400b2ba5..f520fb03 100644
 +     * SPU_LIFT_PC_HINTS=1 (spu_lifter.py: each function's start and each branch target stores it, SPU_PC_HINT), for the
 +     * console's sampler (spu_workload.c): hw48's link-register sampling saw most jobs only in their main function. */
 +    volatile uint32_t pc_hint;
++    /* forever360 (hw51): plain GETs held for the job's next tag wait or channel access (spu_dma.h, DMA mode 2), their
++     * source lines touched ahead meanwhile, as an SPU's DMA runs beside its code. dma_defer is SPU_DMA_DEFER_ON while a
++     * SPURS job runs (spurs_job.c); dma_npend GETs held, in dma_pend. */
++    uint32_t dma_defer, dma_npend;
++    struct { uint32_t lsa, ea, size; } dma_pend[16];
  } spu_context;
++#define SPU_DMA_DEFER_ON 0x44454652u
  
  /* event_status is written from more than one host thread: the SPU's own
-@@ -480,6 +495,43 @@ typedef struct spu_context {
+  * (Sn from a list stall, Tg, its own Lr poll, WrEventAck) and others (a PPU
+@@ -480,6 +501,52 @@ typedef struct spu_context {
  void spu_mfc_release(spu_context* ctx);
  void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
  
@@ -1394,7 +1401,16 @@ index 400b2ba5..f520fb03 100644
 +void* f360_spu_ctx_alloc(size_t bytes);
 +int f360_spu_ctx_free(void* p);
 +#endif
++static inline spu_context* spu_context_alloc_raw(int zeroed);
++/* forever360 (hw51): every context's held-GET fields cleared, zeroed or not: the channel paths read dma_npend at every
++ * access (spu_dma.h), and spurs_policy.c and spu_raw.c take their contexts unzeroed */
 +static inline spu_context* spu_context_alloc(int zeroed)
++{
++    spu_context* const c = spu_context_alloc_raw(zeroed);
++    if (c) { c->dma_defer = 0; c->dma_npend = 0; }
++    return c;
++}
++static inline spu_context* spu_context_alloc_raw(int zeroed)
 +{
 +#if defined(F360_XSDK)
 +    {   void* q = f360_spu_ctx_alloc(sizeof(spu_context));
@@ -1425,7 +1441,7 @@ index 400b2ba5..f520fb03 100644
  static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
  {
      memset(ctx, 0, sizeof(*ctx));
-@@ -488,6 +540,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -488,6 +555,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -1446,7 +1462,7 @@ index 400b2ba5..f520fb03 100644
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -530,7 +596,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -530,7 +611,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * runs through here). SPU_LS_FAST swaps each word with a bswap; on an SSSE3
   * x86 host SPU_LS_VEC (below) does the whole BE<->LE quadword swizzle as one
   * byte-shuffle, as rev32 does on NEON, with the same per-lane _u32 semantics. */
@@ -1459,7 +1475,7 @@ index 400b2ba5..f520fb03 100644
  #include <stdlib.h>
  #define SPU_BSWAP32(x) _byteswap_ulong(x)
  #define SPU_LS_FAST 1
-@@ -1051,6 +1121,14 @@ void spu_direct_init(void);
+@@ -1051,6 +1136,14 @@ void spu_direct_init(void);
  #    define SPU_DIRECT_TAILCALLS 1
  #  endif
  #endif
@@ -1474,7 +1490,7 @@ index 400b2ba5..f520fb03 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1081,6 +1159,14 @@ void spu_direct_init(void);
+@@ -1081,6 +1174,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -1490,7 +1506,7 @@ index 400b2ba5..f520fb03 100644
   * leaf/helper calls through r4/r5/r6/r8/r78 (`brsl $r4, helper` ...
   * `bi $r4`); SPU_RET would publish r0 as the return PC, which is not where
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 8c4ccaa8..ea2a7be6 100644
+index 8c4ccaa8..9bb988fc 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -48,7 +48,11 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
@@ -1534,6 +1550,131 @@ index 8c4ccaa8..ea2a7be6 100644
              uint32_t a0 = (uint32_t)ea & ~127u;
              uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
              int span_reserved = 0;
+@@ -1005,6 +1023,108 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
+     }
+ }
+ 
++/* forever360 (hw51): a lean way for plain GETs and PUTs, and GETs held for the next tag wait (DMA modes 1 and 2).
++ * hw50's console put most of each SPURS job's time in the blocks that issue its DMA: image 5 (the job the main thread
++ * waits for at ~26 SYNCs a frame) 46% in LS 0x14D8's tag wait and two 32/64-byte GETs; image 1 70% in its result PUT;
++ * image 2 85%; image 7 63%; image 8 58% + 28%. The long way reaches the copy past ~40 checks of debugging switches.
++ * Mode 0: every command the long way (mfc_submit), as before. Mode 1: a plain GET or PUT (GET/GETB/GETF, PUT/PUTB/PUTF,
++ * no class IDs) that no debugging switch, watch or probe looks at is copied straight, with the long way's checks
++ * (sizes, alignment, local store bounds, committed memory, reserved lines, the overlay and PUT hooks, the repeat
++ * watchdog: the 64th identical transfer in a row and on go the long way). Mode 2: as 1, and inside a SPURS job a GET of
++ * up to 4 KB is held, its source lines touched ahead (dcbt), and copied at the job's next tag wait, channel read, other
++ * channel write, or end (spurs_job.c): on the SPU its data lands while the code goes on, and the job may use it only
++ * after waiting for its tag. g_spu_dma_mode: F360_DMA_FAST=0/1/2, else 0 and the console's A/B (spu_workload.c). */
++extern volatile int g_spu_dma_mode;
++int spu_dma_mode_init(void);   /* spu_channels.c */
++extern uint32_t g_barrier_sync_watch;
++extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size);
++int spu_coh_is_reserved(uint32_t addr);
++void spu_coh_notify_write_except(uint32_t addr, const void* except);
++void spu_lockline_lock(void);
++void spu_lockline_unlock(void);
++static inline int spu_dma_mode(void)
++{
++    const int m = g_spu_dma_mode;
++    return m >= 0 ? m : spu_dma_mode_init();
++}
++static inline uint32_t mfc_lean_kind(uint32_t cmd)   /* 1 a plain GET, 2 a plain PUT, 0 neither */
++{
++    return (cmd == 0x40u || cmd == 0x41u || cmd == 0x42u) ? 1u : (cmd == 0x20u || cmd == 0x21u || cmd == 0x22u) ? 2u : 0u;
++}
++static inline int mfc_lean_fits(const spu_context* spu, uint32_t kind, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    if (spu->mfc_eah || !size || size > 0x4000u || (size >= 16u && (size & 15u)) || ((lsa ^ ea) & 15u)) return 0;
++    if (lsa >= SPU_LS_SIZE || size > SPU_LS_SIZE - lsa || (uint64_t)ea + size > 0x100000000ull) return 0;
++    if (spu->list_stall_mask & (1u << (spu->mfc_tag & 31u))) return 0;
++    if (spu->image_id == 22 || (spu->image_id == 2 && lsa == 0xC00u)) return 0;   /* the cri and WWS probes */
++    if (kind == 2u && (ea < 0x10000u || (ea < 0x40005000u && ea + size > 0x40003000u))) return 0;
++    if (g_barrier_sync_watch) return 0;
++    if (kind == 1u) { int nw = 0; (void)spu_ls_watch_list(&nw); if (nw) return 0; }
++    return mfc_ea_range_committed(ea, size);
++}
++static inline int mfc_lean_fresh(uint32_t ea, uint32_t lsa)   /* 0 from the 64th identical transfer in a row */
++{
++    static SPU_THREAD_LOCAL struct { uint32_t ea, lsa, rep; } t_lr;
++    if (ea == t_lr.ea && lsa == t_lr.lsa) return ++t_lr.rep < 64u;
++    t_lr.ea = ea; t_lr.lsa = lsa; t_lr.rep = 0;
++    return 1;
++}
++static inline void mfc_lean_get_copy(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    uint8_t* const ls_ptr = &spu->ls[lsa];
++    memcpy(ls_ptr, vm_base + ea, size);
++    spu_overlay_note_get(spu, ea, ls_ptr, size);
++}
++static inline void mfc_defer_flush(spu_context* spu)
++{
++    const uint32_t n = spu->dma_npend;
++    spu->dma_npend = 0;
++    for (uint32_t i = 0; i < n; i++)
++        mfc_lean_get_copy(spu, spu->dma_pend[i].lsa, spu->dma_pend[i].ea, spu->dma_pend[i].size);
++}
++static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
++    for (uint32_t a = a0; ; a += 128u) {   /* a reserved line: the long way's locked copy */
++        if (spu_coh_is_reserved(a)) return 0;
++        if (a == a1) break;
++    }
++    memcpy(vm_base + ea, &spu->ls[lsa], size);
++    for (uint32_t a = a0; ; a += 128u) {   /* reserved since: its holder loses it, as the long way's */
++        if (spu_coh_is_reserved(a)) { spu_lockline_lock(); spu_coh_notify_write_except(a, spu); spu_lockline_unlock(); }
++        if (a == a1) break;
++    }
++    if (g_spu_put_hook) g_spu_put_hook(ea, size);
++    return 1;
++}
++/* 1: done the lean way (mode 1 or 2); 0: the long way's */
++static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
++{
++    const int m = spu_dma_mode();
++    const uint32_t kind = m ? mfc_lean_kind(cmd) : 0u;
++    if (!kind) return 0;
++    const uint32_t lsa = spu->mfc_lsa, ea = spu->mfc_eal, size = spu->mfc_size, bit = 1u << (spu->mfc_tag & 31u);
++    if (!mfc_lean_fits(spu, kind, lsa, ea, size) || !mfc_lean_fresh(ea, lsa)) return 0;
++    if (kind == 1u && m == 2 && spu->dma_defer == SPU_DMA_DEFER_ON && size <= 4096u) {
++        if (spu->dma_npend >= 16u) mfc_defer_flush(spu);
++#if defined(__GNUC__) || defined(__clang__)
++        for (uint32_t a = ea & ~127u; a < ea + size; a += 128u) __builtin_prefetch((const void*)(vm_base + a));
++#endif
++        spu->dma_pend[spu->dma_npend].lsa = lsa;
++        spu->dma_pend[spu->dma_npend].ea = ea;
++        spu->dma_pend[spu->dma_npend].size = size;
++        spu->dma_npend++;
++        mfc->tag_completed |= bit;
++        return 1;
++    }
++    if (spu->dma_npend) mfc_defer_flush(spu);   /* the held GETs land first, in their order */
++    if (kind == 1u) mfc_lean_get_copy(spu, lsa, ea, size);
++    else if (!mfc_lean_put(spu, lsa, ea, size)) return 0;
++    mfc->tag_completed |= bit;
++    return 1;
++}
++
+ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+ {
+     /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
+@@ -1725,12 +1845,15 @@ static inline void mfc_channel_write(mfc_engine* mfc, spu_context* spu,
+         spu->mfc_tag = value & 0x1F;
+         break;
+     case MFC_Cmd:
++        if (mfc_lean_cmd(mfc, spu, value)) break;   /* forever360 (hw51) */
++        if (spu->dma_npend) mfc_defer_flush(spu);
+         mfc_submit(mfc, spu, value);
+         break;
+     case MFC_WrTagMask:
+         spu->mfc_tag_mask = value;
+         break;
+     case MFC_WrTagUpdate:
++        if (spu->dma_npend) mfc_defer_flush(spu);   /* forever360 (hw51): the held GETs land at the wait */
+         spu->mfc_tag_status = mfc_tag_wait(mfc, spu->mfc_tag_mask, value);
+         /* WWS Run-promotion gate probe: after kCommandsExecuted the job manager
+          * only calls ChangeLoadToRunJob if `ceq(RdTagStat, tagMask)` holds, i.e.
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
 index 49bc2b94..4a9e4f33 100644
 --- a/runtime/spu/spu_drain.c
@@ -3028,7 +3169,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..1a25011c 100644
+index f922b745..8cb9f173 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3193,7 +3334,7 @@ index f922b745..1a25011c 100644
              }
          }
      }
-@@ -1467,6 +1586,229 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,306 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3229,6 +3370,16 @@ index f922b745..1a25011c 100644
 +static unsigned short* s_sj_hist[SJ_IMAGES];
 +static unsigned s_sj_samples[SJ_IMAGES];
 +static volatile int s_sj_hinted;   /* hw49: the jobs carry PC hints */
++/* hw51: each runner's DMA by job image (f360_spu_dma_note; a row a runner, so no two threads add to one count), and
++ * its jobs' times by the DMA mode they started in (the timebase's 49.875 MHz), for the DMA A/B */
++static struct { unsigned cmds, waits; unsigned long long bytes, cmd_tk, wait_tk; } s_sjd[SJ_RUNNERS][SJ_IMAGES];
++static struct { unsigned n; unsigned long long tk; } s_sjm[SJ_RUNNERS][3][SJ_IMAGES];
++static uint32_t s_sj_t0[SJ_RUNNERS];
++static int s_sj_m[SJ_RUNNERS];
++static unsigned long long s_ab_ms[3], s_ab_t0;
++static unsigned s_ab_fr[3], s_ab_f0;
++extern unsigned rsx_draw_engine_frames(void) __attribute__((weak));
++extern double g_jw_wait_by_mode[3] __attribute__((weak));
 +static void* sp_thread(void* arg);
 +static void sp_start(void)
 +{
@@ -3264,11 +3415,18 @@ index f922b745..1a25011c 100644
 +void f360_spu_job_running(void* ctx, int image, unsigned runner)
 +{
 +    const unsigned r = runner % SJ_RUNNERS;
++    uint32_t tb;
++    __asm__ volatile("mftb %0" : "=r"(tb));
 +    if (ctx) {
++        extern volatile int g_spu_dma_mode;
 +        s_sj[r].image = image;
++        s_sj_t0[r] = tb;
++        s_sj_m[r] = g_spu_dma_mode > 0 ? g_spu_dma_mode % 3 : 0;   /* hw51 */
 +        __atomic_store_n(&s_sj[r].ctx, (spu_context*)ctx, __ATOMIC_RELEASE);
 +        if (!s_sp_started) sp_start();
 +    } else {
++        const int im = s_sj[r].image;
++        if (im > 0 && im < SJ_IMAGES) { s_sjm[r][s_sj_m[r]][im].n++; s_sjm[r][s_sj_m[r]][im].tk += tb - s_sj_t0[r]; }
 +        __atomic_store_n(&s_sj[r].ctx, (spu_context*)NULL, __ATOMIC_RELEASE);
 +    }
 +}
@@ -3315,6 +3473,7 @@ index f922b745..1a25011c 100644
 +int f360_spu_dma_watched(const void* ctx)
 +{
 +    for (int i = 0; i < SP_TASKS; i++) if (s_sp[i].ctx == ctx) return 1;
++    for (int r = 0; r < SJ_RUNNERS; r++) if (s_sj[r].ctx == ctx) return 1;   /* hw51: the job runners */
 +    return 0;
 +}
 +void f360_spu_dma_note(const void* ctx, int is_cmd, uint32_t bytes, uint32_t ticks)
@@ -3323,6 +3482,14 @@ index f922b745..1a25011c 100644
 +        if (s_sp[i].ctx != ctx) continue;
 +        if (is_cmd) { s_sp[i].dma_cmds++; s_sp[i].dma_bytes += bytes; s_sp[i].dma_cmd_tk += ticks; }
 +        else { s_sp[i].dma_waits++; s_sp[i].dma_wait_tk += ticks; }
++        return;
++    }
++    for (int r = 0; r < SJ_RUNNERS; r++) {   /* hw51: a job runner's, by its job's image */
++        if (s_sj[r].ctx != ctx) continue;
++        const int im = s_sj[r].image;
++        if (im <= 0 || im >= SJ_IMAGES) return;
++        if (is_cmd) { s_sjd[r][im].cmds++; s_sjd[r][im].bytes += bytes; s_sjd[r][im].cmd_tk += ticks; }
++        else { s_sjd[r][im].waits++; s_sjd[r][im].wait_tk += ticks; }
 +        return;
 +    }
 +}
@@ -3417,13 +3584,64 @@ index f922b745..1a25011c 100644
 +        memset(h, 0, SP_BUCKETS * sizeof(unsigned short));
 +        s_sj_samples[im] = 0;
 +    }
++    for (int im = 1; im < SJ_IMAGES; im++) {   /* hw51: each job image's DMA these 10 s, all runners */
++        unsigned c = 0, w = 0;
++        unsigned long long by = 0, ct = 0, wt = 0;
++        for (int r = 0; r < SJ_RUNNERS; r++) {
++            c += s_sjd[r][im].cmds; w += s_sjd[r][im].waits; by += s_sjd[r][im].bytes;
++            ct += s_sjd[r][im].cmd_tk; wt += s_sjd[r][im].wait_tk;
++        }
++        for (int r = 0; r < SJ_RUNNERS; r++) memset(&s_sjd[r][im], 0, sizeof s_sjd[r][im]);
++        if (!c && !w) continue;
++        char d[260];
++        snprintf(d, sizeof d, "[spuprof] job image %d: DMA %u commands, %.2f MB, %.1f ms issuing them (%.2f us each); %u tag "
++                 "waits, %.1f ms in them", im, c, (double)by / 1048576.0, (double)ct / 49875.0,
++                 c ? (double)ct / 49.875 / c : 0.0, w, (double)wt / 49875.0);
++        out(d);
++    }
++    {   /* hw51: the DMA A/B (spu_dma.h's modes): this 10 s's mode, then each mode's share so far */
++        extern volatile int g_spu_dma_mode;
++        extern int g_spu_dma_ab;
++        extern int spu_dma_mode_init(void);
++        extern unsigned long long ps3_ms_now(void);
++        if (g_spu_dma_mode < 0) (void)spu_dma_mode_init();
++        const int m = g_spu_dma_mode % 3;
++        const unsigned long long now = ps3_ms_now();
++        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
++        if (s_ab_t0) { s_ab_ms[m] += now - s_ab_t0; s_ab_fr[m] += fr - s_ab_f0; }
++        s_ab_t0 = now; s_ab_f0 = fr;
++        char d[480];
++        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] DMA mode %d these 10 s (0 as before, 1 lean, 2 lean with GETs "
++                                    "held for the tag wait); so far:", m);
++        for (int k = 0; k < 3 && n < sizeof d; k++) {
++            if (!s_ab_ms[k]) continue;
++            const double s = (double)s_ab_ms[k] / 1000.0;
++            n += (size_t)snprintf(d + n, sizeof d - n, " mode %d %.0f s, %.2f frames a s, the chain's walker waiting %.0f%%;",
++                                  k, s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
++        }
++        out(d);
++        for (int im = 1; im < SJ_IMAGES; im++) {   /* each job image's time a job by mode, so far */
++            unsigned nn[3] = { 0, 0, 0 };
++            unsigned long long tk[3] = { 0, 0, 0 };
++            for (int r = 0; r < SJ_RUNNERS; r++)
++                for (int k = 0; k < 3; k++) { nn[k] += s_sjm[r][k][im].n; tk[k] += s_sjm[r][k][im].tk; }
++            if (!nn[0] && !nn[1] && !nn[2]) continue;
++            n = (size_t)snprintf(d, sizeof d, "[spuprof] job image %d by DMA mode, so far:", im);
++            for (int k = 0; k < 3 && n < sizeof d; k++)
++                if (nn[k]) n += (size_t)snprintf(d + n, sizeof d - n, " mode %d %u jobs %.3f ms a job;", k, nn[k],
++                                                 (double)tk[k] / 49875.0 / nn[k]);
++            out(d);
++        }
++        /* the next 10 s: once the first level plays (1800 frames), modes 1, 2, 0 in turn */
++        if (g_spu_dma_ab) g_spu_dma_mode = fr >= 1800u ? (m + 1) % 3 : 0;
++    }
 +}
 +#endif
 +
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1821,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1898,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3435,7 +3653,7 @@ index f922b745..1a25011c 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2030,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2107,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -3452,7 +3670,7 @@ index f922b745..1a25011c 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..50822a75 100644
+index 9beb8932..20abd127 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -3542,7 +3760,7 @@ index 9beb8932..50822a75 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +406,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +406,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -3553,7 +3771,10 @@ index 9beb8932..50822a75 100644
 +    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
 +      f360_spu_job_running(ctxp, image_id, spurs_job_spu_num_get()); }
 +#endif
++    ctxp->dma_npend = 0;   /* forever360 (hw51): spu_dma.h's held GETs (DMA mode 2), for the job's run */
++    ctxp->dma_defer = SPU_DMA_DEFER_ON;
 +    spu_run_with_halt(entry, ctxp);
++    { extern void spu_dma_job_end(spu_context* ctx); spu_dma_job_end(ctxp); }
 +#if defined(F360_CONSOLE)
 +    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
 +      f360_spu_job_running(NULL, 0, spurs_job_spu_num_get()); }
@@ -3561,7 +3782,7 @@ index 9beb8932..50822a75 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +424,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +427,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -3584,7 +3805,7 @@ index 9beb8932..50822a75 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +444,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +447,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -3610,7 +3831,7 @@ index 9beb8932..50822a75 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +465,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +468,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -3619,7 +3840,7 @@ index 9beb8932..50822a75 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +480,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +483,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  

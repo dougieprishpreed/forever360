@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 84b7ac96..4c08eb01 100644
+index 84b7ac96..d2e7ea77 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -40,6 +40,7 @@
@@ -31,12 +31,47 @@ index 84b7ac96..4c08eb01 100644
      /* cri task (img22) atomic on the taskset: dump the loaded bitset line so we can
       * see if the task reads MY taskset (0x4005E000) with my READY bit, or elsewhere. */
      { static int s_ct=-1; if(s_ct<0) s_ct=getenv("SPU_ATOMTRACE")?1:0;
-@@ -979,7 +994,14 @@ static int channel_is_mfc(uint32_t ch)
+@@ -979,7 +994,49 @@ static int channel_is_mfc(uint32_t ch)
  /* ===========================================================================
   * Channel write
   * ===========================================================================*/
 +/* forever360 (hw41): the lifted code's call, the preferred word alone (a scalar where spu_wrch took the whole register
 + * by value, through the stack); spu_wrch reads no other word of it. */
++/* forever360 (hw51): spu_dma.h's DMA modes. -1 until read; the console's A/B (spu_workload.c) turns it when
++ * g_spu_dma_ab. Every switch the long way's debugging looks at keeps mode 0. */
++volatile int g_spu_dma_mode = -1;
++int g_spu_dma_ab;
++int spu_dma_mode_init(void)
++{
++    static const char* const k[] = {
++        "F360_WATCH_EA", "LBP_SKIP_NULL_DMA", "SPU_CMDDUMP", "SPU_CMDHIST", "SPU_DMACHK", "SPU_DMATRACE",
++        "SPU_DMATRACE_ALL", "SPU_DMATRACE_RAW", "SPU_DMA_LAX", "SPU_DMA_RANGE", "SPU_DMA_REPEAT_BACKOFF_MS",
++        "SPU_DMA_REPEAT_LIMIT", "SPU_DMA_REPEAT_LOG", "SPU_DMA_REPEAT_SECS", "SPU_DMA_SKIP_DUMP", "SPU_DMA_WATCH",
++        "SPU_DSP_IMAGE_EA", "SPU_DUMP_GET", "SPU_GETHIST", "SPU_H2LSRC", "SPU_MFC_TRACE", "SPU_OVL_DIAG",
++        "SPU_POISON_DMA_WATCH", "SPU_PUTEA", "SPU_PUTHIST", "SPU_ROWCOV", "SPU_SMC_HI", "SPU_SMC_LO", "SPU_SMC_WATCH",
++        "SPU_STACKEA_WATCH", "SPU_TAGPROBE", "SPU_VRAMPC", "SPU_WATCHEA", "SPU_WATCHEA_EVERY", "SPU_WATCHLSA",
++        "YDKJ_CRI_CHAIN", "YDKJ_DMA_IMG", "YDKJ_NO_CRI_R4", "SPU_LOCKGUARD", "SPU_DUMP_OVL", "SPU_CHHIST",
++    };
++    int debug = 0;
++    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) if (getenv(k[i])) debug = 1;
++    const char* e = getenv("F360_DMA_FAST");
++    int m = 0, ab = 0;
++    if (e && *e >= '0' && *e <= '2') m = *e - '0';
++#if defined(F360_CONSOLE)
++    else ab = 1;
++#endif
++    if (debug) m = ab = 0;
++    g_spu_dma_ab = ab;
++    g_spu_dma_mode = m;
++    return m;
++}
++/* forever360 (hw51): a SPURS job's end (spurs_job.c): its held GETs land, and no more are held */
++void spu_dma_job_end(spu_context* ctx)
++{
++    if (ctx->dma_npend) mfc_defer_flush(ctx);
++    ctx->dma_defer = 0;
++}
++
 +void spu_wrch_u32(spu_context* ctx, uint32_t channel, uint32_t v);
  void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 +{
@@ -46,7 +81,7 @@ index 84b7ac96..4c08eb01 100644
  {
      /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
       * worker that never issues an MFC command is either not being handed its
-@@ -991,7 +1013,6 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -991,7 +1048,6 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
            if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
                for (int i = 0; i < 128; i++) if (w[i])
                    fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
@@ -54,7 +89,15 @@ index 84b7ac96..4c08eb01 100644
  
      /* The MFC parameter channels only latch a value in the context (see
       * mfc_channel_write); the command write is what reaches the engine. Store
-@@ -1012,6 +1033,24 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -1006,12 +1062,32 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+     case MFC_WrTagMask: ctx->mfc_tag_mask = v;    return;
+     default: break;
+     }
++    /* forever360 (hw51): held GETs land before any other channel write but a plain GET's command */
++    if (ctx->dma_npend && !(channel == MFC_Cmd && mfc_lean_kind(v) == 1u)) mfc_defer_flush(ctx);
+ 
+     if (channel_is_mfc(channel)) {
+         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
           * not the plain GET/PUT the DMA engine would do. */
          if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
              return;
@@ -79,7 +122,7 @@ index 84b7ac96..4c08eb01 100644
          mfc_channel_write(mfc_for(ctx), ctx, channel, v);
          /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
           * DMA completes synchronously, so the instant the program arms tag
-@@ -1147,7 +1186,7 @@ static int yz_ch_block(void)
+@@ -1147,7 +1223,7 @@ static int yz_ch_block(void)
  static void spu_resv_lost_poll(spu_context* ctx)
  {
      if (!(ctx->event_mask & 0x400u) || !ctx->resv_valid) return;
@@ -88,7 +131,7 @@ index 84b7ac96..4c08eb01 100644
      if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
          ctx->resv_valid = 0;
          SPU_EVENT_SET(ctx, 0x400u);
-@@ -1250,7 +1289,14 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+@@ -1250,8 +1326,16 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  /* ===========================================================================
   * Channel read (returns value in the preferred word slot)
   * ===========================================================================*/
@@ -96,14 +139,16 @@ index 84b7ac96..4c08eb01 100644
 + * returns it in the preferred word, the others zero, as before. */
 +uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel);
  u128 spu_rdch(spu_context* ctx, uint32_t channel)
-+{
+ {
 +    return spu_make_preferred_u32(spu_rdch_u32(ctx, channel));
 +}
 +uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel)
- {
++{
++    if (ctx->dma_npend) mfc_defer_flush(ctx);   /* forever360 (hw51): held GETs land before any channel read */
      spu_honour_stop_request(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-@@ -1285,7 +1331,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
+@@ -1285,7 +1369,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  
      if (channel_is_mfc(channel)) {
          v = mfc_channel_read(mfc_for(ctx), ctx, channel);
@@ -112,7 +157,7 @@ index 84b7ac96..4c08eb01 100644
      }
  
      switch (channel) {
-@@ -1341,7 +1387,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1341,7 +1425,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
          v = 0;
          break;
      }
@@ -121,7 +166,7 @@ index 84b7ac96..4c08eb01 100644
  }
  
  /* ===========================================================================
-@@ -1560,7 +1606,11 @@ typedef struct {
+@@ -1560,7 +1644,11 @@ typedef struct {
   * task (gs_task) register LAST, so their functions were dropped wholesale and
   * every indirect branch into them fell through to a branch-to-0. Size it for
   * the real workload; the overflow is now loud (see spu_register_function). */
@@ -133,7 +178,7 @@ index 84b7ac96..4c08eb01 100644
  static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
  static uint32_t s_registry_count = 0;
  
-@@ -1590,7 +1640,11 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
+@@ -1590,7 +1678,11 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
   * walk, which is 1-3 entries (same LS addr across overlapping images).
   * Registration is startup-single-threaded; lookups treat the index as
   * read-only. Chain links store index+1 so zero-init means "empty". */
@@ -145,7 +190,7 @@ index 84b7ac96..4c08eb01 100644
  static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
-@@ -2448,7 +2502,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+@@ -2448,7 +2540,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
              }
              yz_lockstep_block_begin(ctx);
              spu_taskset_parked_add(ts, tid, wobj);
@@ -159,7 +204,7 @@ index 84b7ac96..4c08eb01 100644
              spu_taskset_parked_del(ts, tid);
              yz_lockstep_block_end(ctx);
              spu_ef_deliver_owed(ctx, wobj);
-@@ -2475,6 +2535,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+@@ -2475,6 +2573,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
  static int spu_smc_microstep(spu_context* ctx)
  {
      uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
@@ -167,7 +212,7 @@ index 84b7ac96..4c08eb01 100644
      /* Straight runs of quadword loads and stores (lqa/stqa/lqd/stqd) go through
       * a tight loop: no decode chain, no per-access probe. The WWS handler's
       * generated save and restore stubs are 76 of them and a `bi`, run on every
-@@ -2654,11 +2715,18 @@ static int spu_smc_microstep(spu_context* ctx)
+@@ -2654,11 +2753,18 @@ static int spu_smc_microstep(spu_context* ctx)
           * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
           * ordinary instruction the interpreter handles -- and with it the
           * decompression job it was running never completes. */

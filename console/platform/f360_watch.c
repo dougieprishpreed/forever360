@@ -41,6 +41,17 @@ extern void f360_rsx_watch(const char** phase, uint32_t counts[4]);
 extern void rsx_watch_extra(char* b, unsigned cap) __attribute__((weak));
 extern void f360_spu_watch_extra(char* b, unsigned cap) __attribute__((weak));
 extern int cellSpurs_walker_takes(void) __attribute__((weak));
+/* hw51: the GPU's progress, taken by the thread that owns the GPU's command stream (the renderer's backend worker, at
+ * each present: rsx_vulkan_backend.c vk_eng_present). xsdk_gpu_stats closes and reopens the CALLING thread's command
+ * window: hw50 called it here, on the watcher's thread, and took the worker's window from under it mid-draw (both hw50
+ * level runs: assertion "!window_open()" in open_window; the second hung in the exit's GPU close on the noise screen). */
+static XsdkGpuStats s_gpu_snap;
+static volatile unsigned s_gpu_snap_n;
+void f360_watch_gpu_tick(void)
+{
+    xsdk_gpu_stats(&s_gpu_snap);
+    s_gpu_snap_n++;
+}
 
 enum {
     PULSES = 2 * XSDK_HARDWARE_THREADS,   /* 0-5 at the default priority, 6-11 raised */
@@ -200,11 +211,11 @@ static uint32_t watcher(void* context)
                 (unsigned)g_f360_demand_commits);
         {   /* hw50: the GPU's progress (a swap's fence standing while swaps go on: the GPU stopped), the renderer, the
              * jobs. hw49's load stopped the whole console within 200 ms of a record that showed nothing amiss. */
-            XsdkGpuStats gs;
-            memset(&gs, 0, sizeof gs);
-            xsdk_gpu_stats(&gs);
-            n = put(b, n, sizeof b, "  gpu swaps %u fence %u landed %u kicks %u dwords %llu ring waits %u (%llu us)\n",
-                    (unsigned)gs.swaps, (unsigned)gs.swap_fence, (unsigned)gs.swap_fence_landed, (unsigned)gs.kicks,
+            XsdkGpuStats gs;   /* hw51: the snapshot of present s_gpu_snap_n (f360_watch_gpu_tick) */
+            const unsigned gs_n = s_gpu_snap_n;
+            memcpy(&gs, &s_gpu_snap, sizeof gs);
+            n = put(b, n, sizeof b, "  gpu at present %u: swaps %u fence %u landed %u kicks %u dwords %llu ring waits %u (%llu us)\n",
+                    gs_n, (unsigned)gs.swaps, (unsigned)gs.swap_fence, (unsigned)gs.swap_fence_landed, (unsigned)gs.kicks,
                     (unsigned long long)gs.dwords, (unsigned)gs.waits, (unsigned long long)gs.waited_us);
             static char x[512];
             if (rsx_watch_extra) { x[0] = 0; rsx_watch_extra(x, sizeof x); n = put(b, n, sizeof b, "  %s\n", x); }

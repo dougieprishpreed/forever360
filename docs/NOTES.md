@@ -2,6 +2,42 @@
 
 Newest first.
 
+## 2026-12-03: hw50 crashed twice in level 1 (its own watch line); hw51 staged
+
+The user: two runs crashed during level 1 play at different points, the first to the dashboard, the second frozen on a pixel-noise screen like the one before vulkan4xenon's splash. Both logs were on the USB (f360.prev.log is the first run's). Logs in work/hw50/console.
+
+**The cause: hw50's watch line.** Both runs end with assertion "!window_open()" in xsdk's open_window, called from xsdk_gpu_stats from the watcher (f360_watch.c, the GPU line hw50 added). xsdk_gpu_stats closes and reopens the *calling* thread's command window; on the watcher's thread it took the backend worker's window from under it mid-draw. The first run's worker then asserted in xsdk_gpu_reserve (vulkan4xenon draw_indexed) and the title exited to the dashboard. The second run's exit closed the GPU while the worker was recording ("!recording" in xsdk_gpu_fence, "present.open" in xsdk_present_begin, then "gpu: the GPU didn't finish: 0xC00000B5") and hung on the noise screen. hw49 had no such call, so hw49's load freeze is a separate thing, still unexplained.
+
+**What hw50's level said (100 s of play before the crash):**
+
+- **HUD batching gave nothing:** 73 runs of 73 quads, each run ended by another primitive.
+- **The walk asleep 26-32%** in two of three 10 s windows (busy 97% in the third): the game side limits most of the time.
+- **The main thread waits for image 5.** [jobprof]: the chain's walker waited at SYNCs 3.3-4.8 s of every 10 s, ~3,100-4,100 SYNCs, ~1 ms each; image 5 (an async single JOB, SPURS_JOB_ASYNC) ran ~2,900-3,200 jobs a 10 s at 2.1-2.3 ms each, ~1 a SYNC. Each ms off image 5 is up to ~26 ms a frame off the main thread.
+- **The jobs' hot blocks are their DMA** (hw49's block hints; work/hot51.py lists each):
+  - image 5: 46% in LS 0x14D8 (tag wait, then two GETs of 32 and 64 bytes), 16% 0xC84 (float loop)
+  - image 1: 70% in 0xA48 (its result PUT, up to 16 KB)
+  - image 2: 85% in 0x3D00 (two DMAs and tag waits)
+  - image 7: 63% 0x6B0 (a DMA); image 8: 58% 0x1478 (a DMA), 28% 0x1704 (two DMAs, tag wait)
+  - image 4: compute (0x3D38 34%, 0x900 28%)
+- The DMA path (spu_dma.h mfc_submit, mfc_do_transfer) reaches the copy past ~40 checks of debugging switches, and a GET's copy waits for its source's cache misses at once, where an SPU's DMA runs beside its code.
+
+**Built (hw51):**
+
+- **The watch's GPU line from a snapshot** the backend worker takes at each present (f360_watch_gpu_tick, called at the end of rsx_vulkan_backend.c vk_eng_present); the watcher only reads it. The line says which present it is from.
+- **DMA modes, an A/B in one run** (spu_dma.h mfc_lean_cmd; spu_channels.c spu_dma_mode_init; F360_DMA_FAST=0/1/2):
+  - mode 0: the long way, as before
+  - mode 1: a plain GET or PUT (GET/GETB/GETF, PUT/PUTB/PUTF, no class IDs) that no debugging switch, watch or probe looks at is copied straight, with the long way's checks: sizes and alignment, local store bounds, committed memory, reserved lines (a reserved line in a PUT's span: the long way), the overlay note and the PUT hook, the repeat watchdog (from the 64th identical transfer in a row: the long way)
+  - mode 2: as 1, and inside a SPURS job (spurs_job.c sets ctx->dma_defer) a GET of up to 4 KB is held, its source lines touched ahead (dcbt), and copied at the job's next tag wait, channel read, other channel write or end (spu_dma_job_end); a PUT, a GET not held, or the 17th held lands the held ones first, in order
+  - Any of the long way's debugging switches set: mode 0 throughout.
+  - The console: mode 0 until the first level plays (1800 frames), then modes 1, 2, 0 in turns of 10 s (spu_workload.c, at each [spuprof] report).
+- **New lines:** "[spuprof] job image N: DMA ... commands, MB, ms issuing them (us each); tag waits, ms" each 10 s; "[spuprof] DMA mode N these 10 s ...; so far: mode k s, frames a s, the chain's walker waiting %" (cellSpurs.c g_jw_wait_by_mode); "[spuprof] job image N by DMA mode, so far: mode k jobs, ms a job".
+- **HUD batching off** unless F360_HUD_BATCH=1.
+- PC tutorial with F360_DMA_FAST=2 throughout (work/run/pc51d): 150 s to flip 9000, all six captures (loading screens there), no DMA rejections, halts or assertions in the logs.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 ccfd1e2c1fa843422ac7f35b1816fcf4d4de2330 (8,425,472 bytes). Patches 0003, 0005, 0006 and 0007 regenerated (0003 had missed cellSpurs.c's changes since hw41; all ten reverse-apply, 84 files).
+
+**Read first in hw51's log:** the "DMA mode" line's frames a second and walker waiting by mode; "by DMA mode" for images 5, 1, 2, 7, 8; each image's DMA us a command. Then make the winning mode the default and go after what is left of image 5.
+
 ## 2026-12-03: hw49 froze the console at the level's first frame; hw50 staged
 
 The user: "It froze after the loading screen, before the level loaded." It had happened once or twice before in recent rounds; each time a reboot and a second try got past it, which overwrote the log. This time the console was powered off as it was. Logs in work/hw49/console.
