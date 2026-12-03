@@ -1341,7 +1341,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..73c9cbb4 100644
+index 400b2ba5..f520fb03 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1369,7 +1369,19 @@ index 400b2ba5..73c9cbb4 100644
      uint8_t* ls;
  
      /* Program counter (local store address, 0-0x3FFFF) */
-@@ -480,6 +490,43 @@ typedef struct spu_context {
+@@ -433,6 +443,11 @@ typedef struct spu_context {
+      * spu_coh_reserve_fast). Written under that lock, read by the context's
+      * own thread. */
+     int coh_listed;
++
++    /* forever360 (hw49): the local-store address of the block the lifted code entered last, where it was lifted with
++     * SPU_LIFT_PC_HINTS=1 (spu_lifter.py: each function's start and each branch target stores it, SPU_PC_HINT), for the
++     * console's sampler (spu_workload.c): hw48's link-register sampling saw most jobs only in their main function. */
++    volatile uint32_t pc_hint;
+ } spu_context;
+ 
+ /* event_status is written from more than one host thread: the SPU's own
+@@ -480,6 +495,43 @@ typedef struct spu_context {
  void spu_mfc_release(spu_context* ctx);
  void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
  
@@ -1413,7 +1425,7 @@ index 400b2ba5..73c9cbb4 100644
  static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
  {
      memset(ctx, 0, sizeof(*ctx));
-@@ -488,6 +535,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -488,6 +540,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -1434,7 +1446,7 @@ index 400b2ba5..73c9cbb4 100644
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -530,7 +591,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -530,7 +596,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * runs through here). SPU_LS_FAST swaps each word with a bswap; on an SSSE3
   * x86 host SPU_LS_VEC (below) does the whole BE<->LE quadword swizzle as one
   * byte-shuffle, as rev32 does on NEON, with the same per-lane _u32 semantics. */
@@ -1447,7 +1459,7 @@ index 400b2ba5..73c9cbb4 100644
  #include <stdlib.h>
  #define SPU_BSWAP32(x) _byteswap_ulong(x)
  #define SPU_LS_FAST 1
-@@ -1051,6 +1116,14 @@ void spu_direct_init(void);
+@@ -1051,6 +1121,14 @@ void spu_direct_init(void);
  #    define SPU_DIRECT_TAILCALLS 1
  #  endif
  #endif
@@ -1462,7 +1474,7 @@ index 400b2ba5..73c9cbb4 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1081,6 +1154,14 @@ void spu_direct_init(void);
+@@ -1081,6 +1159,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -1560,7 +1572,7 @@ index 49bc2b94..4a9e4f33 100644
              if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
                  void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 9691a152..4fd5593e 100644
+index 9691a152..7a57431d 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -54,6 +54,8 @@ static inline void spu_arch_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST
@@ -1999,7 +2011,7 @@ index 9691a152..4fd5593e 100644
  
  /* ---- Phase 3: borrow-generate extended ---- */
  static inline u128 spu_bgx_ref(u128 a, u128 b, u128 t) {
-@@ -2493,4 +2500,113 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
+@@ -2493,4 +2500,115 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
  static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  #endif
  
@@ -2103,6 +2115,8 @@ index 9691a152..4fd5593e 100644
 +    return spu_ls_read32(ctx, lsa & SPU_LS_MASK & ~0xFu);
 +}
 +#endif
++/* forever360 (hw49): a lifted block's entry (spu_lifter.py SPU_LIFT_PC_HINTS=1) */
++#define SPU_PC_HINT(c, a) ((c)->pc_hint = (uint32_t)(a))
 +/* SPU_PREF_CHECK (a test build): each shadow checked against its register where the lifted code uses it. */
 +#if defined(SPU_PREF_CHECK)
 +void spu_pref_mismatch(const spu_context* ctx, unsigned reg, uint32_t shadow, uint32_t pc);
@@ -3014,7 +3028,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..b39f5ed1 100644
+index f922b745..1003f4f0 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3179,7 +3193,7 @@ index f922b745..b39f5ed1 100644
              }
          }
      }
-@@ -1467,6 +1586,203 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,208 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3214,6 +3228,7 @@ index f922b745..b39f5ed1 100644
 +static struct { spu_context* volatile ctx; volatile int image; } s_sj[SJ_RUNNERS];
 +static unsigned short* s_sj_hist[SJ_IMAGES];
 +static unsigned s_sj_samples[SJ_IMAGES];
++static volatile int s_sj_hinted;   /* hw49: the jobs carry PC hints */
 +static void* sp_thread(void* arg);
 +static void sp_start(void)
 +{
@@ -3265,7 +3280,10 @@ index f922b745..b39f5ed1 100644
 +            if (!c || im <= 0 || im >= SJ_IMAGES) continue;
 +            if (!s_sj_hist[im]) s_sj_hist[im] = (unsigned short*)calloc(SP_BUCKETS, sizeof(unsigned short));
 +            if (!s_sj_hist[im]) continue;
-+            const uint32_t lr = ((volatile const uint32_t*)&c->gpr[0])[0] & 0x3FFFFu;
++            /* hw49: the block entered last where the jobs were lifted with PC hints, else the link register */
++            const uint32_t hint = c->pc_hint;
++            const uint32_t lr = (hint ? hint : ((volatile const uint32_t*)&c->gpr[0])[0]) & 0x3FFFFu;
++            if (hint) s_sj_hinted = 1;
 +            unsigned short* const h = &s_sj_hist[im][lr >> 4];
 +            if (*h < 0xFFFFu) (*h)++;
 +            s_sj_samples[im]++;
@@ -3364,7 +3382,8 @@ index f922b745..b39f5ed1 100644
 +        if (!h || !s_sj_samples[im]) continue;
 +        char b[700];
 +        size_t n = (size_t)snprintf(b, sizeof b, "[spuprof] job image %d: %u samples (~1 a ms a worker running it), by the "
-+                                    "last call's return address:", im, s_sj_samples[im]);
++                                    "%s:", im, s_sj_samples[im],
++                                    s_sj_hinted ? "block entered last (local-store address)" : "last call's return address");
 +        for (int k = 0; k < 16 && n < sizeof b; k++) {
 +            unsigned best = SP_BUCKETS;
 +            for (unsigned j = 0; j < SP_BUCKETS; j++)
@@ -3383,7 +3402,7 @@ index f922b745..b39f5ed1 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1795,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1800,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3395,7 +3414,7 @@ index f922b745..b39f5ed1 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2004,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2009,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -3412,7 +3431,7 @@ index f922b745..b39f5ed1 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..d8bacc4b 100644
+index 9beb8932..50822a75 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -3502,13 +3521,14 @@ index 9beb8932..d8bacc4b 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +406,16 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +406,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
 -    spu_run_with_halt(entry, &ctx);
 +#if defined(F360_CONSOLE)
 +    /* forever360 (hw48): the running job for the sampler (spu_workload.c f360_spu_job_running) */
++    ctxp->pc_hint = 0;   /* hw49: until the job's code enters its first block */
 +    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
 +      f360_spu_job_running(ctxp, image_id, spurs_job_spu_num_get()); }
 +#endif
@@ -3520,7 +3540,7 @@ index 9beb8932..d8bacc4b 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +423,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +424,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -3543,7 +3563,7 @@ index 9beb8932..d8bacc4b 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +443,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +444,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -3569,7 +3589,7 @@ index 9beb8932..d8bacc4b 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +464,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +465,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -3578,7 +3598,7 @@ index 9beb8932..d8bacc4b 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +479,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +480,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -5236,7 +5256,7 @@ index 3a022815..857aff65 100644
      write_be32(zone_addr, (uint32_t)standard_minutes);
      write_be32(dst_addr, (uint32_t)daylight_minutes);
 diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
-index 4610a361..05c80f38 100644
+index 4610a361..58075e92 100644
 --- a/tools/spu_lifter.py
 +++ b/tools/spu_lifter.py
 @@ -119,8 +119,10 @@ void spu_halt(spu_context* ctx);
@@ -5250,12 +5270,15 @@ index 4610a361..05c80f38 100644
  
  /* Execution trace (only emitted when the lifter was invoked with --trace). */
  void spu_trace_init(const char* path);
-@@ -505,6 +507,12 @@ class SPULifter:
+@@ -505,6 +507,15 @@ class SPULifter:
          self.branch_targets: set[int] = set()
          self.unsupported: dict[str, int] = {}
          self.trace = trace
 +        # forever360 (hw41): preferred-word shadows (_P, _shadow_def); SPU_LIFT_SHADOW=0 lifts without them
 +        self.shadow = os.environ.get("SPU_LIFT_SHADOW", "1") != "0"
++        # forever360 (hw49): SPU_LIFT_PC_HINTS=1: each function's start and each label stores its local-store address
++        # in ctx->pc_hint (SPU_PC_HINT), for a sampler to see which loop runs (one store a block entered)
++        self.pc_hints = os.environ.get("SPU_LIFT_PC_HINTS", "0") == "1"
 +        self._sh_valid: set = set()
 +        self._sh_used: set = set()
 +        self._sh_pre: list = []
@@ -5263,17 +5286,21 @@ index 4610a361..05c80f38 100644
          # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
          # Lets multiple lifted SPU images link into one binary without collisions
          # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
-@@ -557,25 +565,39 @@ class SPULifter:
+@@ -557,25 +568,43 @@ class SPULifter:
          # each merged chunk entry hands back to the drain when one is pending.
          merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
          last_insn = None
 +        self._sh_valid = set()   # forever360 (hw41): registers whose p<N> holds the preferred word here
 +        self._sh_used = set()
++        if self.pc_hints:   # forever360 (hw49)
++            func.body_lines.append(f"    SPU_PC_HINT(ctx, {self._pc(start)});")
          for insn in insns:
              if insn.addr < start or insn.addr >= end:
                  continue
              if insn.addr in internal or insn.addr in merged_starts:
                  func.body_lines.append(f"loc_{insn.addr:08X}:")
++                if self.pc_hints:   # forever360 (hw49)
++                    func.body_lines.append(f"    SPU_PC_HINT(ctx, {self._pc(insn.addr)});")
 +                self._sh_valid.clear()   # forever360 (hw41): a join: what the other paths left is unknown
              if insn.addr in merged_starts:
                  func.body_lines.append(
@@ -5303,7 +5330,7 @@ index 4610a361..05c80f38 100644
  
          # Fall-through chaining: if the final instruction does NOT unconditionally
          # end the basic block (i.e. it's a normal op, a call brsl/bisl, or a
-@@ -652,6 +674,132 @@ class SPULifter:
+@@ -652,6 +681,132 @@ class SPULifter:
          return None
  
      # ------------------------------------------------------------------ #
@@ -5436,7 +5463,7 @@ index 4610a361..05c80f38 100644
      def _translate(self, insn: SPUInstruction, func: LiftedFunction) -> str:
          mn = insn.mnemonic
          ops = _ops(insn.operands)
-@@ -714,7 +862,7 @@ class SPULifter:
+@@ -714,7 +869,7 @@ class SPULifter:
          # SPU at the faulty data; emitting a no-op here let bad data sail
          # into silent million-iteration wedges. Honor the halt with a log.
          if mn in ("hgti", "hlgti", "heqi", "hgt", "hlgt", "heq"):
@@ -5445,7 +5472,7 @@ index 4610a361..05c80f38 100644
              if mn == "heqi":
                  cond = f"(int32_t){pw(ra())} == (int32_t)({_imm(ops[2])})"
              elif mn == "hgti":
-@@ -873,11 +1021,11 @@ class SPULifter:
+@@ -873,11 +1028,11 @@ class SPULifter:
          if mn == "lqd":
              disp, base = _disp_base(ops[1])
              if disp is not None:
@@ -5459,7 +5486,7 @@ index 4610a361..05c80f38 100644
          if mn in ("lqa", "lqr"):
              # lqr's address is pc-relative (the disassembler gives it absolute): under --reloc it moves with the code
              a = self._pc(int(_imm(ops[1]), 0)) if mn == "lqr" and self.reloc else _imm(ops[1])
-@@ -886,20 +1034,40 @@ class SPULifter:
+@@ -886,20 +1041,40 @@ class SPULifter:
              a = self._pc(int(_imm(ops[1]), 0)) if mn == "stqr" and self.reloc else _imm(ops[1])
              return f"spu_ls_write128(ctx, {a}, {g(rt())});"
          if mn == "lqx":
@@ -5503,7 +5530,7 @@ index 4610a361..05c80f38 100644
  
          # ---- branches ----
          if mn in ("br", "bra"):
-@@ -987,11 +1155,13 @@ class SPULifter:
+@@ -987,11 +1162,13 @@ class SPULifter:
                  # A return through a NON-r0 link (compute_link_returns) must
                  # publish THAT register as the return PC: SPU_RET publishes r0,
                  # and spu_drain_call restarts dispatch when pc != return_pc.
@@ -5518,7 +5545,7 @@ index 4610a361..05c80f38 100644
                      f"g_spu_trampoline_fn = spu_indirect_branch; return;")
          # iret: interrupt return -> branch to the saved interrupt PC (SRR0).
          if mn == "iret":
-@@ -1011,7 +1181,7 @@ class SPULifter:
+@@ -1011,7 +1188,7 @@ class SPULifter:
              # here and its `bi $r0` returns via host return.
              # read the target BEFORE writing the link: rt may be the same register as ra
              rs, rr = ("const int32_t _rd = ctx->reloc_delta; ", " ctx->reloc_delta = _rd;") if self.reloc else ("", "")
@@ -5527,7 +5554,7 @@ index 4610a361..05c80f38 100644
                      f"int32_t _si = (int32_t)ctx->image_id; {rs}"
                      f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
                      f"spu_indirect_branch(ctx); spu_drain_call(ctx, {self._pc(addr + 4)}); "
-@@ -1021,7 +1191,7 @@ class SPULifter:
+@@ -1021,7 +1198,7 @@ class SPULifter:
              link_rt = insn.raw & 0x7F            # rt = link
              tgt_reg = (insn.raw >> 7) & 0x7F     # ra = target (the disassembler's last operand is rb, not the target)
              # read the target before writing the link: rt may alias ra
@@ -5536,7 +5563,7 @@ index 4610a361..05c80f38 100644
                      f"if ((ctx->event_status & ctx->event_mask) != 0) {{ "
                      f"{_ied}ctx->pc = _tg; "
                      f"g_spu_trampoline_fn = spu_indirect_branch; return; }} }}")
-@@ -1036,10 +1206,12 @@ class SPULifter:
+@@ -1036,10 +1213,12 @@ class SPULifter:
              # land on an unregistered mid-function PC.
              if (tgt_reg == "0" and addr not in self.bi_r0_jump) \
                      or addr in self.link_return:
@@ -5550,7 +5577,7 @@ index 4610a361..05c80f38 100644
                      f"g_spu_trampoline_fn = spu_indirect_branch; return; }}")
  
          # hint-for-branch: pure performance hint, safe to drop
-@@ -1057,8 +1229,12 @@ class SPULifter:
+@@ -1057,8 +1236,12 @@ class SPULifter:
      # ------------------------------------------------------------------ #
      def _cond(self, mn: str, reg: str) -> str:
          """Condition expression on preferred slot for conditional branches."""

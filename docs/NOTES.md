@@ -2,6 +2,55 @@
 
 Newest first.
 
+## 2026-12-03: hw48 on the console; hw49 staged
+
+Logs in work/hw48/console (the opening movie, menus, level 1 to ~3,700 flips). f360.prev.log on the USB is hw47's.
+
+**What hw48's console said:**
+
+- **Trusted write tracking:** 0 changes missed; ~95% of the level's texture checks skipped (139,000 of 146,000 a 600 flips). The textures part per draw fell 10.4 -> 6.5-7.4 us.
+- **The walk:**
+  - 75-78 us a draw (hw45: 87.7)
+  - frames 80-87 ms at 820-1,035 draws (hw45: ~85 at ~880)
+  - asleep ~20% of the time: waiting for the game's commands
+- **The game side now limits as much as the walk.** t1 a frame: ~20 ms of game code, ~18 ms running jobs itself, ~33 ms waiting for the job workers, ~8 ms in its flip waits.
+  - Job work: ~13.5 s every 10 s.
+  - The per-frame images (1, 2, 7, 8): ~43 ms of work a frame.
+  - The time-driven images (4, 5, 9): ~0.83 of a hardware thread, whatever the frame rate.
+  - Runner 1 (on hardware thread 0 with t1) ran the per-frame jobs 2-4x slower than the other runners.
+- **The probe: fp 8715de12 is the HUD**, a glyph or icon a draw:
+  - 6 vertices, alpha blended (0x302/0x303), no depth test
+  - textures 8x32 to 576x576, format 0xA7
+  - stride 24 (position float3, colour, texcoord)
+  - each quad in a vertex block of its own
+  - consecutive quads differ only in vertex constant c[3]
+  - its vertex program: pos = c0 x + c1 y + c2 z + c3 w, straight to o[0]
+  - 93 of 102 straight after another
+- **[spuprof] job images:**
+  - image 5: 96% under the call at LS 0x147C -> function 0xB68 -> 0xB78 (work/spu_jobs/lifted/kfjob_00547200)
+  - image 4: spread over calls at 0x4450, 0x0940, 0x44F0, 0x44A0, 0x44C0
+  - images 1, 2, 7, 8: inside their main function (LR 0x500), so the link register can't split them
+
+**Built (hw49):**
+
+- **HUD quads drawn as one** (rsx_draw_engine.c hud_begin, hud_try_append, hud_flush; rsx_be_thread.c g_rsx_be_pre_hook).
+  - A HUD-shaped draw's backend call is held: triangles from one array range, 3-12 vertices, one native stream, and a vertex program of the form pos = c[B] x + c[B+1] y + c[B+2] z + c[B+3] w straight to o[0] (checked once a program in its decompiled text).
+  - A next draw is appended at the top of sink_end_body when it has the same vertex count, no state register moved, every constant but c[B+3] the same, the fragment program's bytes, the texture addresses and the stream's layout the same. Its positions are moved by d, solving [c B, c B+1, c B+2] d = (c'[B+3] - c[B+3]) w (all four rows checked).
+  - The run is drawn before any call reaches the backend proxy's queue or waits on it, before a draw that doesn't match is set up, and at the present.
+  - F360_HUD_BATCH=0: each drawn alone.
+  - PC tutorial: both HUD vertex programs pass the form check, but its HUD quads seldom come back to back (runs of 1). The captures differ from hw46's only in the animated places; the text is the same.
+- **SPU jobs lifted with block hints** (spu_lifter.py SPU_LIFT_PC_HINTS=1, spu_context.pc_hint, SPU_PC_HINT). Each lifted function's start and each label stores its local-store address. The sampler counts that for the jobs ("[spuprof] job image N: ... by the block entered last"). work/spu_jobs was relifted with SPU_LIFT_PC_HINTS=1 (the copy without, work/spu_jobs_before_hw49); its code is the same but for the hints. **A relift without SPU_LIFT_PC_HINTS=1 drops them.**
+- **The list walker's share, an A/B in one run** (cellSpurs.c, SPURS_JOB_WALKER). On the console the walker (t1) takes a list's jobs in one 10 s and leaves them all to the workers in the next. [jobprof]'s walker line says which ("it took / left the workers a list's jobs these 10 s"). SPURS_JOB_WALKER=1: always takes (as before); 0: never.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 cc2cac726f552015118a36142e41ccfbe4eb6514 (8,417,280 bytes). Patches 0006 and 0007 regenerated, 84 of 84 files.
+
+**Read first in hw49's log:**
+
+- "HUD quads drawn as one": quads a run, and what ended the runs
+- "[spuprof] job image N ... block entered last": the hot blocks of images 1, 2, 4, 5, 7, 8
+- [jobprof] by 10 s, walker "took" against "left the workers": the waits at SYNC and list ends, and each runner's average
+- frame times, and the walk's asleep share
+
 ## 2026-12-02: hw47 on the console; hw48 staged
 
 Logs in work/hw47/console (the opening movie, menus, level 1 to ~3,900 flips). f360.prev.log on the USB is hw45's (hw46 was not run).
