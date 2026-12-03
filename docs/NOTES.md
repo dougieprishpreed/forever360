@@ -2,6 +2,40 @@
 
 Newest first.
 
+## 2026-12-03: hw49 froze the console at the level's first frame; hw50 staged
+
+The user: "It froze after the loading screen, before the level loaded." It had happened once or twice before in recent rounds; each time a reboot and a second try got past it, which overwrote the log. This time the console was powered off as it was. Logs in work/hw49/console.
+
+**What the files say:**
+
+- **The whole console stopped, not just the game.** The watch ring's last record is #289 at 59.8 s; its next was due 200 ms later.
+  - At #289 everything was going: every hardware thread's pulses, the flips (1825), the mixer and audio, the log's flushes.
+  - The log reaches the same moment: the flips-1800 report, the probe at frame 1809, then the level's set-up.
+  - The watcher (hardware thread 5, raised priority) stopped with the rest. f360_watch.c's rule: both stopping means the console stopped.
+- **Where:** the level's first frame, at the same steps as hw48's run, which went on:
+  - "Mode::Framework::loop() find memory leaks!!"
+  - SetTile 3-7 (the level's tiled targets)
+  - the first image-1 jobs ([rwh] #1-#12)
+  - "[rsx engine] surface 0:0x016B0000 1280x720 fmt 3"
+  - hw48 next made the second surface (0x033F0000) and went on; hw49 stopped before it.
+- **Not found:** the cause. Earlier load freezes in NOTES: hw17 ("froze while loading twice, at different points"), hw25, hw32 (the log's lock: fixed by the ring in hw33). A stop of the whole console within 200 ms points at something below the title: a GPU hang (a hung GPU can stall the bus and with it every hardware thread), or the kernel.
+- **hw49's job-list A/B** had turned to "leave the workers" at its first turn, ~5 s before the stop, as the level's per-frame job lists began. Nothing found makes that stop the console, but it was the one difference on that path.
+
+**Built (hw50):** hw49's changes, and:
+
+- **The watch's records doubled to 2 KB** (hw49's 1 KB cut the thread list short), each with:
+  - the GPU's progress (xsdk_gpu_stats): swaps, the last swap's fence and the one landed, kicks, dwords, the ring's waits. A fence standing while swaps go on would be the GPU stopping.
+  - the renderer: where the walk's thread and the backend's worker are ([where] names), the backend queue's head and tail, the frame count, a held HUD run, write tracking's kernel writes and waits
+  - each job runner's image and block (pc_hint) and link register; the sound engine task's state and link register
+  - whether the list walker takes jobs
+- **Write tracking closes a race with the kernel's file reads.** A page the kernel was about to write (rsx_wt_unprotect_range, before a file read into local memory) is not protected again for 64 frames. Before, the walk could protect it again while the loader's read into it was still running, so the kernel's copy met an inaccessible page. The level's load reads into local memory while the loading screen's textures are checked. The count of refusals is in the watch line.
+- **The band A/B is off** (F360_BAND_AB=1 for it): hw47 answered it, and the forced bands are vulkan4xenon's measuring path, not its tested one.
+- **The list walker's A/B begins only after 2,400 frames** (the first level's play): a load runs the walker as hw48 did.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 bac473727ac5f4b2262737dd5c9e8b3d2373bb4c (8,417,280 bytes). Patches 0006 and 0007 regenerated, 84 of 84 files.
+
+**If it freezes again:** power off without a second try, and bring f360_watch.txt and f360.log. The last records then say what the GPU, the renderer and the jobs were doing.
+
 ## 2026-12-03: hw48 on the console; hw49 staged
 
 Logs in work/hw48/console (the opening movie, menus, level 1 to ~3,700 flips). f360.prev.log on the USB is hw47's.

@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "xsdk/audio.h"
+#include "xsdk/gpu.h"   /* hw50: xsdk_gpu_stats */
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/thread.h"
@@ -35,11 +36,16 @@ volatile uint32_t g_f360_watch[F360_W_COUNT];
 const char* volatile g_f360_creating_name;
 
 extern void f360_rsx_watch(const char** phase, uint32_t counts[4]);
+/* hw50: the renderer's threads, the backend queue, a held HUD run (rsx_draw_engine.c); the job runners and the sound
+ * engine (spu_workload.c); whether the job lists' walker takes their jobs (cellSpurs.c) */
+extern void rsx_watch_extra(char* b, unsigned cap) __attribute__((weak));
+extern void f360_spu_watch_extra(char* b, unsigned cap) __attribute__((weak));
+extern int cellSpurs_walker_takes(void) __attribute__((weak));
 
 enum {
     PULSES = 2 * XSDK_HARDWARE_THREADS,   /* 0-5 at the default priority, 6-11 raised */
     RAISED = 15,                          /* read back as +4 (GUIDE.md, Threads): above the audio feeder's +1 */
-    RECORD = 1024, RING = 16,
+    RECORD = 2048, RING = 16,   /* hw50: 2 KB (hw49's 1 KB records cut the thread list short) */
     NAMES = 96, NAMES_AT = RECORD * RING, NAMES_BYTES = 4096,
     TICK_MS = 200,
 };
@@ -189,9 +195,27 @@ static uint32_t watcher(void* context)
                 (unsigned)g_f360_watch[F360_W_CREATING], g_f360_creating_name ? g_f360_creating_name : "-",
                 (unsigned)g_f360_watch[F360_W_CREATED], (unsigned)g_f360_watch[F360_W_STARTED],
                 (unsigned)g_f360_watch[F360_W_ENDED]);
-        n = put(b, n, sizeof b, "  exceptions passed on %u (last %08X at %08X), demand commits %u\n ",
+        n = put(b, n, sizeof b, "  exceptions passed on %u (last %08X at %08X), demand commits %u\n",
                 (unsigned)g_f360_exc_passed, (unsigned)g_f360_exc_code, (unsigned)g_f360_exc_iar,
                 (unsigned)g_f360_demand_commits);
+        {   /* hw50: the GPU's progress (a swap's fence standing while swaps go on: the GPU stopped), the renderer, the
+             * jobs. hw49's load stopped the whole console within 200 ms of a record that showed nothing amiss. */
+            XsdkGpuStats gs;
+            memset(&gs, 0, sizeof gs);
+            xsdk_gpu_stats(&gs);
+            n = put(b, n, sizeof b, "  gpu swaps %u fence %u landed %u kicks %u dwords %llu ring waits %u (%llu us)\n",
+                    (unsigned)gs.swaps, (unsigned)gs.swap_fence, (unsigned)gs.swap_fence_landed, (unsigned)gs.kicks,
+                    (unsigned long long)gs.dwords, (unsigned)gs.waits, (unsigned long long)gs.waited_us);
+            static char x[512];
+            if (rsx_watch_extra) { x[0] = 0; rsx_watch_extra(x, sizeof x); n = put(b, n, sizeof b, "  %s\n", x); }
+            if (f360_spu_watch_extra) {
+                x[0] = 0;
+                f360_spu_watch_extra(x, sizeof x);
+                n = put(b, n, sizeof b, "  %s list walker %s\n", x,
+                        cellSpurs_walker_takes ? (cellSpurs_walker_takes() ? "takes jobs" : "leaves them") : "?");
+            }
+        }
+        n = put(b, n, sizeof b, " ");
         for (unsigned i = 0; i < RH_TRAIL_SLOTS; i++) {
             const rh_trail* tr = &g_rh_trail[i];
             if (!tr->hle_calls && !tr->sc_calls) continue;

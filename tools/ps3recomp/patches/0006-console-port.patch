@@ -3028,7 +3028,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..1003f4f0 100644
+index f922b745..1a25011c 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3193,7 +3193,7 @@ index f922b745..1003f4f0 100644
              }
          }
      }
-@@ -1467,6 +1586,208 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,6 +1586,229 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3239,6 +3239,27 @@ index f922b745..1003f4f0 100644
 +    pthread_attr_setstacksize(&a, 64u << 10);
 +    if (pthread_create(&t, &a, sp_thread, NULL) == 0) pthread_detach(t);
 +    pthread_attr_destroy(&a);
++}
++/* forever360 (hw50): the job runners and the sound engine for the console's watch record (platform/f360_watch.c) */
++void f360_spu_watch_extra(char* b, unsigned cap)
++{
++    size_t n = 0;
++    if (!b || !cap) return;
++    b[0] = 0;
++    for (int r = 0; r < SJ_RUNNERS && n < cap; r++) {
++        spu_context* const c = __atomic_load_n(&s_sj[r].ctx, __ATOMIC_ACQUIRE);
++        if (!c) continue;
++        const uint32_t hint = c->pc_hint, lr = ((volatile const uint32_t*)&c->gpr[0])[0];
++        n += (size_t)snprintf(b + n, cap - n, "runner %d image %d at %05X (lr %05X); ", r, s_sj[r].image,
++                              (unsigned)(hint & 0x3FFFFu), (unsigned)(lr & 0x3FFFFu));
++    }
++    for (int i = 0; i < SP_TASKS && n < cap; i++) {
++        spu_context* const c = s_sp[i].ctx;
++        if (!c) continue;
++        n += (size_t)snprintf(b + n, cap - n, "task %08X %s lr %05X; ", (unsigned)s_sp[i].taskset,
++                              s_sp[i].parked ? "waiting" : "running",
++                              (unsigned)(((volatile const uint32_t*)&c->gpr[0])[0] & 0x3FFFFu));
++    }
 +}
 +void f360_spu_job_running(void* ctx, int image, unsigned runner)
 +{
@@ -3402,7 +3423,7 @@ index f922b745..1003f4f0 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1800,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1479,6 +1821,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3414,7 +3435,7 @@ index f922b745..1003f4f0 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2009,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2030,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
