@@ -215,7 +215,7 @@ index f231ea26..18343ef9 100644
          if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
              usleep(5000);
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 5f8a2fa2..a10cb61e 100644
+index 5f8a2fa2..90fa8b13 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -38,7 +38,14 @@ static double pad_clock(unsigned long long t0_ms)
@@ -361,7 +361,33 @@ index 5f8a2fa2..a10cb61e 100644
  #elif PAD_BACKEND_SDL2
      pad_poll_sdl2();
  #endif
-@@ -1493,6 +1599,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1207,6 +1313,25 @@ emit:
+         for (int _i = 0; _i < CELL_PAD_MAX_CODES; _i++)                    /* button[] u16 */
+             vm_write16((unsigned long long)ea + 4 + (unsigned int)_i * 2, data->button[_i]);
+     }
++    {   /* forever360 (hw52): what the game read from the pads each 10 s, for screens that take no input (hw51: stuck
++         * on the RoboKing screen after two levels, frames going on, the main thread asleep 57%) */
++        static unsigned s_rd[4], s_live[4];
++        static u32 s_seen[4];
++        static unsigned long long s_t0;
++        extern unsigned long long ps3_ms_now(void);
++        const u32 p = port_no & 3u;
++        s_rd[p]++;
++        if (data->len > 0) { s_live[p]++; s_seen[p] |= ((u32)data->button[2] << 16) | (u32)data->button[3]; }
++        const unsigned long long now = ps3_ms_now();
++        if (!s_t0) s_t0 = now;
++        if (now - s_t0 >= 10000ull) {
++            fprintf(stderr, "[pad] the last 10 s: port 0 read %u times (%u with data, buttons seen %08X, setting %X), "
++                    "port 1 %u (%u, %08X, %X)\n", s_rd[0], s_live[0], (unsigned)s_seen[0], (unsigned)s_port_setting[0],
++                    s_rd[1], s_live[1], (unsigned)s_seen[1], (unsigned)s_port_setting[1]);
++            for (int i = 0; i < 4; i++) { s_rd[i] = s_live[i] = 0; s_seen[i] = 0; }
++            s_t0 = now;
++        }
++    }
+     return CELL_OK;
+ }
+ 
+@@ -1493,6 +1618,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
          vib.wRightMotorSpeed = (WORD)hi;
          if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
      }
@@ -1341,7 +1367,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..d5acaac2 100644
+index 400b2ba5..28d02de3 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1369,7 +1395,7 @@ index 400b2ba5..d5acaac2 100644
      uint8_t* ls;
  
      /* Program counter (local store address, 0-0x3FFFF) */
-@@ -433,7 +443,18 @@ typedef struct spu_context {
+@@ -433,7 +443,22 @@ typedef struct spu_context {
       * spu_coh_reserve_fast). Written under that lock, read by the context's
       * own thread. */
      int coh_listed;
@@ -1383,12 +1409,16 @@ index 400b2ba5..d5acaac2 100644
 +     * SPURS job runs (spurs_job.c); dma_npend GETs held, in dma_pend. */
 +    uint32_t dma_defer, dma_npend;
 +    struct { uint32_t lsa, ea, size; } dma_pend[16];
++    /* forever360 (hw52): this thread's g_spu_trampoline_fn, for spu_drain_call; set by the SPURS job runner (spurs_job.c)
++     * on the thread that runs the job, NULL elsewhere (the thread-local looked up as before). On xSDK each thread-local
++     * access is an __emutls_get_address call, and spu_drain_call ran one after every lifted call. */
++    void (**tramp_slot)(struct spu_context*);
  } spu_context;
 +#define SPU_DMA_DEFER_ON 0x44454652u
  
  /* event_status is written from more than one host thread: the SPU's own
   * (Sn from a list stall, Tg, its own Lr poll, WrEventAck) and others (a PPU
-@@ -480,6 +501,52 @@ typedef struct spu_context {
+@@ -480,6 +505,52 @@ typedef struct spu_context {
  void spu_mfc_release(spu_context* ctx);
  void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
  
@@ -1407,7 +1437,7 @@ index 400b2ba5..d5acaac2 100644
 +static inline spu_context* spu_context_alloc(int zeroed)
 +{
 +    spu_context* const c = spu_context_alloc_raw(zeroed);
-+    if (c) { c->dma_defer = 0; c->dma_npend = 0; }
++    if (c) { c->dma_defer = 0; c->dma_npend = 0; c->tramp_slot = 0; }
 +    return c;
 +}
 +static inline spu_context* spu_context_alloc_raw(int zeroed)
@@ -1441,7 +1471,7 @@ index 400b2ba5..d5acaac2 100644
  static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
  {
      memset(ctx, 0, sizeof(*ctx));
-@@ -488,6 +555,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -488,6 +559,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -1462,7 +1492,7 @@ index 400b2ba5..d5acaac2 100644
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -530,7 +611,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -530,7 +615,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * runs through here). SPU_LS_FAST swaps each word with a bswap; on an SSSE3
   * x86 host SPU_LS_VEC (below) does the whole BE<->LE quadword swizzle as one
   * byte-shuffle, as rev32 does on NEON, with the same per-lane _u32 semantics. */
@@ -1475,7 +1505,7 @@ index 400b2ba5..d5acaac2 100644
  #include <stdlib.h>
  #define SPU_BSWAP32(x) _byteswap_ulong(x)
  #define SPU_LS_FAST 1
-@@ -1051,6 +1136,14 @@ void spu_direct_init(void);
+@@ -1051,6 +1140,14 @@ void spu_direct_init(void);
  #    define SPU_DIRECT_TAILCALLS 1
  #  endif
  #endif
@@ -1490,7 +1520,7 @@ index 400b2ba5..d5acaac2 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1081,6 +1174,14 @@ void spu_direct_init(void);
+@@ -1081,6 +1178,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -1676,7 +1706,7 @@ index 8c4ccaa8..9bb988fc 100644
          /* WWS Run-promotion gate probe: after kCommandsExecuted the job manager
           * only calls ChangeLoadToRunJob if `ceq(RdTagStat, tagMask)` holds, i.e.
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index 49bc2b94..4a9e4f33 100644
+index 49bc2b94..afe2ae0c 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
 @@ -149,9 +149,13 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
@@ -1693,7 +1723,7 @@ index 49bc2b94..4a9e4f33 100644
      /* Read the live gate each hop. -1 still takes the original initialization
       * path; a callee can enable lockstep before the next checkpoint. */
      if (g_yz_lockstep_on != 0) yz_lockstep_tick(ctx);
-@@ -555,7 +559,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+@@ -555,12 +559,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
      f.prev = 0; f.depth = 0; f.image_id = 0;
      /* Nested contexts/drains share this thread's cursor. Only its address is
       * stable across guest calls and IRQ longjmps, never the stored contents. */
@@ -1704,6 +1734,12 @@ index 49bc2b94..4a9e4f33 100644
      /* The pending-transfer slot is thread-local, and on Darwin every access
       * to a thread-local is a call to the TLV resolver. The slot's address is
       * fixed for the life of this host thread, and a drain never leaves its
+      * thread, so resolve it once per drain instead of once per access. */
+-    void (**const tramp)(spu_context*) = &g_spu_trampoline_fn;
++    void (**const tramp)(spu_context*) = ctx->tramp_slot ? ctx->tramp_slot : &g_spu_trampoline_fn;   /* hw52 */
+ 
+ #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = outer_ret_pc; } while (0)
+     for (;;) {
 @@ -574,6 +580,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
              void (*fn)(spu_context*) = *tramp;
              *tramp = 0;
@@ -3670,7 +3706,7 @@ index f922b745..8cb9f173 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..20abd127 100644
+index 9beb8932..6b01275e 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -3760,7 +3796,7 @@ index 9beb8932..20abd127 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +406,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +406,22 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -3773,7 +3809,9 @@ index 9beb8932..20abd127 100644
 +#endif
 +    ctxp->dma_npend = 0;   /* forever360 (hw51): spu_dma.h's held GETs (DMA mode 2), for the job's run */
 +    ctxp->dma_defer = SPU_DMA_DEFER_ON;
++    ctxp->tramp_slot = &g_spu_trampoline_fn;   /* hw52: this runner's, for the job's drains */
 +    spu_run_with_halt(entry, ctxp);
++    ctxp->tramp_slot = 0;
 +    { extern void spu_dma_job_end(spu_context* ctx); spu_dma_job_end(ctxp); }
 +#if defined(F360_CONSOLE)
 +    { extern void f360_spu_job_running(void* ctx, int image, unsigned runner);
@@ -3782,7 +3820,7 @@ index 9beb8932..20abd127 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +427,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +429,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -3805,7 +3843,7 @@ index 9beb8932..20abd127 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +447,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +449,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -3831,7 +3869,7 @@ index 9beb8932..20abd127 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +468,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +470,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -3840,7 +3878,7 @@ index 9beb8932..20abd127 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +483,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +485,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  

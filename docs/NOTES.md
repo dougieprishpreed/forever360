@@ -2,6 +2,31 @@
 
 Newest first.
 
+## 2026-12-04: hw51 on the console (two levels, ~15 min); hw52 staged
+
+The user played two levels. Reports: stuck on the RoboKing screen after the second level (could not back out or select); the bottom-left item view shows no objects; the end-of-level screen shows no planet model after the King tosses it up; the Queen movie (QUEEN_01) flickered heavily, unlike the movies before it. Logs in work/hw51/console.
+
+**What hw51's console said:**
+
+- **No crash; the GPU line's fix held** (the watch ran to the end).
+- **The DMA A/B (~860 s)**, each job image's time a job by mode: image 5 2.183 ms (mode 0) / 2.058 (lean) / 2.073 (held GETs); image 8 0.500 / 0.463 / 0.469; image 2 0.338 / 0.318 / 0.321; image 7 0.144 / 0.134 / 0.139; image 1 0.130 / 0.127 / 0.128. The lean way saves 5-7%; holding GETs adds nothing (dcbt in 4 KB pages, as [[xsdk-machine-costs]] said).
+- **DMA is not image 5's cost:** 197,800 commands a 10 s, 2.3 us each (0.45 s) plus 54 ms in tag waits, ~8% of image 5's ~6 s. Yet hw49-51's block hints put 46% under LS 0x14D8 (a tag wait, two GETs, ~60 other instructions), ~29 us a loop pass. Not explained: hw52 marks the time inside channel calls.
+- **The RoboKing screen:** after level 2 the Queen movie played (7.7 s) and closed, the save completed, then the screen ran at ~31 frames a second with the main thread asleep 57% (sys_timer_usleep from 0x36B6B4) and its game code 11%. Not a hang: the game waited for something not found yet. hw52 logs what the game reads from the pads each 10 s.
+- **The item view and the planet:** no partial (scissored) clears happened in the whole run, and the GPU's passes are 1280x720 plus the 320x180 / 640x360 blur chain only: the item view's object is drawn into the main target. Not diagnosed yet.
+- **xSDK findings check** (the pasted cross-project list, on the hw51 ELF): .text 6.3 MB, 0 far-branch stubs; no libgcc parity/popcount/64-bit divide calls; libm rounding only in cold code; 0 GPR/FPR stack round trips in the hot lifted job functions; duplicate bodies 0.02 MB; unresolved NIDs only at init (0xA121A224, 0x7A0A83C4, 0x698897F8, 0x69793952). Open: 3,109 functions call __emutls_get_address, all 4,631 lifted-SPU sites for g_spu_trampoline_fn; guest main memory in 4 KB pages; no link map kept per build.
+
+**Built (hw52):**
+
+- **Lean DMA by default** on the console (spu_dma_mode_init: mode 1; F360_DMA_FAST=0/2 for the others); the A/B and its turns are over.
+- **The jobs' drains without emutls:** spu_context.tramp_slot holds the runner thread's g_spu_trampoline_fn (spurs_job.c sets it around the run); spu_drain_call uses it, so a job's lifted call no longer looks the thread-local up (one __emutls_get_address call each before). Other contexts: as before.
+- **Channel-call markers for the sampler:** spu_wrch_u32 / spu_rdch_u32 set pc_hint to 0x3E000 + channel x 16 (writes) or 0x3D000 + channel x 16 (reads) while inside, for contexts with hints (the jobs), so "[spuprof] job image N" splits block 0x14D8's time.
+- **[pad] line each 10 s:** reads, reads with data, buttons seen and the port setting, ports 0 and 1.
+- PC tutorial (work/run/pc52a, F360_DMA_FAST=1): 150 s to flip 9000, all 18 captures, no DMA rejections, halts or assertions; [pad] lines print (port 0, 313 reads a 10 s).
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 e6e1fe96a116a413d9c6347dc7aaad31856b156a. Patches regenerated.
+
+**Read first in hw52's log:** [jobprof] image 5's ms a job against hw51's 2.06 (lean); "[spuprof] job image 5" for the 3E/3D buckets; [pad] lines around any stuck screen. Next: the item view and planet (draw census of that view), the movie flicker (the movie buffers 0x23B70000.. and write tracking), then the bigger steps: the walk's per-draw work onto the backend worker (idle ~70%), guest memory in 64 KB pages, emutls out of the sound engine's drains.
+
 ## 2026-12-03: hw50 crashed twice in level 1 (its own watch line); hw51 staged
 
 The user: two runs crashed during level 1 play at different points, the first to the dashboard, the second frozen on a pixel-noise screen like the one before vulkan4xenon's splash. Both logs were on the USB (f360.prev.log is the first run's). Logs in work/hw50/console.
