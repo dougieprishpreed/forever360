@@ -56,17 +56,60 @@ static const struct { uint32_t addr, size; } k_rsx_spans[] = {
 };
 static NTSTATUS s_rsx_status[2];
 
+/* forever360 (hw53): the EBOOT's data and the game's heap (user memory) in 64 KB pages (MEM_LARGE_PAGES): a miss there
+ * cost 316 ns in 4 KB pages and 200 in 64 KB ([bench], xsdk-machine-costs), and isaac360 took 2-7% off its CPU so. A
+ * page's size is its reservation's, so these ranges are reserved so and every commit in them is of whole 64 KB pages
+ * (commit_chunk's demand chunk already is; rh_commit rounds out; rh_decommit_lazy rounds in). A self-test first, on
+ * memory of its own; failing it, or a range's large reservation, leaves 4 KB pages as before. RSX local memory stays in
+ * 4 KB pages: write tracking protects it a page at a time. */
+static int s_large_test = -1;           /* -1 not run, 0 failed, 1 passed */
+static uint8_t s_large[N_RANGES];
+static int rh_large_wanted(uint32_t addr) { return addr == 0x004B0000u || addr == 0x10000000u; }
+static int rh_large_at(uint32_t a)
+{
+    for (unsigned i = 0; i < N_RANGES; i++)
+        if (s_large[i] && a - k_ranges[i].addr < k_ranges[i].size) return 1;
+    return 0;
+}
+static void rh_large_selftest(void)
+{
+    void* b = NULL;
+    uint32_t sz = 0x20000u;
+    s_large_test = 0;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&b, &sz, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0)) || !b) return;
+    void* c = b;
+    uint32_t cs = 0x10000u;
+    if (NT_SUCCESS(NtAllocateVirtualMemory(&c, &cs, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0))) {
+        volatile uint32_t* const w = (volatile uint32_t*)b;
+        w[0] = 0x6400F360u;
+        w[0x3FFF] = 0x12345678u;
+        s_large_test = w[0] == 0x6400F360u && w[0x3FFF] == 0x12345678u;
+    }
+    void* f = b;
+    uint32_t fs = 0;
+    (void)NtFreeVirtualMemory(&f, &fs, MEM_RELEASE, 0);
+}
+
 void xsdk_title_preheap(void);
 void xsdk_title_preheap(void)
 {
+    rh_large_selftest();
     for (unsigned i = 0; i < N_RANGES; i++) {
         void* base = (void*)(uintptr_t)k_ranges[i].addr;
         uint32_t size = k_ranges[i].size;
-        s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE, PAGE_READWRITE, 0);
+        s_large[i] = 0;
+        if (s_large_test == 1 && rh_large_wanted(k_ranges[i].addr)) {
+            s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
+            if (NT_SUCCESS(s_status[i])) s_large[i] = 1;
+            base = (void*)(uintptr_t)k_ranges[i].addr;
+            size = k_ranges[i].size;
+        }
+        if (!s_large[i]) s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE, PAGE_READWRITE, 0);
         if (NT_SUCCESS(s_status[i]) && k_ranges[i].commit) {
             base = (void*)(uintptr_t)k_ranges[i].addr;
             size = k_ranges[i].commit;
-            s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+            s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | (s_large[i] ? MEM_LARGE_PAGES : 0u),
+                                                  PAGE_READWRITE, 0);
         }
     }
     /* The RSX spans are committed by rh_memory_init, after the fault handler is up, and only if pages can't come on
@@ -107,6 +150,9 @@ void rh_memory_init(void)
         uint32_t size = k_rsx_spans[i].size;
         s_rsx_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
     }
+    xsdk_log_write("[rehost] guest memory in 64 KB pages (hw53): self-test %s; the EBOOT's data %s, the game's heap %s",
+                   s_large_test == 1 ? "passed" : "FAILED", rh_large_at(0x004B0000u) ? "yes" : "no",
+                   rh_large_at(0x10000000u) ? "yes" : "no");
     xsdk_log_write("[rehost] memory on first touch: self-test %s (%u demand commit, read %08X %08X) -> %s",
                    ok ? "passed" : "FAILED", (unsigned)(g_f360_demand_commits - before), (unsigned)got0, (unsigned)got1,
                    s_lazy ? "the game's heap and the RSX spans take pages as they're touched"
@@ -131,6 +177,12 @@ void rh_decommit_lazy(uint32_t addr, uint32_t size)
     if (!s_lazy || addr < 0x10000000u || addr + size > RH_SELFTEST_PAGE) return;
     void* base = (void*)(uintptr_t)addr;
     uint32_t bytes = size;
+    if (rh_large_at(addr)) {   /* hw53: whole 64 KB pages inside the range only */
+        const uint32_t lo = (addr + 0xFFFFu) & ~0xFFFFu, hi = (addr + size) & ~0xFFFFu;
+        if (hi <= lo) return;
+        base = (void*)(uintptr_t)lo;
+        bytes = hi - lo;
+    }
     (void)NtFreeVirtualMemory(&base, &bytes, MEM_DECOMMIT, 0);
 }
 
@@ -333,9 +385,12 @@ int rh_commit(uint32_t addr, uint32_t size)
 {
     {   extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);   /* hw42: the kernel may write it next */
         rsx_wt_unprotect_range(addr, size); }
-    void* base = (void*)(uintptr_t)(addr & ~0xFFFu);
-    uint32_t bytes = ((addr + size + 0xFFFu) & ~0xFFFu) - (addr & ~0xFFFu);
-    const NTSTATUS st = NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT, PAGE_READWRITE, 0);
+    const int large = rh_large_at(addr);   /* hw53: whole 64 KB pages there */
+    const uint32_t gran = large ? 0xFFFFu : 0xFFFu;
+    void* base = (void*)(uintptr_t)(addr & ~gran);
+    uint32_t bytes = ((addr + size + gran) & ~gran) - (addr & ~gran);
+    const NTSTATUS st = NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT | (large ? MEM_LARGE_PAGES : 0u),
+                                                PAGE_READWRITE, 0);
     if (!NT_SUCCESS(st)) {
         static int n = 0;
         if (n++ < 16) xsdk_log_write("[rehost] commit 0x%08X +0x%X failed: 0x%08X", addr, size, (unsigned)st);
@@ -881,6 +936,8 @@ static int commit_chunk(uint32_t a)
         rsx_wt_unprotect_range(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1), RH_DEMAND_CHUNK); }
     void* base = (void*)(uintptr_t)(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1));
     uint32_t size = RH_DEMAND_CHUNK;
+    if (rh_large_at(a))   /* hw53: a 64 KB page; no 4 KB fallback in a large reservation */
+        return NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0));
     NTSTATUS st = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
     if (!NT_SUCCESS(st)) {
         base = (void*)(uintptr_t)(a & ~(uint32_t)(RH_DEMAND_CHUNK - 1));

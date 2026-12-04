@@ -1,5 +1,5 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..cdb700f6 100644
+index b09220e2..fcd89dd5 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
 @@ -1,3774 +1,4396 @@
@@ -6657,7 +6657,7 @@ index b09220e2..cdb700f6 100644
 +static void jc_wait_note(int kind, double t0)
 +{
 +    const double now = jc_now();
-+    { extern volatile int g_spu_dma_mode; const int m = g_spu_dma_mode; g_jw_wait_by_mode[m > 0 ? m % 3 : 0] += now - t0; }
++    { extern volatile int g_f360_ab_mode; g_jw_wait_by_mode[g_f360_ab_mode & 1] += now - t0; }   /* hw53: sound on/off */
 +    s_jw_t[kind] += now - t0;
 +    s_jw_n[kind]++;
 +    const double d = s_jw_done[kind];

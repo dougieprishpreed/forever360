@@ -1367,7 +1367,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..28d02de3 100644
+index 400b2ba5..0a86e644 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1520,7 +1520,32 @@ index 400b2ba5..28d02de3 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1081,6 +1178,14 @@ void spu_direct_init(void);
+@@ -1070,6 +1167,24 @@ void spu_direct_init(void);
+     } while (0)
+ #endif
+ 
++/* forever360 (hw53): a lifted call's drain inline when there is nothing to drain: the context knows its thread's
++ * pending-transfer slot (tramp_slot: the SPURS job runner's and the tasks' contexts), the slot is empty, and the callee
++ * returned to the call's return address. spu_drain_call then did only its first-use check and the depth guard, after
++ * saving 16 registers in an 896-byte frame (hw52's console build); every other case goes to it as before. */
++static inline void spu_drain_call_fast(spu_context* ctx, uint32_t return_pc)
++{
++    void (**const t)(spu_context*) = ctx->tramp_slot;
++    if (__builtin_expect(t != 0 && *t == 0 && g_spu_direct >= 0 &&
++                         (((uint32_t)ctx->pc ^ return_pc) & SPU_LS_MASK) == 0, 1)) {
++        spu_depth_guard_check(ctx);
++        return;
++    }
++    spu_drain_call(ctx, return_pc);
++}
++#if !defined(SPU_DRAIN_IMPL)
++#define spu_drain_call(ctx, rp) spu_drain_call_fast((ctx), (rp))
++#endif
++
+ /* Depth-aware SPU link return (`bi $r0`): host `return` while a matched
+  * brsl/bisl frame is live (host_depth>0); at 0 the frame was destroyed (task
+  * resume / restack unwind) so dispatch to the link register instead -- faithful
+@@ -1081,6 +1196,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -1706,10 +1731,18 @@ index 8c4ccaa8..9bb988fc 100644
          /* WWS Run-promotion gate probe: after kCommandsExecuted the job manager
           * only calls ChangeLoadToRunJob if `ceq(RdTagStat, tagMask)` holds, i.e.
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index 49bc2b94..afe2ae0c 100644
+index 49bc2b94..51d7f6cf 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
-@@ -149,9 +149,13 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
+@@ -5,6 +5,7 @@
+  * gain real bodies in their own milestones. Keeping them as real out-of-line
+  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
+  * place -- later milestones only replace the bodies. */
++#define SPU_DRAIN_IMPL   /* forever360 (hw53): spu_drain_call itself, not spu_context.h's inline wrapper */
+ #include "spu_context.h"
+ #include "spu_lockstep.h"
+ #include <setjmp.h>
+@@ -149,9 +150,13 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
      spu_task_launch_check_inline(ctx, fn, &t_recent);
  }
  
@@ -1723,7 +1756,7 @@ index 49bc2b94..afe2ae0c 100644
      /* Read the live gate each hop. -1 still takes the original initialization
       * path; a callee can enable lockstep before the next checkpoint. */
      if (g_yz_lockstep_on != 0) yz_lockstep_tick(ctx);
-@@ -555,12 +559,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+@@ -555,12 +560,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
      f.prev = 0; f.depth = 0; f.image_id = 0;
      /* Nested contexts/drains share this thread's cursor. Only its address is
       * stable across guest calls and IRQ longjmps, never the stored contents. */
@@ -1740,7 +1773,7 @@ index 49bc2b94..afe2ae0c 100644
  
  #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = outer_ret_pc; } while (0)
      for (;;) {
-@@ -574,6 +580,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+@@ -574,6 +581,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
              void (*fn)(spu_context*) = *tramp;
              *tramp = 0;
              ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
@@ -3205,7 +3238,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..8cb9f173 100644
+index f922b745..97b5727c 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3370,7 +3403,7 @@ index f922b745..8cb9f173 100644
              }
          }
      }
-@@ -1467,6 +1586,306 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1586,333 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3454,10 +3487,10 @@ index f922b745..8cb9f173 100644
 +    uint32_t tb;
 +    __asm__ volatile("mftb %0" : "=r"(tb));
 +    if (ctx) {
-+        extern volatile int g_spu_dma_mode;
++        extern volatile int g_f360_ab_mode;
 +        s_sj[r].image = image;
 +        s_sj_t0[r] = tb;
-+        s_sj_m[r] = g_spu_dma_mode > 0 ? g_spu_dma_mode % 3 : 0;   /* hw51 */
++        s_sj_m[r] = g_f360_ab_mode & 1;   /* hw53: the sound engine on (0) or off (1) */
 +        __atomic_store_n(&s_sj[r].ctx, (spu_context*)ctx, __ATOMIC_RELEASE);
 +        if (!s_sp_started) sp_start();
 +    } else {
@@ -3640,20 +3673,22 @@ index f922b745..8cb9f173 100644
 +        extern int g_spu_dma_ab;
 +        extern int spu_dma_mode_init(void);
 +        extern unsigned long long ps3_ms_now(void);
-+        if (g_spu_dma_mode < 0) (void)spu_dma_mode_init();
-+        const int m = g_spu_dma_mode % 3;
++        extern volatile int g_f360_ab_mode;
++        static int s_sound_ab = -1;   /* hw53: F360_SOUND_AB=0 keeps the sound engine on */
++        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = !(e && *e == '0'); }
++        const int m = g_f360_ab_mode & 1;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
 +        if (s_ab_t0) { s_ab_ms[m] += now - s_ab_t0; s_ab_fr[m] += fr - s_ab_f0; }
 +        s_ab_t0 = now; s_ab_f0 = fr;
 +        char d[480];
-+        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] DMA mode %d these 10 s (0 as before, 1 lean, 2 lean with GETs "
-+                                    "held for the tag wait); so far:", m);
++        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] the sound engine %s these 10 s (the A/B, hw53); so far:",
++                                    m ? "off" : "on");
 +        for (int k = 0; k < 3 && n < sizeof d; k++) {
 +            if (!s_ab_ms[k]) continue;
 +            const double s = (double)s_ab_ms[k] / 1000.0;
-+            n += (size_t)snprintf(d + n, sizeof d - n, " mode %d %.0f s, %.2f frames a s, the chain's walker waiting %.0f%%;",
-+                                  k, s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
++            n += (size_t)snprintf(d + n, sizeof d - n, " sound %s %.0f s, %.2f frames a s, the chain's walker waiting %.0f%%;",
++                                  k ? "off" : "on", s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
 +        }
 +        out(d);
 +        for (int im = 1; im < SJ_IMAGES; im++) {   /* each job image's time a job by mode, so far */
@@ -3662,14 +3697,15 @@ index f922b745..8cb9f173 100644
 +            for (int r = 0; r < SJ_RUNNERS; r++)
 +                for (int k = 0; k < 3; k++) { nn[k] += s_sjm[r][k][im].n; tk[k] += s_sjm[r][k][im].tk; }
 +            if (!nn[0] && !nn[1] && !nn[2]) continue;
-+            n = (size_t)snprintf(d, sizeof d, "[spuprof] job image %d by DMA mode, so far:", im);
++            n = (size_t)snprintf(d, sizeof d, "[spuprof] job image %d by the sound engine on/off, so far:", im);
 +            for (int k = 0; k < 3 && n < sizeof d; k++)
-+                if (nn[k]) n += (size_t)snprintf(d + n, sizeof d - n, " mode %d %u jobs %.3f ms a job;", k, nn[k],
++                if (nn[k]) n += (size_t)snprintf(d + n, sizeof d - n, " %s %u jobs %.3f ms a job;", k ? "off" : "on", nn[k],
 +                                                 (double)tk[k] / 49875.0 / nn[k]);
 +            out(d);
 +        }
 +        /* the next 10 s: once the first level plays (1800 frames), modes 1, 2, 0 in turn */
-+        if (g_spu_dma_ab) g_spu_dma_mode = fr >= 1800u ? (m + 1) % 3 : 0;
++        /* hw53: once the first level plays (1800 frames), the sound engine on and off in turns of 10 s */
++        g_f360_ab_mode = (s_sound_ab && fr >= 1800u) ? !m : 0;
 +    }
 +}
 +#endif
@@ -3677,7 +3713,19 @@ index f922b745..8cb9f173 100644
  /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
   * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
   * until one is delivered. Returns 0 (the syscall's success rc). */
-@@ -1479,6 +1898,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+ {
+     if (!taskset_ea || taskId >= 128) return 0;
++#if defined(F360_CONSOLE)
++    {   /* forever360 (hw53): the sound engine A/B: while the mode is "off", a task holds here, before its next signal,
++         * so the sound engine (the taskset's lifted task, ~95% of hardware thread 5) does no work; its signals wait */
++        extern volatile int g_f360_ab_mode;
++        while (g_f360_ab_mode & 1) { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL); }
++    }
++#endif
+     /* ran= is the wall time this task spent OUT of the wait (decode/mix work
+      * per round) -- decisive for "is the Bink decode CPU-bound". TLS: each
+      * task runs on its own host thread. */
      static _Thread_local unsigned long long s_wait_exit_ms;
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
@@ -3689,7 +3737,7 @@ index f922b745..8cb9f173 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2107,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2117,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

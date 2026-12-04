@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 2026-12-04: hw53 staged (replaces unrun hw52)
+
+The user, on hw51's bugs: the item view did show objects in some earlier build (not sure which), so it is a regression; on the RoboKing screen they pressed buttons the whole time and nothing responded, while the game clearly ran. Asked for, before the next test: cut the lifted SPU code's per-call cost, move per-draw setup off the walk onto the backend worker, the game's memory in 64 KB pages, the thread-local lookup out of the sound engine, and an A/B with the sound engine off.
+
+**Built (hw53, with hw52's changes):**
+
+- **A lifted call's drain inline** (spu_context.h spu_drain_call_fast; the lifted code's spu_drain_call is a macro for it outside spu_drain.c, SPU_DRAIN_IMPL): when the context knows its thread's pending-transfer slot (tramp_slot), the slot is empty and the callee came back to the return address, only the depth guard runs. Before, every lifted call called spu_drain_call, which saved 16 registers in an 896-byte frame. Anything else goes to spu_drain_call as before.
+- **The sound engine's tasks keep their slot too** (spu_lifted_job.h: both run paths set ctx.tramp_slot on their own thread), so neither its drains nor the inline path look the thread-local up (__emutls_get_address).
+- **Guest memory in 64 KB pages** (rehost_xsdk.c): the EBOOT's data (0x004B0000) and the game's heap (0x10000000, 216 MB) reserved with MEM_LARGE_PAGES after a boot self-test on memory of its own; commit_chunk commits a 64 KB page there (no 4 KB fallback), rh_commit rounds out to 64 KB, rh_decommit_lazy rounds in. Failing the test or a range's reservation: 4 KB pages as before. RSX local memory stays in 4 KB pages (write tracking). Logged: "[rehost] guest memory in 64 KB pages (hw53)".
+- **The sound engine on/off A/B** (spu_workload.c; g_f360_ab_mode in spu_channels.c): once the first level plays (1800 frames) the mode turns each 10 s report; while "off" each task holds in spu_taskset_wait_signal before its next signal, so the sound engine does no work and the sound stops. "[spuprof] the sound engine on/off these 10 s; so far: frames a s, the walker waiting %" and "[spuprof] job image N by the sound engine on/off". F360_SOUND_AB=0 keeps it on. If the game waits on the sound engine, it stalls in the "off" turns and goes on in the "on" ones.
+- **Not done: per-draw setup onto the backend worker.** Most of the walk's per-draw work reads guest memory (textures, indices, vertices, program constants) at the draw's point in the command stream, and the game rewrites those buffers afterwards; moving it means the walk copies what each draw reads and the worker does the rest. That is its own round, verified on the PC before the console.
+- PC tutorial (work/run/pc53a, F360_DMA_FAST=1): 150 s to flip 9000, all 18 captures; no DMA rejections, halts, assertions, drain resumes or dispatch restarts.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 cf8e679dba02a4472e29e53694e1fe278a70a8bc. Patches regenerated.
+
+**Read first in hw53's log:** "[rehost] guest memory in 64 KB pages"; the sound A/B line (frames a second on and off, and whether "off" turns stall); [jobprof] image 5's ms a job against hw51's 2.06; "[spuprof] job image 5" 3E/3D buckets; [pad] lines around any stuck screen.
+
 ## 2026-12-04: hw51 on the console (two levels, ~15 min); hw52 staged
 
 The user played two levels. Reports: stuck on the RoboKing screen after the second level (could not back out or select); the bottom-left item view shows no objects; the end-of-level screen shows no planet model after the King tosses it up; the Queen movie (QUEEN_01) flickered heavily, unlike the movies before it. Logs in work/hw51/console.
