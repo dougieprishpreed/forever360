@@ -1367,7 +1367,7 @@ index 4b7df8c5..f7be5bc6 100644
  
  #endif /* PS3_LOG_H */
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 400b2ba5..0a86e644 100644
+index 400b2ba5..8e91e17c 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -13,6 +13,7 @@
@@ -1395,7 +1395,7 @@ index 400b2ba5..0a86e644 100644
      uint8_t* ls;
  
      /* Program counter (local store address, 0-0x3FFFF) */
-@@ -433,7 +443,22 @@ typedef struct spu_context {
+@@ -433,7 +443,28 @@ typedef struct spu_context {
       * spu_coh_reserve_fast). Written under that lock, read by the context's
       * own thread. */
      int coh_listed;
@@ -1413,12 +1413,18 @@ index 400b2ba5..0a86e644 100644
 +     * on the thread that runs the job, NULL elsewhere (the thread-local looked up as before). On xSDK each thread-local
 +     * access is an __emutls_get_address call, and spu_drain_call ran one after every lifted call. */
 +    void (**tramp_slot)(struct spu_context*);
++    /* forever360 (hw55): the lean channel path's (spu_channels.c spu_lean_wrch): this context's MFC engine as mfc_for
++     * found it and the engine registry's generation then (0: none yet), and the repeat watchdog's last transfer
++     * (mfc_lean_fresh's, kept per context instead of in a thread-local). */
++    void* lean_eng;
++    uint64_t lean_gen;
++    uint32_t lean_ea, lean_lsa, lean_rep;
  } spu_context;
 +#define SPU_DMA_DEFER_ON 0x44454652u
  
  /* event_status is written from more than one host thread: the SPU's own
   * (Sn from a list stall, Tg, its own Lr poll, WrEventAck) and others (a PPU
-@@ -480,6 +505,52 @@ typedef struct spu_context {
+@@ -480,6 +511,52 @@ typedef struct spu_context {
  void spu_mfc_release(spu_context* ctx);
  void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
  
@@ -1437,7 +1443,7 @@ index 400b2ba5..0a86e644 100644
 +static inline spu_context* spu_context_alloc(int zeroed)
 +{
 +    spu_context* const c = spu_context_alloc_raw(zeroed);
-+    if (c) { c->dma_defer = 0; c->dma_npend = 0; c->tramp_slot = 0; }
++    if (c) { c->dma_defer = 0; c->dma_npend = 0; c->tramp_slot = 0; c->lean_eng = 0; c->lean_gen = 0; c->lean_rep = 0; }
 +    return c;
 +}
 +static inline spu_context* spu_context_alloc_raw(int zeroed)
@@ -1471,7 +1477,7 @@ index 400b2ba5..0a86e644 100644
  static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
  {
      memset(ctx, 0, sizeof(*ctx));
-@@ -488,6 +559,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -488,6 +565,20 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -1492,7 +1498,7 @@ index 400b2ba5..0a86e644 100644
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -530,7 +615,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -530,7 +621,11 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * runs through here). SPU_LS_FAST swaps each word with a bswap; on an SSSE3
   * x86 host SPU_LS_VEC (below) does the whole BE<->LE quadword swizzle as one
   * byte-shuffle, as rev32 does on NEON, with the same per-lane _u32 semantics. */
@@ -1505,7 +1511,7 @@ index 400b2ba5..0a86e644 100644
  #include <stdlib.h>
  #define SPU_BSWAP32(x) _byteswap_ulong(x)
  #define SPU_LS_FAST 1
-@@ -1051,6 +1140,14 @@ void spu_direct_init(void);
+@@ -1051,6 +1146,14 @@ void spu_direct_init(void);
  #    define SPU_DIRECT_TAILCALLS 1
  #  endif
  #endif
@@ -1520,7 +1526,7 @@ index 400b2ba5..0a86e644 100644
  #ifdef SPU_DIRECT_TAILCALLS
  #define SPU_DIRECT(ctx, PC, FN) do {                                          \
          const uint32_t _dpc = (uint32_t)(PC);                                 \
-@@ -1070,6 +1167,24 @@ void spu_direct_init(void);
+@@ -1070,6 +1173,24 @@ void spu_direct_init(void);
      } while (0)
  #endif
  
@@ -1545,7 +1551,7 @@ index 400b2ba5..0a86e644 100644
  /* Depth-aware SPU link return (`bi $r0`): host `return` while a matched
   * brsl/bisl frame is live (host_depth>0); at 0 the frame was destroyed (task
   * resume / restack unwind) so dispatch to the link register instead -- faithful
-@@ -1081,6 +1196,14 @@ void spu_direct_init(void);
+@@ -1081,6 +1202,14 @@ void spu_direct_init(void);
          return;                                                \
      } while (0)
  
@@ -3238,7 +3244,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..168dbe30 100644
+index f922b745..93cc6217 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3403,7 +3409,7 @@ index f922b745..168dbe30 100644
              }
          }
      }
-@@ -1467,18 +1586,392 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1586,405 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3572,6 +3578,8 @@ index f922b745..168dbe30 100644
 +    uint32_t reg[16];
 +    struct { uint32_t ea, lsa, size; } last[64];
 +    unsigned last_i;
++    uint32_t reg_lr[16];   /* hw55: each region's most frequent issuing link register (a majority vote) */
++    int reg_lrn[16];
 +} s_sd[SP_TASKS];
 +void f360_spu_dma_detail(const void* ctx, uint32_t cmd, uint32_t ea, uint32_t lsa, uint32_t size)
 +{
@@ -3587,7 +3595,12 @@ index f922b745..168dbe30 100644
 +    int j = 0;
 +    for (; j < 16; j++) if (s_sd[i].reg_by[j] && s_sd[i].reg[j] == r) break;
 +    if (j == 16) { for (j = 0; j < 16; j++) if (!s_sd[i].reg_by[j]) break; if (j < 16) s_sd[i].reg[j] = r; }
-+    if (j < 16) s_sd[i].reg_by[j] += size;
++    if (j < 16) {
++        s_sd[i].reg_by[j] += size;
++        const uint32_t lr = ((const volatile uint32_t*)&((const spu_context*)ctx)->gpr[0])[0] & 0x3FFFFu;
++        if (!s_sd[i].reg_lrn[j]) { s_sd[i].reg_lr[j] = lr; s_sd[i].reg_lrn[j] = 1; }
++        else s_sd[i].reg_lrn[j] += s_sd[i].reg_lr[j] == lr ? 1 : -1;
++    }
 +    if (get && !(cmd & 0x04u)) {
 +        for (int k = 0; k < 64; k++)
 +            if (s_sd[i].last[k].ea == ea && s_sd[i].last[k].lsa == lsa && s_sd[i].last[k].size == size) {
@@ -3615,6 +3628,12 @@ index f922b745..168dbe30 100644
 +}
 +void f360_spu_prof_report(void (*out)(const char*))
 +{
++#if defined(F360_CONSOLE) && (defined(__PPC__) || defined(__powerpc__))
++    {   /* hw55: the SPU channel ops timed once (spu_channels.c) */
++        static int s_bench;
++        if (!s_bench) { s_bench = 1; extern void f360_spu_channel_bench(void (*out)(const char*)); f360_spu_channel_bench(out); }
++    }
++#endif
 +    if (s_rw_samples && rsx_where_name) {   /* hw40: the renderer's threads, by region */
 +        for (int t = 0; t < 2; t++) {
 +            char b[900];
@@ -3666,19 +3685,19 @@ index f922b745..168dbe30 100644
 +                     (double)s_sp[i].dma_cmd_tk / 49875.0, s_sp[i].dma_waits, (double)s_sp[i].dma_wait_tk / 49875.0);
 +            out(d);
 +            {   /* hw54: the same 10 s's transfers in detail (f360_spu_dma_detail) */
-+                char e[480];
++                char e[640];
 +                size_t n = (size_t)snprintf(e, sizeof e, "[spuprof] taskset %08X DMA: GET %u (%.1f MB), PUT %u (%.1f MB); "
 +                    "sizes to 256 B %u, 1 KB %u, 4 KB %u, 16 KB %u, more %u, lists %u; GETs repeating one of the last 64 "
 +                    "(EA, LS address, size) %u (%.1f MB); by EA, 1 MB regions:", s_sp[i].taskset, s_sd[i].n[1],
 +                    s_sd[i].by[1] / 1048576.0, s_sd[i].n[0], s_sd[i].by[0] / 1048576.0, s_sd[i].sz[0], s_sd[i].sz[1],
 +                    s_sd[i].sz[2], s_sd[i].sz[3], s_sd[i].sz[4], s_sd[i].sz[5], s_sd[i].rep_n, s_sd[i].rep_by / 1048576.0);
-+                for (int k = 0; k < 6 && n < sizeof e; k++) {
++                for (int k = 0; k < 5 && n < sizeof e; k++) {
 +                    int best = -1;
 +                    for (int j = 0; j < 16; j++)
 +                        if (s_sd[i].reg_by[j] && (best < 0 || s_sd[i].reg_by[j] > s_sd[i].reg_by[best])) best = j;
 +                    if (best < 0) break;
-+                    n += (size_t)snprintf(e + n, sizeof e - n, " 0x%08X %.1f MB;", s_sd[i].reg[best] << 20,
-+                                          s_sd[i].reg_by[best] / 1048576.0);
++                    n += (size_t)snprintf(e + n, sizeof e - n, " 0x%08X %.1f MB (LR %05X);", s_sd[i].reg[best] << 20,
++                                          s_sd[i].reg_by[best] / 1048576.0, s_sd[i].reg_lr[best]);
 +                    s_sd[i].reg_by[best] = 0;
 +                }
 +                out(e);
@@ -3796,7 +3815,7 @@ index f922b745..168dbe30 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2176,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2189,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

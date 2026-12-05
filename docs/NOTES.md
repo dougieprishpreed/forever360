@@ -2,6 +2,28 @@
 
 Newest first.
 
+## 2026-12-05: hw55 staged
+
+hw54's console (~20 min, work/hw54/console, 14.6 frames a second over the run; level windows mostly 9-14, ends of levels 20-22): no crash. The user: frame rate follows the number of objects (small katamari = many small objects = slowest; the end of a level fastest; the gingerbread house and the room clean-up fast), and asked whether a lower target with frame skip or interpolation could be a fallback.
+
+**What hw54 showed:**
+
+- **The sound engine's DMA** ([spuprof] taskset 10071900 DMA): ~500 MB of GETs and ~230 MB of PUTs a 10 s, almost all 4-16 KB, 95% of it in the 2 MB at 0x12100000-0x122FFFFF; repeats of the same EA/LS/size only ~1%. The engine is Namco's nuSound2 (SPU image bnusCoreSpu.elf, Siren14 voice codec); Game::SoundCtrl::Initialize loads /IR/Impulse17.wav (2.6 s, stereo, 24 kHz) and allocates "Reverb memory": a convolution reverb's partitions at 48 kHz stereo are ~2 MB, so that region is most likely the reverb. Its FFT loop is 0xBA90 (35% of the engine's samples after its call at 0xC10C).
+- **SPU jobs spend a third or more of their time issuing transfers**: the channel markers (hw52) put image 5 at 3E150 (MFC_Cmd) 34%, 3E170 (tag update) 9.5%, 3D180 (tag status) 2.2%; images 1/2/7/8 at 37-58% in 3E150. Timed: image 5 406,000 commands a 10 s at 2.23 us (53 bytes each), tag waits 0.74 us; the sound engine's tag waits 1.3 us. In the console ELF the way there is ~1,000 instructions: spu_wrch_u32_body -> spu_mfc_atomic -> f360_spu_dma_watched -> mfc_for (412 instructions, three __emutls_get_address calls, each pthread_getspecific -> KeTlsGetValue) -> mfc_channel_write (3,264 instructions inlined: spu_ls_watch_list, a fourth thread-local, memcpy, spu_overlay_note_get -> spu_ovl_dump); a tag wait paid mfc_for twice. Image 1's 41 us "commands" are lists, which went the long way (mfc_do_transfer) per element. Not the cause: 64-bit atomics (no library calls), write-tracking faults (0-8 a 600 flips).
+- hw53's per-runner job times can't be split by sound on/off ([jobprof]'s 10 s and the A/B's 10 s aren't aligned): work/runner53.py.
+
+**Built (hw55):**
+
+- **The lean channel path** (spu_channels.c spu_lean_wrch, spu_lean_list; spu_wrch_u32 and spu_rdch_u32 try it first): plain GET/PUT, GETL/PUTL lists without stall-and-notify elements, tag updates and tag status reads, with the context's MFC engine kept in the context (lean_eng, checked against the registry's generation), the repeat watchdog per context, the debugging switches read once, and mfc_lean_fits/mfc_lean_put's checks (committed pages by the bitmap; a page not in it goes the long way once and is added). A list's elements are all checked before any moves; a GET onto the list itself, a reserved line in a PUT, stall-and-notify, DMA modes 0/2, an armed tag event: the long way. F360_LEAN_CH=0: off. Logged once: "[spu] the lean channel path (hw55)".
+- **"[bench] SPU channel ops"** (the first [spuprof] report): a 64-byte GET, a 4 KB GET, a 64-byte PUT, a tag wait and a list GET of 8 x 64 bytes, each the lean way and the way before, on a context of its own.
+- **The sound engine's DMA regions with the issuing code** ("(LR xxxxx)" after each 1 MB region): which routine moves the 2 MB.
+- Not done this round: per-draw setup onto the backend worker. The walk (HW2) and the worker (HW3) share one core, and the game side (the main thread waits on SPU jobs ~43% of its time) limits as much as the walk; this round cuts the jobs' per-transfer cost first.
+- PC tutorial (work/run/pc55a, F360_DMA_FAST=1): 9,000 flips in 150 s like hw53's run, the lean path on (DMA mode 1), no SPU faults.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 5e5f498647d27f752f6bad5589e9b62326c360c9. Patches regenerated.
+
+**Read first in hw55's log:** "[bench] SPU channel ops" (lean vs before); [spuprof] job image N: DMA ms/us each and the 3E150/3E170 shares against hw54's; [jobprof] image 5's ms a job (hw54 2.18); the sound DMA line's LR per region; level frames a second against hw54's 9-14.
+
 ## 2026-12-04: hw53 on the console (new levels, a long run); hw54 staged
 
 The user played longer, new levels included: the RoboKing levels always run slower (more complex); in the King's room clean-up level, the sound-off turns felt nearly 30 frames a second. Logs in work/hw53/console (work/ab53.py splits the A/B by window).
