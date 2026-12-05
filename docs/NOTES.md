@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 2026-12-04: hw53 on the console (new levels, a long run); hw54 staged
+
+The user played longer, new levels included: the RoboKing levels always run slower (more complex); in the King's room clean-up level, the sound-off turns felt nearly 30 frames a second. Logs in work/hw53/console (work/ab53.py splits the A/B by window).
+
+**What hw53's console said:**
+
+- **64 KB pages took:** "[rehost] guest memory in 64 KB pages (hw53): self-test passed; the EBOOT's data yes, the game's heap yes".
+- **The sound engine is the game side's biggest tax.** Job time a job, sound on / off (whole run): image 5 2.064 / 1.448 ms, image 1 0.136 / 0.084, image 2 0.313 / 0.204, image 4 0.281 / 0.184, image 7 0.149 / 0.091, image 8 0.456 / 0.294: every SPURS job ~30-40% faster with the sound engine held. Level windows: ~11 -> ~15 frames a second (on/off pairs 11.8/15.8, 10.7/14.2, 12.8/16.9, 9.8/14.2; median off/on 1.11 over all 46 pairs, menus and movies capped near 30 included).
+- **Its DMA: 758 MB a 10 s** (147,842 commands, ~5 KB each; hw50 saw 378 MB). The sound engine runs on a hardware thread of its own, so its cost to the others is shared hardware: the L2 (1 MB for all three cores) turned over ~76 times a second by its copies is the likeliest.
+- **The inline drain and the sound engine's slot changed little:** image 5 2.064 ms with sound on against hw51's 2.058 lean; the per-call overhead wasn't a big part.
+
+**Built (hw54):** the sound engine's DMA in detail each 10 s ("[spuprof] taskset X DMA: GET n (MB), PUT n (MB); sizes; GETs repeating one of the last 64 (EA, LS address, size); by EA, 1 MB regions"), to say whether its 76 MB a second are reloads that can go; the sound A/B off unless F360_SOUND_AB=1.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 1d758a18407ffe548475e7e5707001f05be6f07b. Patches regenerated.
+
+**Next:** cut the sound engine's traffic (reloads skipped, or its work native: the HLE mixer the user suggested earlier), then the walk's per-draw split for the RoboKing levels.
+
 ## 2026-12-04: hw53 staged (replaces unrun hw52)
 
 The user, on hw51's bugs: the item view did show objects in some earlier build (not sure which), so it is a regression; on the RoboKing screen they pressed buttons the whole time and nothing responded, while the game clearly ran. Asked for, before the next test: cut the lifted SPU code's per-call cost, move per-draw setup off the walk onto the backend worker, the game's memory in 64 KB pages, the thread-local lookup out of the sound engine, and an A/B with the sound engine off.

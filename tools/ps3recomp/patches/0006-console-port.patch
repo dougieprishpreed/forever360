@@ -3238,7 +3238,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..97b5727c 100644
+index f922b745..168dbe30 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3403,7 +3403,7 @@ index f922b745..97b5727c 100644
              }
          }
      }
-@@ -1467,18 +1586,333 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1586,392 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3562,6 +3562,43 @@ index f922b745..97b5727c 100644
 +        return;
 +    }
 +}
++/* hw54: each sampled task's DMA by kind, size, 1 MB region of its EA, and GETs repeating one of the task's last 64
++ * (same EA, local-store address and size): hw53's sound engine moved 758 MB a 10 s, and with it held every SPURS job ran
++ * 30-40% faster (image 5 2.06 -> 1.45 ms) and the level ~11 -> ~15 frames a second: its copies, streamed through the
++ * 1 MB L2 the three cores share, are the likeliest reason. Which transfers they are says whether they can go. */
++static struct {
++    unsigned n[2], sz[6], rep_n;
++    unsigned long long by[2], rep_by, reg_by[16];
++    uint32_t reg[16];
++    struct { uint32_t ea, lsa, size; } last[64];
++    unsigned last_i;
++} s_sd[SP_TASKS];
++void f360_spu_dma_detail(const void* ctx, uint32_t cmd, uint32_t ea, uint32_t lsa, uint32_t size)
++{
++    int i = 0;
++    for (; i < SP_TASKS; i++) if (s_sp[i].ctx == ctx) break;
++    if (i == SP_TASKS) return;
++    const int get = (cmd & 0x40u) != 0, put = !get && (cmd & 0x20u);
++    if (!get && !put) return;
++    s_sd[i].n[get]++;
++    s_sd[i].by[get] += size;
++    s_sd[i].sz[(cmd & 0x04u) ? 5 : size <= 256u ? 0 : size <= 1024u ? 1 : size <= 4096u ? 2 : size <= 16384u ? 3 : 4]++;
++    const uint32_t r = ea >> 20;
++    int j = 0;
++    for (; j < 16; j++) if (s_sd[i].reg_by[j] && s_sd[i].reg[j] == r) break;
++    if (j == 16) { for (j = 0; j < 16; j++) if (!s_sd[i].reg_by[j]) break; if (j < 16) s_sd[i].reg[j] = r; }
++    if (j < 16) s_sd[i].reg_by[j] += size;
++    if (get && !(cmd & 0x04u)) {
++        for (int k = 0; k < 64; k++)
++            if (s_sd[i].last[k].ea == ea && s_sd[i].last[k].lsa == lsa && s_sd[i].last[k].size == size) {
++                s_sd[i].rep_n++;
++                s_sd[i].rep_by += size;
++                return;
++            }
++        const unsigned k = s_sd[i].last_i++ & 63u;
++        s_sd[i].last[k].ea = ea; s_sd[i].last[k].lsa = lsa; s_sd[i].last[k].size = size;
++    }
++}
 +void f360_spu_task_park(void* ctx, uint32_t taskset, int parked)
 +{
 +    int i = 0;
@@ -3628,6 +3665,27 @@ index f922b745..97b5727c 100644
 +                     "%.0f ms in them", s_sp[i].taskset, s_sp[i].dma_cmds, (double)s_sp[i].dma_bytes / 1048576.0,
 +                     (double)s_sp[i].dma_cmd_tk / 49875.0, s_sp[i].dma_waits, (double)s_sp[i].dma_wait_tk / 49875.0);
 +            out(d);
++            {   /* hw54: the same 10 s's transfers in detail (f360_spu_dma_detail) */
++                char e[480];
++                size_t n = (size_t)snprintf(e, sizeof e, "[spuprof] taskset %08X DMA: GET %u (%.1f MB), PUT %u (%.1f MB); "
++                    "sizes to 256 B %u, 1 KB %u, 4 KB %u, 16 KB %u, more %u, lists %u; GETs repeating one of the last 64 "
++                    "(EA, LS address, size) %u (%.1f MB); by EA, 1 MB regions:", s_sp[i].taskset, s_sd[i].n[1],
++                    s_sd[i].by[1] / 1048576.0, s_sd[i].n[0], s_sd[i].by[0] / 1048576.0, s_sd[i].sz[0], s_sd[i].sz[1],
++                    s_sd[i].sz[2], s_sd[i].sz[3], s_sd[i].sz[4], s_sd[i].sz[5], s_sd[i].rep_n, s_sd[i].rep_by / 1048576.0);
++                for (int k = 0; k < 6 && n < sizeof e; k++) {
++                    int best = -1;
++                    for (int j = 0; j < 16; j++)
++                        if (s_sd[i].reg_by[j] && (best < 0 || s_sd[i].reg_by[j] > s_sd[i].reg_by[best])) best = j;
++                    if (best < 0) break;
++                    n += (size_t)snprintf(e + n, sizeof e - n, " 0x%08X %.1f MB;", s_sd[i].reg[best] << 20,
++                                          s_sd[i].reg_by[best] / 1048576.0);
++                    s_sd[i].reg_by[best] = 0;
++                }
++                out(e);
++                const unsigned li = s_sd[i].last_i;
++                memset(&s_sd[i], 0, sizeof s_sd[i]);
++                s_sd[i].last_i = li;   /* the recent GETs' table kept empty: a fresh 10 s */
++            }
 +            s_sp[i].dma_cmds = s_sp[i].dma_waits = 0;
 +            s_sp[i].dma_bytes = s_sp[i].dma_cmd_tk = s_sp[i].dma_wait_tk = 0;
 +        }
@@ -3675,7 +3733,8 @@ index f922b745..97b5727c 100644
 +        extern unsigned long long ps3_ms_now(void);
 +        extern volatile int g_f360_ab_mode;
 +        static int s_sound_ab = -1;   /* hw53: F360_SOUND_AB=0 keeps the sound engine on */
-+        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = !(e && *e == '0'); }
++        /* hw54: off unless F360_SOUND_AB=1: hw53 answered it (the level ~11 -> ~15 frames a second without it) */
++        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = e && *e == '1'; }
 +        const int m = g_f360_ab_mode & 1;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
@@ -3737,7 +3796,7 @@ index f922b745..97b5727c 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2117,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2176,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
