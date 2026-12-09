@@ -80,8 +80,10 @@ static const char* const k_f360_env_defaults[][2] = {
      * hw22: 2, on hardware threads 3 and 1 (rehost_xsdk.c f360_thread_place): hw21's third shared the sound engine's.
      * hw24: 3, on 3, 4 and 1 at priority -2 (below the audio output on 4 and the game's threads on 1). The tutorial's
      * time-driven jobs (images 5 and 4, ~40% of a hardware thread at any frame rate: the PC at 10 flips a second ran as
-     * many a second as at 31) go beside the walk, and each frame's lists (images 1, 2, 7, 8) split four ways. */
-    { "SPURS_JOB_WORKERS", "3" },
+     * many a second as at 31) go beside the walk, and each frame's lists (images 1, 2, 7, 8) split four ways.
+     * hw56b: 4, the fourth on 5 (the SPU threads'), below them: hw55's walker waited for jobs 41% of the time, and
+     * the reverb's impulse cut to 250 ms (F360_REVERB_MS) leaves the sound engine much of 5. 3 puts it back. */
+    { "SPURS_JOB_WORKERS", "4" },
     /* cellAvconfExt.c: the audio output a stereo TV's (LPCM 2 ch, as a PS3 on one reports it). hw21's game opened
      * an 8-channel port for the 7.1 it was offered, which the console folds to stereo anyway, and its SPU sound
      * engine processed all eight channels: a whole hardware thread, falling behind (the distorted sound). */

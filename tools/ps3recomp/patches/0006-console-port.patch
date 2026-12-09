@@ -3263,7 +3263,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..b62a3ce1 100644
+index f922b745..775fa566 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3284,7 +3284,7 @@ index f922b745..b62a3ce1 100644
  #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
  
  /* Set by the MFC DMA engine (spu_dma.h) when the cri task (image 22) issues a
-@@ -1021,7 +1032,95 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+@@ -1021,9 +1032,98 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
      return 0;
  }
  #else
@@ -3380,8 +3380,11 @@ index f922b745..b62a3ce1 100644
 +void spu_stack_track_self(void) {}
  #endif
  
++static void jobprof_line(const char* l) { fprintf(stderr, "%s\n", l); }   /* forever360 (hw56b) */
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
-@@ -1085,20 +1184,40 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                               uint32_t job_ea, uint32_t job_desc_size)
+ {
+@@ -1085,20 +1185,44 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      static int s_prof = -1;
      if (s_prof < 0) { const char* e = ps3_env_once("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
      struct timespec t0, t1;
@@ -3395,13 +3398,13 @@ index f922b745..b62a3ce1 100644
 +         * average by runner (0 the walking thread, 1-3 the list workers, cellSpurs.c jc_pool_worker): hw22's
 +         * images 2, 7 and 8 ran ~4x slower than serially, and not on the PC. */
 +        extern uint32_t spurs_job_spu_num_get(void);
-+        static double acc[64], last, racc[64][4]; static unsigned cnt[64], rcnt[64][4];
++        static double acc[64], last, racc[64][8]; static unsigned cnt[64], rcnt[64][8];
 +        static unsigned long long hops[64]; static uint32_t bin[64];
          timespec_get(&t1, TIME_UTC);
          double now = t1.tv_sec + t1.tv_nsec * 1e-9;
 -        unsigned k = (unsigned)image_id & 63;
 -        acc[k] += now - (t0.tv_sec + t0.tv_nsec * 1e-9); cnt[k]++;
-+        unsigned k = (unsigned)image_id & 63, r = spurs_job_spu_num_get() & 3u;
++        unsigned k = (unsigned)image_id & 63, r = spurs_job_spu_num_get() & 7u;
 +        const double dt = now - (t0.tv_sec + t0.tv_nsec * 1e-9);
 +        acc[k] += dt; cnt[k]++; racc[k][r] += dt; rcnt[k][r]++;
 +        hops[k] += g_spu_hops - hops0;
@@ -3416,22 +3419,28 @@ index f922b745..b62a3ce1 100644
 -                fprintf(stderr, "[jobprof] image=%u n=%u total=%.2fs avg=%.2fms\n",
 -                        i, cnt[i], acc[i], acc[i] * 1e3 / cnt[i]);
 -                acc[i] = 0; cnt[i] = 0;
-+                char by[160]; size_t o = 0;
-+                for (unsigned q = 0; q < 4; q++)
++                char by[320]; size_t o = 0;
++                for (unsigned q = 0; q < 8; q++)
 +                    if (rcnt[i][q] && o < sizeof by)
 +                        o += (size_t)snprintf(by + o, sizeof by - o, " %u:%u x %.2fms", q, rcnt[i][q],
 +                                              racc[i][q] * 1e3 / rcnt[i][q]);
 +                fprintf(stderr, "[jobprof] image=%u (binary 0x%08X) n=%u total=%.2fs avg=%.2fms hops=%.0f a job; by "
 +                        "runner%s\n", i, bin[i], cnt[i], acc[i], acc[i] * 1e3 / cnt[i], (double)hops[i] / cnt[i], by);
 +                acc[i] = 0; cnt[i] = 0; hops[i] = 0;
-+                for (unsigned q = 0; q < 4; q++) { racc[i][q] = 0; rcnt[i][q] = 0; }
++                for (unsigned q = 0; q < 8; q++) { racc[i][q] = 0; rcnt[i][q] = 0; }
++            }
++            {   /* forever360 (hw56b): console/native/f360_native_jobs.c's counts */
++                extern void (*g_f360_native_report)(void (*out)(const char*));
++                if (g_f360_native_report) g_f360_native_report(jobprof_line);
              }
          }
      }
-@@ -1467,18 +1586,406 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1591,409 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
++/* forever360 (hw56b): console/native/f360_native_jobs.c's counts, once it has run */
++void (*g_f360_native_report)(void (*out)(const char*)) = 0;
 +#if defined(F360_CONSOLE)
 +/* forever360 (hw36): where a lifted SPU task spends its time, sampled. hw35's sound engine (taskset 0x10071900) worked
 + * ~95% of every 10 s and its sound fell behind (stretched into the next menus); the PC's profile (70% in LS 0xBA90)
@@ -3647,6 +3656,7 @@ index f922b745..b62a3ce1 100644
 +}
 +void f360_spu_prof_report(void (*out)(const char*))
 +{
++    if (g_f360_native_report) g_f360_native_report(out);
 +#if defined(F360_CONSOLE) && (defined(__PPC__) || defined(__powerpc__))
 +    {   /* hw55: the SPU channel ops timed once (spu_channels.c) */
 +        static int s_bench;
@@ -3835,7 +3845,7 @@ index f922b745..b62a3ce1 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2190,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2198,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

@@ -205,6 +205,8 @@ if(PORT_ENABLE_SPU AND F360_JOB_SOURCES AND EXISTS "${F360_SPU_JOBS_DIR}/spu_job
     list(LENGTH F360_JOB_SOURCES _njobs)
     message(STATUS "SPURS jobs:      ${_njobs} lifted (${F360_SPU_JOBS_DIR})")
     list(APPEND SPU_SOURCES ${F360_JOB_SOURCES} "${F360_SPU_JOBS_DIR}/spu_jobs.c")
+    # hw56b: native versions of the jobs' hottest lifted functions (tools/native_jobs.py renames those it replaces)
+    list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../console/native/f360_native_jobs.c")
     if(NOT "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c" IN_LIST SPU_SOURCES)
         list(APPEND SPU_SOURCES "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
     endif()

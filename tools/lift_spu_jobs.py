@@ -103,3 +103,7 @@ for name, a, size, fp in jobs:
     added += 1
 open(reg, "w", encoding="latin-1", newline="\n").write(text)
 print(f"{len(jobs)} jobs lifted, {added} raw-binary registrations added to {reg}")
+# hw56b: the functions console/native/f360_native_jobs.c replaces
+r = subprocess.run([sys.executable, "-I", os.path.join(here, "native_jobs.py"), os.path.join(out, "lifted")])
+if r.returncode != 0:
+    sys.exit("native_jobs.py failed")

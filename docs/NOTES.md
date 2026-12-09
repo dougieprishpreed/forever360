@@ -2,6 +2,39 @@
 
 Newest first.
 
+## 2026-12-09: hw56b staged (replaces hw56 before its console run)
+
+The user, while hw56 was being staged: don't wait for a log to measure one change; take on the jobs held back as too big, starting with image 4's native rewrite, and rewrite natively as many suitable parts of the game as possible.
+
+**Image 4 native (console/native/f360_native_jobs.c, tools/native_jobs.py):**
+
+- Image 4 (binary 0x00541900, ~3.6 s of every 10 s in hw55's levels, 0.77 ms a job) is compiled without optimisation. Its main loop (0x40B0; blocks 0x4470, 0x4760, 0x4628) runs each triangle's vertices through a matrix and tests 2D edge functions, most likely the katamari against the level's mesh. Its vector class's helpers go through the stack in local store for every argument and temporary, and every trivial constructor is a call. In hw55's sampler, 0x3D30 (vec4 x mat4) took 42%, and 0x0900 took 20%: that is the constructors 0x0978 and 0x0810, whose bodies run after the empty call 0x0900. 0x0920 took 4%, and 0x0790 3.6% (0x0798's callers).
+- 22 functions are native now: vec4 x mat4 (0x3D38), mat4 x mat4 (0x3FD8), copies (0x3558, 0x3518), the constructors (0x0920, 0x07B8, 0x0810, 0x0978, 0x0DA8, 0x0E10), the empty 0x0900 and 0x0798, dot products (0x1730, 0x1CA8, 0x1D28), length squared and length (0x1BB0, 0x1C20, with the library's square root 0x4BB0), subtracts (0x3A80, 0x1D80, 0x1DF0), abs (0x0F90) and the tolerance compare (0x0FD0). Each uses the same SPU helpers (spu_fm/fma/fa/shufb/cwd ...) in the same order as the lifted code, so the results match bit for bit; the stack traffic, frames and call overhead are gone.
+- tools/native_jobs.py renames each replaced lifted definition to `<name>_lifted`, so the call sites, the job's address table and the dispatcher all reach the native one. It is idempotent, and tools/lift_spu_jobs.py runs it after a relift.
+- **F360_NATIVE_JOBS:** 1 (the default) runs the native functions. 0 runs the lifted ones. 2 runs both: the lifted result stays, and the native one is compared with it ("[native] ... differs" lines).
+- The console's [spuprof] report carries a "native job code" line: calls to each function in each 10 s, and the counts in verify mode. The PC prints it with SPU_JOBPROF.
+- The sampler shows native time at 0x30000 | address (0x33D38 is the native vec4 x mat4). The caller's code after a native call stays in that bucket until its next block.
+- **PC verify runs** (F360_NATIVE_JOBS=2, the tutorial route, 150 s):
+  - pc56v and pc56v2: 3.1 million vec4 x mat4 calls and 3.1 million point constructors, 0 differences.
+  - The scalar returns of 0x0F90 and 0x0FD0 differed only in words 1-3. The -O0 code stores its argument into its frame with cwd/shufb, so those words are whatever the frame held, and callers read only the preferred word. Scalars are now compared on that word.
+  - pc56v3: all 22 functions checked, 0 differences: vec4 x mat4 and the point constructor 3.1 million each, the other
+    constructors 262,144 each, and the rest 8,192-65,536 each.
+  - Calls in each 10 s of the tutorial: vec4 x mat4 281,000, point constructor 301,000, 0x0900 335,000, 0x0798 60,000;
+    the rest 1,100-6,500.
+- **PC native run** pc56n (F360_NATIVE_JOBS=1): 150 s, through the tutorial's level without errors; image 4's jobs at 0.03 ms (0.06-0.07 in verify mode, which runs both), 190,000-740,000 vec4 x mat4 calls in each 10 s. Staged: E:\Apps\forever360\f360.xex, SHA-1 19ada680a672edc7bda501f1fbe67413a52a2b6d.
+
+**A fourth job worker on hardware thread 5** (SPURS_JOB_WORKERS=4, rehost_xsdk.c k_job_hw {0, 4, 1, 5}):
+
+- hw55's chain walker waited for jobs 41% of the time.
+- Hardware thread 5 is the SPU threads'. hw55's sound engine kept it ~90% busy, and most of that was the 2.6 s reverb, which hw56 cut to 250 ms.
+- The new worker runs at -2, below the sound engine, so it takes the hardware thread only while the engine sleeps. Workers take one job at a time from the shared list, so a slow worker holds at most one job.
+- It costs a 2 MB stack and one 64 KB-page SPU context; hw55 had 9-11 MB free in levels.
+- SPURS_JOB_WORKERS=3 puts it back.
+
+**Also:** hw55's sampler shows MFC command issue (marker 0x3E150) at 33-43% of images 1, 2, 5 and 8's time. Images 2, 5 and 8 issue at 2.0-2.4 us a command, for 53-141 bytes on average. hw56's lean-path decline counters will show whether those take the lean way; that decides next round's DMA work.
+
+**For the console run:** the same as hw56 (King's select screen after a level, the level music, the reverb, the item view and the planet), plus the [spuprof] native line, image 4's ms a job (0.77 in hw55), the walker's wait (41%) and the frame rate (14.6).
+
 ## 2026-12-09: hw56 staged
 
 hw55's console (work/hw55/console): stuck on the King's select screen after a level (not frozen; buttons did nothing; the user left with the guide button). The user: be bold, whatever it takes for 30 frames a second; take on the jobs held back as too big.

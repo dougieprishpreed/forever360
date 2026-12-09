@@ -531,7 +531,9 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
  * and shared its core with the backend's thread (3, ~16% busy) and the worker there (~24%). That worker goes to 0, the
  * main thread's: below it in priority, so it takes the hardware thread while the main thread waits, and the main thread
  * waits mostly on these job lists and on the renderer. */
-static const uint32_t k_job_hw[3] = { 0, 4, 1 };
+/* hw56b: a fourth on 5, the SPU threads', at -2 below them (SPURS_JOB_WORKERS=4, f360_defaults.h): it takes the
+ * hardware thread while the sound engine sleeps, which hw56's 250 ms reverb impulse leaves it doing more. */
+static const uint32_t k_job_hw[4] = { 0, 4, 1, 5 };
 void f360_thread_place(unsigned role)
 {
     static volatile uint32_t job_next, logged;
@@ -541,7 +543,7 @@ void f360_thread_place(unsigned role)
     case F360_HW_RENDER:  hw = 2; break;
     case F360_HW_SPU:     hw = 5; break;
     case F360_HW_AUDIO:   hw = 4; break;
-    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 3]; break;
+    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 4]; break;
     /* hw34: the backend's thread (rsx_be_thread.c) beside the renderer's on its core, at the default priority: above
      * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
     case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
