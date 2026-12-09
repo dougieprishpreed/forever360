@@ -1567,7 +1567,7 @@ index 400b2ba5..8e91e17c 100644
   * leaf/helper calls through r4/r5/r6/r8/r78 (`brsl $r4, helper` ...
   * `bi $r4`); SPU_RET would publish r0 as the return PC, which is not where
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 8c4ccaa8..9bb988fc 100644
+index 8c4ccaa8..6d1815d0 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -48,7 +48,11 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
@@ -1583,7 +1583,22 @@ index 8c4ccaa8..9bb988fc 100644
      /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
       * demand-commit fault handler seeds it, but regions the host commits
       * directly (the D3D12 backend's VRAM window never faults) start unseeded
-@@ -163,6 +167,9 @@ static inline int mfc_is_fence(uint32_t cmd)
+@@ -67,7 +71,13 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
+           if (mbi.State != MEM_COMMIT) {
+               if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
+           } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
+-              return 0;
++              /* forever360 (hw56): write tracking's inaccessible pages (the console's texture pages in RSX local
++               * memory) are committed: the transfer opens them first (g_spu_put_pre_hook) or takes the tracking's
++               * fault. The query sees the 64 KB block's first 4 KB page only, and hw55 dropped every PUT image 1 made
++               * into a block whose first page held a tracked texture, asking the kernel each time (41-49 us). */
++              extern uint32_t g_vm_wt_lo, g_vm_wt_hi;
++              const uint32_t b = pg[i] << 16;
++              if ((mbi.Protect & PAGE_GUARD) || b < g_vm_wt_lo || b >= g_vm_wt_hi) return 0;
+           }
+           g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
+       }
+@@ -163,6 +173,9 @@ static inline int mfc_is_fence(uint32_t cmd)
      return (cmd & 0x02) != 0; /* fence variants have bit 1 set */
  }
  
@@ -1593,7 +1608,7 @@ index 8c4ccaa8..9bb988fc 100644
  /*
   * Execute a single DMA transfer between local store and main memory.
   * Returns 0 on success, -1 on error.
-@@ -680,6 +687,17 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -680,6 +693,19 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              extern void spu_lockline_unlock(void);
              extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
              spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
@@ -1608,10 +1623,12 @@ index 8c4ccaa8..9bb988fc 100644
 +                          spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, lsa, (uint32_t)ea, size,
 +                          q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
 +              } }
++            { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
++              if (g_spu_put_pre_hook) g_spu_put_pre_hook((uint32_t)ea, size); }
              uint32_t a0 = (uint32_t)ea & ~127u;
              uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
              int span_reserved = 0;
-@@ -1005,6 +1023,108 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
+@@ -1005,6 +1031,110 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
      }
  }
  
@@ -1682,6 +1699,8 @@ index 8c4ccaa8..9bb988fc 100644
 +        if (spu_coh_is_reserved(a)) return 0;
 +        if (a == a1) break;
 +    }
++    { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
++      if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size); }
 +    memcpy(vm_base + ea, &spu->ls[lsa], size);
 +    for (uint32_t a = a0; ; a += 128u) {   /* reserved since: its holder loses it, as the long way's */
 +        if (spu_coh_is_reserved(a)) { spu_lockline_lock(); spu_coh_notify_write_except(a, spu); spu_lockline_unlock(); }
@@ -1720,7 +1739,7 @@ index 8c4ccaa8..9bb988fc 100644
  static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
  {
      /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
-@@ -1725,12 +1845,15 @@ static inline void mfc_channel_write(mfc_engine* mfc, spu_context* spu,
+@@ -1725,12 +1855,15 @@ static inline void mfc_channel_write(mfc_engine* mfc, spu_context* spu,
          spu->mfc_tag = value & 0x1F;
          break;
      case MFC_Cmd:
@@ -3244,7 +3263,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..93cc6217 100644
+index f922b745..b62a3ce1 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3409,7 +3428,7 @@ index f922b745..93cc6217 100644
              }
          }
      }
-@@ -1467,18 +1586,405 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1586,406 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3633,6 +3652,7 @@ index f922b745..93cc6217 100644
 +        static int s_bench;
 +        if (!s_bench) { s_bench = 1; extern void f360_spu_channel_bench(void (*out)(const char*)); f360_spu_channel_bench(out); }
 +    }
++    { extern void f360_spu_lean_report(void (*out)(const char*)); f360_spu_lean_report(out); }   /* hw56 */
 +#endif
 +    if (s_rw_samples && rsx_where_name) {   /* hw40: the renderer's threads, by region */
 +        for (int t = 0; t < 2; t++) {
@@ -3815,7 +3835,7 @@ index f922b745..93cc6217 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2189,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2190,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

@@ -2,6 +2,32 @@
 
 Newest first.
 
+## 2026-12-09: hw56 staged
+
+hw55's console (work/hw55/console): stuck on the King's select screen after a level (not frozen; buttons did nothing; the user left with the guide button). The user: be bold, whatever it takes for 30 frames a second; take on the jobs held back as too big.
+
+**What hw55 showed:**
+
+- **The stuck screen is cellAtrac's.** The game's ATRAC streamer (decoder thread 0x4131B0, feeder 0x413100) asks cellAtracGetChannel/GetVacantSize of a handle whose SetDataAndGetMemSize failed: the whole-file image malloc of a 5-17 MB BGM.nub track in the 48 MB host heap failed with nothing logged, and the slot kept the old stream's binding. The decoder then waited on its condition (0x413224) for data that never came, and the menu waited on the decoder. Level music most likely never played in hw51-hw55.
+- **The sound engine is the reverb.** Game::SoundCtrl::Initialize (0x1778D0) loads /IR/Impulse17.wav (stereo, 16-bit, 24 kHz, 62,754 frames = 2.6 s) and passes its frame count (0x1779EC: srwi r0,r0,2 of the header's data size) to the engine's reverb set-up (0x4683a0 size, 0x466400 allocate, 0x4683b0 init). The impulse: -14 dB by 0.5 s, -20 dB from 1.0 s to 2.2 s.
+- **Image 1's closing PUT** (block 0xA48, 64% of image 1's samples; 41-49 us a command, ~1.0-1.4 s of every 10 s): "[spu-dma] SKIP PUT img=1 ... ea=0x21D98400 ... EA not committed". mfc_ea_range_committed asks the kernel about the 64 KB block's first 4 KB page, and on the console that page can be a texture write tracking made inaccessible (PAGE_NOACCESS): the block never reached the committed-page bitmap, every PUT into it paid NtQueryVirtualMemory and was then dropped. Image 1 writes per-object data into RSX local memory there; the dropped writes may be behind the empty item view and the missing planet (both appeared after hw47's inaccessible-page tracking).
+- Jobs a 10 s in levels: image 1 ~4.0 s (20,000 jobs), image 4 3.6 s, image 5 2.1-2.7 s, image 8 0.8, image 2 0.6, image 7 0.4. Image 4's hot block (0x3D38, 49%) is unoptimised SPU code: every value goes through its stack in local store.
+- The walk sleeps 20-50% of level time: the game's jobs limit first.
+
+**Built (hw56):**
+
+- **cellAtrac** (libs/codec/cellAtrac.c, work/fix56_atrac.py): SetDataAndGetMemSize checks everything before it binds a slot and logs every failure; a track over 4 MB (or F360_ATRAC_RING=1) streams from the game's own ring buffer instead of a whole-file copy, with the loop's restart found by its RIFF header or by fingerprints of the first lap's frames ("[cellAtrac] stream ... lap N: the title went on from file offset ...").
+- **The reverb's impulse cut to 250 ms** (console/rehost/rehost.c, F360_REVERB_MS, console default 250, 0 = the whole 2.6 s): li r0,6000 in place of the shift at 0x1779EC, so the engine sizes and convolves 6,000 frames instead of 62,754. Logged: "[rehost] the reverb's impulse: the first 250 ms". The tail ends where the impulse is still at about -9 dB: a shorter, drier room.
+- **SPU DMA into tracked pages** (runtime/spu/spu_dma.h, spu_channels.c, libs/video/rsx_draw_engine.c, work/fix56_wt.py): an inaccessible page inside write tracking's window counts as committed, and every SPU PUT first calls rsx_wt_unprotect_range (g_spu_put_pre_hook): its pages opened, marked written, not protected again for 64 frames, with no fault.
+- **Why the lean channel path says no** (work/fix56_spu.py): "[spuprof] image N, the lean way: took T, declined D: <reason> n; ..." each 10 s, per image (the bitmap's miss is a reason of its own).
+- Not done yet: per-draw setup onto the backend's worker, native versions of the hottest job code (image 4's 0x3D38, image 5's 0x14D0/0xC80/0xAC0), a fourth job worker on hardware thread 5 now the reverb leaves it room.
+
+- PC tutorial (work/run/pc56a, F360_DMA_FAST=1, F360_ATRAC_RING=1): 9,000 flips in 150 s as before; no refused SPU DMA, no faults; the title music streamed from the ring with 0 bad frames.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 c913623f82c68c11eb5c8420f786b2507abb4f2d. Patches regenerated (0005 now carries the two SPU tests' new symbols).
+
+**Read first in hw56's log:** "[spu-dma] SKIP" (should be gone); image 1's ms a job and "job image 1: DMA ... us each" (hw55 0.19 ms, 44 us); the sound engine's share of HW5 and taskset DMA MB (hw55 ~90%, ~750 MB); image 4/5 ms a job on runner 1 (HW4, beside the sound engine); level frames a second; the "[cellAtrac]" lines at level starts and ends; the lean-way decline lines.
+
 ## 2026-12-05: hw55 staged
 
 hw54's console (~20 min, work/hw54/console, 14.6 frames a second over the run; level windows mostly 9-14, ends of levels 20-22): no crash. The user: frame rate follows the number of objects (small katamari = many small objects = slowest; the end of a level fastest; the gingerbread house and the room clean-up fast), and asked whether a lower target with frame skip or interpolation could be a fallback.

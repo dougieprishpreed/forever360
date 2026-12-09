@@ -307,6 +307,30 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
             fprintf(stderr, "[rehost] no room for the GCM buffer-full callback's stub\n");
         }
     }
+    /* hw56: the reverb's impulse, shorter (F360_REVERB_MS; unset or 0: the game's 2.6 s). Game::SoundCtrl::Initialize
+     * reads /IR/Impulse17.wav (stereo, 16-bit, 24 kHz) out of its archive and hands the sound engine its frame count
+     * from the WAV header (0x1779E4: r0 = the data bytes; 0x1779EC: srwi r0,r0,2). The engine sizes its reverb
+     * memory and its partitions from that count, and its SPU task convolves with all of them for every 1024-sample
+     * block: in hw55 ~90% of a hardware thread and ~80 MB/s of DMA through the 2 MB of spectra, with its core's other
+     * thread, a job runner, at half the speed of the others. li r0,N there keeps the first N frames (the impulse is
+     * at -14 dB by 0.5 s and -20 dB by 1 s, where it stays to 2.2 s). */
+    {   const char* e = getenv("F360_REVERB_MS");
+        long ms = e ? strtol(e, NULL, 10) : 0;
+        const uint32_t at = 0x001779ECu, want = 0x5400F0BEu;   /* rlwinm r0,r0,30,2,31 (srwi r0,r0,2) */
+        if (ms > 0 && at >= img->code_va && at + 4u <= img->code_va + img->code_size) {
+            uint8_t* p = img->pool + (at - img->code_va);
+            const uint32_t w = be32(p);
+            long n = ms * 24;
+            if (n > 32767) { n = 32767; ms = n / 24; }
+            if (w == want) {
+                put32(p, 0x38000000u | (uint32_t)n);   /* li r0,n */
+                fprintf(stderr, "[rehost] the reverb's impulse: the first %ld ms (%ld of its 62754 frames)\n", ms, n);
+            } else {
+                fprintf(stderr, "[rehost] the reverb's impulse: 0x%08X holds 0x%08X, not the frame count's shift; "
+                                "left alone\n", (unsigned)at, (unsigned)w);
+            }
+        }
+    }
     rh_code_flush(img->pool, img->pool_size);
 
     /* The entry descriptor (now patched) and the TOC it names. */

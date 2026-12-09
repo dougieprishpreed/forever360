@@ -96,6 +96,10 @@ static const char* const k_f360_env_defaults[][2] = {
      * targets. hw11 drew each draw as its own pass, submission and wait (~4 ms each): the tutorial ran at 0.3 frames
      * a second and the movies at about 15. */
     { "VK_DRAW_BATCH", "1" },
+    /* rehost.c (hw56): the reverb's impulse cut to its first 250 ms. hw55's sound engine (the nuSound2 SPU task)
+     * took ~90% of hardware thread 5 convolving with all 2.6 s of /IR/Impulse17.wav, and the job runner sharing its
+     * core ran at half the speed of the others. 0: the game's whole impulse. */
+    { "F360_REVERB_MS", "250" },
 #endif
 };
 

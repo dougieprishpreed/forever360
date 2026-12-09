@@ -1,8 +1,8 @@
 diff --git a/libs/codec/cellAtrac.c b/libs/codec/cellAtrac.c
-index 61386584..41ed747b 100644
+index 61386584..08f90188 100644
 --- a/libs/codec/cellAtrac.c
 +++ b/libs/codec/cellAtrac.c
-@@ -14,21 +14,36 @@
+@@ -14,21 +14,51 @@
   * Game's three tracks: first + fact[0] lands exactly on the last frame
   * boundary of the data chunk, and each loop spans the whole track.
   *
@@ -22,6 +22,19 @@ index 61386584..41ed747b 100644
 + * needed for the same reason. Writable bytes stay inside the ring and never
 + * exceed what decoding has freed, as on the console.
 + *
++ * forever360 (hw56): only files up to ATRAC_IMAGE_MAX get an image. The level
++ * music runs 5-17 MB a track, and its image could not be had from the 48 MB
++ * host heap during a level; that SetData failed after it had bound the handle,
++ * so GetChannel answered for it and GetVacantSize said 0 from then on: the
++ * title's feeder (0x413100) never wrote again, and every later stream on that
++ * decoder waited for data, the King's select screen with it. Now a handle is
++ * bound only by a SetData that succeeds, and bigger files decode straight from
++ * the title's ring (RING MODE), as libatrac does. The title ignores the read
++ * position (its decoder object's +576 is never read), so at a loop the next
++ * lap's start is found from what the title sends after the loop's end or the
++ * file's end: a RIFF header, or two frames matching the first pass's
++ * fingerprints.
++ *
 + * ponytail: no plain ATRAC3, and no GetBufferInfoForResetting (unimported).
   */
  
@@ -35,6 +48,8 @@ index 61386584..41ed747b 100644
  #define AT3P_SAMPLES   2048
  #define AT3P_DELAY     0x170
  #define ATRAC_MAX_SLOTS 16
++#define ATRAC_IMAGE_MAX (4u << 20)   /* hw56: bigger streamed files decode from the title's ring */
++#define ATRAC_FRAME_MAX 4096u        /* an ATRAC3plus frame is at most ~1.9 KB */
 +#define CELL_ATRAC_NONLOOP_STREAM_DATA_IS_ON_MEMORY (-2)
 +#define CELL_ATRAC_LOOP_STREAM_DATA_IS_ON_MEMORY    (-3)
 +#define CELL_ATRAC_ERROR_NODATA_IN_BUFFER     0x80610332u
@@ -43,7 +58,7 @@ index 61386584..41ed747b 100644
  
  typedef struct {
      u32 channels, block_align;
-@@ -47,6 +62,13 @@ typedef struct {
+@@ -47,6 +77,23 @@ typedef struct {
      s32 next_frame;            /* frame the decoder expects next */
      s32 pcm_frame;             /* frame held in pcm[], -1 = none */
      float pcm[2][AT3P_SAMPLES];
@@ -54,15 +69,78 @@ index 61386584..41ed747b 100644
 +    u32 ring_ea, ring_bytes;   /* the title's buffer */
 +    u32 wpos;                  /* where in it the next bytes go */
 +    u32 frames, bad_frames, adds, nodata;
++    /* hw56: ring mode. vrecv counts every byte the title has put in the ring since SetData's first; the ring's
++     * byte at position p holds virtual byte v where v % ring_bytes == p. The lap being decoded maps file offset f
++     * to virtual byte lap_v + (f - lap_f). fp[] fingerprints the first pass's frames, for finding a loop's restart. */
++    u8 streamed;               /* the file did not all come with SetData */
++    u8 ring;                   /* streamed without an image */
++    unsigned long long vrecv, lap_v;
++    u32 lap_f, laps;
++    u32* fp;
++    u32 nfp, fp_done;
++    u8 tmp[2 * ATRAC_FRAME_MAX];   /* a frame across the ring's end, or two for a fingerprint */
  } AtracSlot;
  
  static AtracSlot s_slots[ATRAC_MAX_SLOTS];
-@@ -126,10 +148,12 @@ static int decode_frame(AtracSlot* s, s32 k)
+@@ -113,9 +160,41 @@ static AtracSlot* slot_of(u32 handle_ea)
+     return NULL;
+ }
+ 
++/* Streaming. The frame the next output comes from, and where it starts in the file: the bytes before it are
++ * done with, so the ring may take new ones over them. */
++static s32 cur_frame(const AtracSlot* s) { return s->pos / AT3P_SAMPLES; }
++static u32 frame_at(const AtracSlot* s, s32 k) { return s->t.data_off + (u32)k * s->t.block_align; }
++
++/* Ring mode: n bytes from virtual byte v into out (across the ring's end), if they are in the ring. */
++static int ring_copy(const AtracSlot* s, unsigned long long v, u32 n, u8* out)
++{
++    if (v + n > s->vrecv || v + s->ring_bytes < s->vrecv || n > s->ring_bytes) return 0;
++    const u32 p = (u32)(v % s->ring_bytes), first = s->ring_bytes - p < n ? s->ring_bytes - p : n;
++    memcpy(out, vm_base + s->ring_ea + p, first);
++    if (first < n) memcpy(out + first, vm_base + s->ring_ea, n - first);
++    return 1;
++}
++
++/* Frame k's bytes for decoding: from the file on memory, the image, or this lap in the ring (NULL if they are
++ * not there: not yet sent, before this lap's start, or written over). */
++static const u8* frame_bytes(AtracSlot* s, s32 k)
++{
++    const u32 f = frame_at(s, k), ba = s->t.block_align;
++    if (!s->ring) return s->file + f;
++    if (f < s->lap_f) return NULL;
++    const unsigned long long v = s->lap_v + (f - s->lap_f);
++    if (v + ba > s->vrecv || v + s->ring_bytes < s->vrecv) return NULL;
++    const u32 p = (u32)(v % s->ring_bytes);
++    if (p + ba <= s->ring_bytes) return vm_base + s->ring_ea + p;
++    ring_copy(s, v, ba, s->tmp);
++    return s->tmp;
++}
++
+ /* Puts decoder-stream frame k in s->pcm, decoding forward from wherever the
+  * decoder is. The decoder overlaps adjacent frames, so a jump backwards
+- * restarts one frame early and discards that frame's output. */
++ * restarts one frame early and discards that frame's output. In ring mode a
++ * frame before k that is no longer there is skipped (the decoder starts over
++ * at the next); Decode has checked that k itself is there. */
+ static int decode_frame(AtracSlot* s, s32 k)
+ {
+     if (s->pcm_frame == k) return 0;
+@@ -124,12 +203,20 @@ static int decode_frame(AtracSlot* s, s32 k)
+         s->next_frame = k > 0 ? k - 1 : 0;
+     }
      while (s->next_frame <= k) {
-         const u32 at = s->t.data_off + (u32)s->next_frame * s->t.block_align;
+-        const u32 at = s->t.data_off + (u32)s->next_frame * s->t.block_align;
++        const u8* bytes = frame_bytes(s, s->next_frame);
++        if (!bytes) {
++            if (s->next_frame == k) return -1;
++            at3p_flush(s->dec);
++            s->next_frame++;
++            continue;
++        }
          int n = 0;
+-        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, s->file + at,
 +        s->frames++;
-         if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, s->file + at,
++        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, bytes,
                          (int)s->t.block_align) < 0 || n != AT3P_SAMPLES) {
              /* A bad frame decodes as silence rather than ending the track. */
              memset(s->pcm, 0, sizeof(s->pcm));
@@ -70,47 +148,121 @@ index 61386584..41ed747b 100644
          }
          s->next_frame++;
      }
-@@ -143,8 +167,13 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
+@@ -139,37 +226,116 @@ static int decode_frame(AtracSlot* s, s32 k)
+ 
+ static int looping(const AtracSlot* s) { return s->t.loop_start >= 0 && s->loop_num != 0; }
+ 
++/* hw56: SetData's failures, each said (a failed one leaves the handle unbound, as on the console). */
++static s32 setdata_fail(u32 handle, s32 rc, const char* why, u32 read, u32 file_bytes, u32 buffer)
++{
++    static int logged;
++    if (logged++ < 32)
++        fprintf(stderr, "[cellAtrac] SetData handle=0x%08X failed (0x%08X): %s; %u of %u bytes, buffer %u\n",
++                handle, (u32)rc, why, read, file_bytes, buffer);
++    return rc;
++}
++
++static u32 fnv_bytes(const u8* p, u32 n)
++{
++    u32 h = 2166136261u;
++    for (u32 i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
++    return h | 1u;   /* 0 stays "not taken" */
++}
++
++/* Ring mode, the first lap: fingerprints for the frames that have all come in. */
++static void fp_take(AtracSlot* s)
++{
++    if (!s->fp || s->laps) return;
++    const u32 ba = s->t.block_align;
++    while (s->fp_done < s->nfp) {
++        const u32 f = frame_at(s, (s32)s->fp_done);
++        if (f + ba > s->vrecv || f + ba > s->file_bytes) break;
++        if (!ring_copy(s, f, ba, s->tmp)) { s->fp_done = s->nfp; break; }   /* fell behind the ring: stop */
++        s->fp[s->fp_done++] = fnv_bytes(s->tmp, ba);
++    }
++}
++
+ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte,
                                    u32 uiBufferByte, u32 puiWorkMemByte)
  {
-     if (!pHandle || !pucBufferAddr) return (s32)CELL_ATRAC_ERROR_API_FAIL;
-+    /* forever360: the title starts a stream per sound from several threads at once; two of them must not both take
-+     * the same free slot (each slot now owns its stream's file image). */
-+    static volatile int slot_lock;
-+    while (__atomic_exchange_n(&slot_lock, 1, __ATOMIC_ACQUIRE)) { }
-     AtracSlot* s = slot_of(pHandle);
+-    if (!pHandle || !pucBufferAddr) return (s32)CELL_ATRAC_ERROR_API_FAIL;
+-    AtracSlot* s = slot_of(pHandle);
 -    if (!s) s = slot_of(0);
-+    if (!s) { s = slot_of(0); if (s) s->handle_ea = pHandle; }
-+    __atomic_store_n(&slot_lock, 0, __ATOMIC_RELEASE);
-     if (!s) return (s32)CELL_ATRAC_ERROR_API_FAIL;
+-    if (!s) return (s32)CELL_ATRAC_ERROR_API_FAIL;
++    if (!pHandle || !pucBufferAddr)
++        return setdata_fail(pHandle, (s32)CELL_ATRAC_ERROR_API_FAIL, "no handle or buffer", uiReadByte, 0, uiBufferByte);
      AtracTrackInfo t;
      const u8* file = vm_base + pucBufferAddr;
-@@ -153,23 +182,38 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
-         fprintf(stderr, "[cellAtrac] SetData: not an ATRAC3plus file (0x%08X)\n", (u32)rc);
-         return rc;
+     int rc = atrac_parse_riff(file, uiReadByte, &t);
+-    if (rc) {
+-        fprintf(stderr, "[cellAtrac] SetData: not an ATRAC3plus file (0x%08X)\n", (u32)rc);
+-        return rc;
++    if (!rc && t.block_align > ATRAC_FRAME_MAX) rc = (int)CELL_ATRAC_ERROR_UNKNOWN_FORMAT;
++    if (rc) return setdata_fail(pHandle, rc, "not an ATRAC3plus file", uiReadByte, 0, uiBufferByte);
++    const u32 file_bytes = t.data_off + t.data_bytes;
++    const int streamed = uiReadByte < file_bytes;
++    if (streamed && uiReadByte > uiBufferByte)
++        return setdata_fail(pHandle, (s32)CELL_ATRAC_ERROR_READSIZE_OVER_BUFFER, "first read over the buffer",
++                            uiReadByte, file_bytes, uiBufferByte);
++    if (streamed && uiBufferByte < 2 * t.block_align)
++        return setdata_fail(pHandle, (s32)CELL_ATRAC_ERROR_API_FAIL, "buffer too small to stream", uiReadByte,
++                            file_bytes, uiBufferByte);
++    /* Streamed: a host image of the file for small ones (the voices and short tunes, as before); the rest decode
++     * from the ring. F360_ATRAC_RING=1 puts every streamed file in the ring (a PC check of that path). */
++    static int force_ring = -1;
++    if (force_ring < 0) { const char* e = getenv("F360_ATRAC_RING"); force_ring = e && e[0] == '1'; }
++    u8* image = NULL;
++    u32* fp = NULL;
++    u32 nfp = 0;
++    const char* how = "on memory,";
++    if (streamed) {
++        if (file_bytes <= ATRAC_IMAGE_MAX && !force_ring) image = (u8*)malloc(file_bytes);
++        if (image) {
++            memcpy(image, file, uiReadByte);
++            memset(image + uiReadByte, 0, file_bytes - uiReadByte);
++            how = "streamed,";
++        } else {
++            nfp = t.data_bytes / t.block_align;
++            if (t.loop_start >= 0) fp = (u32*)calloc(nfp ? nfp : 1, sizeof(u32));   /* lost: loops guess */
++            how = file_bytes <= ATRAC_IMAGE_MAX && !force_ring ? "streamed from the ring (no image memory)," :
++                                                                 "streamed from the ring,";
++        }
      }
 -    if (uiReadByte < t.data_off + t.data_bytes)
 -        fprintf(stderr, "[cellAtrac] SetData: %u of %u bytes on memory -- STREAMING is "
 -                        "not implemented; this track will decode garbage\n",
 -                uiReadByte, t.data_off + t.data_bytes);
-+    const u32 file_bytes = t.data_off + t.data_bytes;
-+    if (uiReadByte > uiBufferByte && uiReadByte < file_bytes) return (s32)CELL_ATRAC_ERROR_READSIZE_OVER_BUFFER;
-+    u8* image = NULL;
-+    if (uiReadByte < file_bytes) {   /* streamed: the rest arrives through AddStreamData */
-+        image = (u8*)malloc(file_bytes);
-+        if (!image) return (s32)CELL_ATRAC_ERROR_API_FAIL;
-+        memcpy(image, file, uiReadByte);
-+        memset(image + uiReadByte, 0, file_bytes - uiReadByte);
-+    }
-     if (s->dec) at3p_close(s->dec);
-+    free(s->image);
-     memset(s, 0, sizeof(*s));
-     s->handle_ea = pHandle;
+-    if (s->dec) at3p_close(s->dec);
+-    memset(s, 0, sizeof(*s));
+-    s->handle_ea = pHandle;
 -    s->file = file;
++    /* forever360: the title starts a stream per sound from several threads at once; two of them must not both take
++     * the same free slot. hw56: taken only now, with everything checked. */
++    static volatile int slot_lock;
++    while (__atomic_exchange_n(&slot_lock, 1, __ATOMIC_ACQUIRE)) { }
++    AtracSlot* s = slot_of(pHandle);
++    void* old_dec = NULL; u8* old_image = NULL; u32* old_fp = NULL;
++    if (s) { old_dec = s->dec; old_image = s->image; old_fp = s->fp; }
++    else { s = slot_of(0); }
++    if (s) { memset(s, 0, sizeof(*s)); s->handle_ea = pHandle; }
++    __atomic_store_n(&slot_lock, 0, __ATOMIC_RELEASE);
++    if (old_dec) at3p_close(old_dec);
++    free(old_image);
++    free(old_fp);
++    if (!s) {
++        free(image); free(fp);
++        return setdata_fail(pHandle, (s32)CELL_ATRAC_ERROR_API_FAIL, "no free slot", uiReadByte, file_bytes,
++                            uiBufferByte);
++    }
 +    s->file = image ? image : file;
 +    s->image = image;
++    s->streamed = (u8)streamed;
++    s->ring = (u8)(streamed && !image);
 +    s->file_bytes = file_bytes;
 +    s->recv = image ? uiReadByte : file_bytes;
++    s->vrecv = uiReadByte;
++    s->fp = fp;
++    s->nfp = fp ? nfp : 0;
 +    s->ring_ea = pucBufferAddr;
 +    s->ring_bytes = uiBufferByte;
 +    s->wpos = uiBufferByte ? uiReadByte % uiBufferByte : 0;
@@ -118,7 +270,8 @@ index 61386584..41ed747b 100644
      s->pos = t.first;
      s->next_frame = 0;         /* start of the stream, like the console */
      s->pcm_frame = -1;
-     (void)uiBufferByte;
+-    (void)uiBufferByte;
++    if (s->ring) fp_take(s);
      if (puiWorkMemByte) vm_write32(puiWorkMemByte, 0x1000);
 -    fprintf(stderr, "[cellAtrac] SetData handle=0x%08X ch=%u frames=%u first=%d end=%d loop=[%d,%d)\n",
 -            pHandle, t.channels, t.data_bytes / t.block_align, t.first, t.end,
@@ -127,37 +280,43 @@ index 61386584..41ed747b 100644
 +        if (logged++ < 24)
 +            fprintf(stderr, "[cellAtrac] SetData handle=0x%08X ch=%u frames=%u first=%d end=%d loop=[%d,%d) "
 +                            "%s %u of %u bytes, buffer %u\n", pHandle, t.channels, t.data_bytes / t.block_align,
-+                    t.first, t.end, t.loop_start, t.loop_end, image ? "streamed," : "on memory,",
-+                    uiReadByte, file_bytes, uiBufferByte); }
++                    t.first, t.end, t.loop_start, t.loop_end, how, uiReadByte, file_bytes, uiBufferByte); }
      return CELL_OK;
  }
  
-@@ -197,10 +241,122 @@ s32 cellAtracDeleteDecoder(u32 pHandle)
+@@ -197,10 +363,199 @@ s32 cellAtracDeleteDecoder(u32 pHandle)
      AtracSlot* s = slot_of(pHandle);
      if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
      if (s->dec) at3p_close(s->dec);
-+    if (s->image) {
++    if (s->streamed) {
 +        static int logged;
 +        if (logged++ < 24)
-+            fprintf(stderr, "[cellAtrac] stream 0x%08X done: %u of %u bytes came in %u adds, %u frames decoded, "
-+                            "%u bad, %u decodes found no data\n", pHandle, s->recv, s->file_bytes, s->adds,
-+                    s->frames, s->bad_frames, s->nodata);
++            fprintf(stderr, "[cellAtrac] stream 0x%08X done%s: %llu of %u bytes came in %u adds, %u frames decoded, "
++                            "%u bad, %u decodes found no data, %u laps\n", pHandle, s->ring ? " (ring)" : "",
++                    s->ring ? s->vrecv : (unsigned long long)s->recv, s->file_bytes, s->adds, s->frames,
++                    s->bad_frames, s->nodata, s->laps);
 +    }
 +    free(s->image);
++    free(s->fp);
      memset(s, 0, sizeof(*s));
      return CELL_OK;
  }
  
-+/* Streaming. The frame the next output comes from, and where it starts in the file: the bytes before it are
-+ * done with, so the ring may take new ones over them. */
-+static s32 cur_frame(const AtracSlot* s) { return s->pos / AT3P_SAMPLES; }
-+static u32 frame_at(const AtracSlot* s, s32 k) { return s->t.data_off + (u32)k * s->t.block_align; }
++/* Ring mode: the virtual byte where file offset f sits in this lap (f must be at or past the lap's start). */
++static unsigned long long lap_byte(const AtracSlot* s, u32 f) { return s->lap_v + (f - s->lap_f); }
 +
 +/* Decode's and GetRemainFrame's answer: whole frames received past the current one, or once the file has all
-+ * come in, that it is all on memory. */
++ * come in, that it is all on memory. Ring mode never has a loop all on memory. */
 +static s32 remain_frames(const AtracSlot* s)
 +{
-+    if (!s->image) return CELL_ATRAC_ALLDATA_IS_ON_MEMORY;
++    if (!s->streamed) return CELL_ATRAC_ALLDATA_IS_ON_MEMORY;
++    if (s->ring) {
++        if (s->t.loop_start < 0 && !s->laps && s->vrecv >= s->file_bytes) return CELL_ATRAC_NONLOOP_STREAM_DATA_IS_ON_MEMORY;
++        const u32 f = frame_at(s, cur_frame(s));
++        if (f < s->lap_f) return 0;
++        const unsigned long long v = lap_byte(s, f);
++        return s->vrecv > v ? (s32)((s->vrecv - v) / s->t.block_align) : 0;
++    }
 +    if (s->recv >= s->file_bytes)
 +        return s->t.loop_start >= 0 ? CELL_ATRAC_LOOP_STREAM_DATA_IS_ON_MEMORY : CELL_ATRAC_NONLOOP_STREAM_DATA_IS_ON_MEMORY;
 +    const s32 have = (s32)((s->recv - s->t.data_off) / s->t.block_align) - cur_frame(s);
@@ -165,10 +324,27 @@ index 61386584..41ed747b 100644
 +}
 +
 +/* Bytes the title may write now: the rest of the file, within the ring's room (what decoding freed), and up to
-+ * the ring's end, where the write pointer wraps to its start. */
++ * the ring's end, where the write pointer wraps to its start. Ring mode keeps one frame more (the decoder's
++ * restart frame), and a looping file has no end: the title sends the next lap after it. */
 +static u32 writable_bytes(const AtracSlot* s)
 +{
-+    if (!s->image || s->recv >= s->file_bytes || !s->ring_bytes) return 0;
++    if (!s->streamed || !s->ring_bytes) return 0;
++    if (s->ring) {
++        const s32 k = cur_frame(s);
++        u32 f = frame_at(s, k > 0 ? k - 1 : 0);
++        if (f < s->lap_f) f = s->lap_f;
++        unsigned long long done = lap_byte(s, f);
++        if (done > s->vrecv) done = s->vrecv;
++        const unsigned long long held = s->vrecv - done;
++        u32 n = held < s->ring_bytes ? s->ring_bytes - (u32)held : 0;
++        if (n > s->ring_bytes - s->wpos) n = s->ring_bytes - s->wpos;
++        if (s->t.loop_start < 0) {
++            if (s->vrecv >= s->file_bytes) return 0;
++            if (n > s->file_bytes - s->vrecv) n = (u32)(s->file_bytes - s->vrecv);
++        }
++        return n;
++    }
++    if (s->recv >= s->file_bytes) return 0;
 +    const u32 done = frame_at(s, cur_frame(s));
 +    const u32 held = s->recv > done ? s->recv - done : 0;
 +    u32 n = held < s->ring_bytes ? s->ring_bytes - held : 0;
@@ -177,16 +353,67 @@ index 61386584..41ed747b 100644
 +    return n;
 +}
 +
++/* Ring mode, at the loop point: where the title's next lap starts. It sends on past the loop's end, so the next lap
++ * begins either right after the loop's last frame or after the file's end; what it sent there says which and
++ * from where: a RIFF header (the file again from its start), or two frames that match the first lap's
++ * fingerprints (nearest the loop's start first). Returns 0 while that data has not come yet. */
++static int ring_next_lap(AtracSlot* s)
++{
++    const u32 ba = s->t.block_align;
++    const s32 lk = s->t.loop_start / AT3P_SAMPLES, ek = (s->t.loop_end - 1) / AT3P_SAMPLES;
++    unsigned long long at[2];
++    int n = 0;
++    const u32 after = frame_at(s, ek + 1);
++    if (after >= s->lap_f && after < s->file_bytes) at[n++] = lap_byte(s, after);
++    at[n++] = lap_byte(s, s->file_bytes >= s->lap_f ? s->file_bytes : s->lap_f);
++    for (int i = 0; i < n; i++) {
++        if (!ring_copy(s, at[i], 2 * ba, s->tmp)) return 0;   /* not here yet (or written over: wait) */
++        long long found = -1;
++        if (!memcmp(s->tmp, "RIFF", 4)) found = 0;
++        else if (s->fp) {
++            const u32 h0 = fnv_bytes(s->tmp, ba), h1 = fnv_bytes(s->tmp + ba, ba);
++            const u32 top = s->fp_done ? s->fp_done - 1 : 0;
++            const u32 lo = lk > 1 ? (u32)lk - 1 : 0, hi = (u32)ek < top ? (u32)ek : top;
++            for (u32 j = lo; j < hi && found < 0; j++)
++                if (s->fp[j] == h0 && s->fp[j + 1] == h1) found = frame_at(s, (s32)j);
++            for (u32 j = 0; j < lo && j < top && found < 0; j++)
++                if (s->fp[j] == h0 && s->fp[j + 1] == h1) found = frame_at(s, (s32)j);
++        }
++        const char* how = "matched";
++        if (found < 0) {
++            if (i + 1 < n) continue;   /* the file's tail after the loop's end: the next lap comes after it */
++            found = frame_at(s, lk > 0 ? lk - 1 : 0);
++            how = "not matched, taken as the loop's start";
++        }
++        static int logged;
++        if (logged++ < 16)
++            fprintf(stderr, "[cellAtrac] stream 0x%08X lap %u: the title went on from file offset %u (%s), "
++                            "after the %s; loop frames %d-%d\n", s->handle_ea, s->laps + 1, (u32)found, how,
++                    i == 0 && n == 2 ? "loop's end" : "file's end", lk, ek);
++        s->lap_v = at[i];
++        s->lap_f = (u32)found;
++        s->laps++;
++        return 1;
++    }
++    return 0;
++}
++
 +/* NID: 0x2BFFF084 */
 +s32 cellAtracGetStreamDataInfo(u32 pHandle, u32 ppucWritePointer, u32 puiWritableByte, u32 puiReadPosition)
 +{
 +    AtracSlot* s = slot_of(pHandle);
 +    if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
 +    const u32 n = writable_bytes(s);
-+    if (ppucWritePointer) vm_write32(ppucWritePointer, s->ring_ea + (s->image ? s->wpos : 0));
++    if (ppucWritePointer) vm_write32(ppucWritePointer, s->ring_ea + (s->streamed ? s->wpos : 0));
 +    if (puiWritableByte) vm_write32(puiWritableByte, n);
-+    if (puiReadPosition) vm_write32(puiReadPosition, s->image ? s->recv : s->file_bytes);
-+    return s->image ? CELL_OK : (s32)CELL_ATRAC_ERROR_ALLDATA_IS_ONMEMORY;
++    if (puiReadPosition) {
++        u32 rp = s->file_bytes;
++        if (s->streamed && !s->ring) rp = s->recv;
++        else if (s->ring) rp = !s->laps && s->vrecv < s->file_bytes ? (u32)s->vrecv
++                                                                   : frame_at(s, s->t.loop_start / AT3P_SAMPLES);
++        vm_write32(puiReadPosition, rp);
++    }
++    return s->streamed ? CELL_OK : (s32)CELL_ATRAC_ERROR_ALLDATA_IS_ONMEMORY;
 +}
 +
 +/* NID: 0x46CFC013 */
@@ -194,7 +421,7 @@ index 61386584..41ed747b 100644
 +{
 +    AtracSlot* s = slot_of(pHandle);
 +    if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
-+    if (!s->image) return (s32)CELL_ATRAC_ERROR_ALLDATA_IS_ONMEMORY;
++    if (!s->streamed) return (s32)CELL_ATRAC_ERROR_ALLDATA_IS_ONMEMORY;
 +    if (uiAddByte > writable_bytes(s)) {
 +        static int logged;
 +        if (logged++ < 8)
@@ -202,11 +429,13 @@ index 61386584..41ed747b 100644
 +                    writable_bytes(s));
 +        return (s32)CELL_ATRAC_ERROR_ADD_DATA_IS_TOO_BIG;
 +    }
-+    if (uiAddByte) memcpy(s->image + s->recv, vm_base + s->ring_ea + s->wpos, uiAddByte);
++    if (uiAddByte && s->image) memcpy(s->image + s->recv, vm_base + s->ring_ea + s->wpos, uiAddByte);
 +    s->recv += uiAddByte;
++    s->vrecv += uiAddByte;
 +    s->wpos += uiAddByte;
 +    if (s->wpos >= s->ring_bytes) s->wpos = 0;
 +    s->adds++;
++    if (s->ring) fp_take(s);
 +    return CELL_OK;
 +}
 +
@@ -255,19 +484,38 @@ index 61386584..41ed747b 100644
  /* One call returns at most one frame's worth of samples per channel,
   * interleaved big-endian floats. */
  s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishflag,
-@@ -220,6 +376,11 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
+@@ -215,14 +570,29 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
+             if (puiFinishflag) vm_write32(puiFinishflag, 1);
+             return (s32)CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED;
+         }
++        if (s->ring && !ring_next_lap(s)) {   /* hw56: the next lap's data has not come yet */
++            s->nodata++;
++            if (piRemainFrame) vm_write32(piRemainFrame, 0);
++            return (s32)CELL_ATRAC_ERROR_NODATA_IN_BUFFER;
++        }
+         s->pos = s->t.loop_start;
+         if (s->loop_num > 0) s->loop_num--;
      }
      const s32 limit = looping(s) ? s->t.loop_end : s->t.end;
      const s32 k = s->pos / AT3P_SAMPLES, at = s->pos - k * AT3P_SAMPLES;
-+    if (s->image && frame_at(s, k) + s->t.block_align > s->recv) {   /* streamed, and not here yet */
++    if ((s->image && frame_at(s, k) + s->t.block_align > s->recv) ||   /* streamed, and not here yet */
++        (s->ring && !frame_bytes(s, k))) {
 +        s->nodata++;
 +        if (piRemainFrame) vm_write32(piRemainFrame, 0);
 +        return (s32)CELL_ATRAC_ERROR_NODATA_IN_BUFFER;
 +    }
      s32 n = AT3P_SAMPLES - at;
      if (n > limit - s->pos) n = limit - s->pos;
-     decode_frame(s, k);
-@@ -233,14 +394,15 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
+-    decode_frame(s, k);
++    if (decode_frame(s, k) < 0) {   /* ring mode: gone between the check and here (cannot happen: one thread) */
++        s->nodata++;
++        if (piRemainFrame) vm_write32(piRemainFrame, 0);
++        return (s32)CELL_ATRAC_ERROR_NODATA_IN_BUFFER;
++    }
+     const u32 ch = s->t.channels;
+     for (s32 i = 0; i < n; i++)
+         for (u32 c = 0; c < ch; c++) {
+@@ -233,14 +603,15 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
      s->pos += n;
      if (puiSamples) vm_write32(puiSamples, (u32)n);
      if (puiFinishflag) vm_write32(puiFinishflag, !looping(s) && s->pos >= s->t.end);
