@@ -28,6 +28,9 @@ static const char* const k_f360_env_defaults[][2] = {
     /* cellSpurs.c jc_async_kick (hw60): the walk on a thread of its own, Run returning at once, except for a chain that
      * holds a job SPURS_JC_SYNC_BINS names (default the loader's item copies, 0x563200), walked as SPURS_JC_SYNC says. */
     { "SPURS_JC_ASYNC", "1" },
+    /* rsx_vulkan_backend.c vk_rs_rows (hw61): 1280x720 colour and depth targets drawn at 1280x672, so the scene's
+     * two-colour passes fit eDRAM whole (3 x 672 of its 2,048 tiles) instead of being drawn in bands; =0: 720 rows. */
+    { "F360_RENDER_ROWS", "672" },
     /* cellSpurs.c jc_async_eligible: the job binaries that run beside the walk (with SPURS_JOB_WORKERS), as the PS3's
      * SPUs take a chain's jobs while the PPU goes on; a SYNC in the chain waits for them. hw22: images 5 and 4 (these
      * binaries) were ~42% of the main thread, and the game reads their work through its event flags. Not the loader's

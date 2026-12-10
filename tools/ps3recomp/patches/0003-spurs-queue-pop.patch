@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..55898b9b 100644
+index b09220e2..a4d7c8c0 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4608 @@
+@@ -1,3774 +1,4645 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -7133,8 +7133,11 @@ index b09220e2..55898b9b 100644
 + * last walk ended are exactly what that walk ran (each command word, a JOB's descriptor, a JOBLIST's header and
 + * descriptors, hashed as they stood when it ended) and the END there has been overwritten, it carries on from there.
 + * Anything else (a rebuilt chain, nothing appended, CALL/RET/GUARD/ABORT on the way) walks from the entry as before. */
-+typedef struct { int valid; u32 steps, end_pc; u64 hash; int coalesce; } jc_resume_t;   /* hw60: coalesce */
++typedef struct { int valid; u32 steps, end_pc; u64 hash; int coalesce; unsigned end_kicks; int skipped; } jc_resume_t;   /* hw60: coalesce; hw61: end_kicks, skipped */
 +static jc_resume_t s_jc_resume[MAX_JOBCHAINS];
++/* forever360 (hw61): runs kicked to the walker, counted after the run's commands are written (jc_async_kick) */
++static volatile unsigned s_jc_kicks_seq[MAX_JOBCHAINS];
++static double s_jc_skip_t[MAX_JOBCHAINS];
 +enum { JC_END_EXT = 7 | (15 << 3) };
 +
 +static u64 jc_hash_word(u64 h, u64 v) { h ^= v; return h * 0x100000001B3ull; }
@@ -7218,8 +7221,8 @@ index b09220e2..55898b9b 100644
 +    u32 from = rs ? jc_resume_pc(entry_ea, size_desc, rs, &steps, &h, &same) : 0;
 +    /* forever360 (hw60): a run asked for while the walker walked, whose walk took everything there was (the PS3's
 +     * running chain takes a kick as nothing more to do; a walk from the entry would run every job again) */
-+    if (same && rs->coalesce) { extern unsigned g_jc_coalesced; g_jc_coalesced++; return; }
-+    if (rs) rs->valid = 0;
++    if (same && rs->coalesce) { extern unsigned g_jc_coalesced; g_jc_coalesced++; rs->skipped = 1; return; }
++    if (rs) { rs->valid = 0; rs->skipped = 0; }
 +    if (from) pc = from;
 +    /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
 +     * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
@@ -7284,6 +7287,14 @@ index b09220e2..55898b9b 100644
 +        if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
 +        if (op == 7) {
 +            if (ext == JC_END_EXT) {                          /* END */
++                /* forever360 (hw61): the kicks this END answers for. The count first, then the END read again: a
++                 * kick is counted after its commands are written, so each kick counted here appended nothing past
++                 * this walk if the END is still here; if it is not, the walk goes on into what was appended. */
++                if (rs) {
++                    const unsigned k = __atomic_load_n(&s_jc_kicks_seq[rs - s_jc_resume], __ATOMIC_ACQUIRE);
++                    if ((vm_read64(pc) & 127) != JC_END_EXT) continue;
++                    rs->end_kicks = k;
++                }
 +                /* The first 16 walks, then one in 1000 with its number: a level walks the chain ~60 times a second,
 +                 * and on the console each line was a write to the USB under the log's lock (hw10: 1,320 of the
 +                 * log's 3,778 lines, and the lock busy at most of the flusher's tries). */
@@ -7438,7 +7449,7 @@ index b09220e2..55898b9b 100644
 + * after the run: hw06) is walked before Run returns, on the running thread, as SPURS_JC_SYNC did every run: once the
 + * walker has stopped. The A/B's mode 2 (spu_workload.c) walks every run on the running thread, as hw59 did. */
 +unsigned g_jc_coalesced;
-+static unsigned s_jca_walks, s_jca_kicks, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans, s_jca_wakes;
++static unsigned s_jca_walks, s_jca_kicks, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans, s_jca_wakes, s_jca_rewalks;
 +static unsigned long long s_jca_steps;
 +static double s_jca_walk_t, s_jca_scan_t, s_jca_last;
 +static struct { SRWLOCK lock; CONDITION_VARIABLE wake; volatile long asleep, started; } s_jcw[MAX_JOBCHAINS];
@@ -7519,10 +7530,12 @@ index b09220e2..55898b9b 100644
 +    if (s_jca_last > 0.0)
 +        fprintf(stderr, "[jobprof] the chain's runs these 10 s (hw60): %u kicked to its walker, which walked %u times "
 +                "(%.2f s) and found nothing new %u times; %u walked on the running thread for the loader's jobs, %u for "
-+                "the A/B; %u scans, %.1f commands a scan, %.2f s; the walker woken from sleep %u times\n",
++                "the A/B; %u scans, %.1f commands a scan, %.2f s; the walker woken from sleep %u times; skipped runs "
++                "walked after all for a flag waiter (hw61) %u\n",
 +                s_jca_kicks, s_jca_walks, s_jca_walk_t, g_jc_coalesced, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans,
-+                s_jca_scans ? (double)s_jca_steps / s_jca_scans : 0.0, s_jca_scan_t, s_jca_wakes);
++                s_jca_scans ? (double)s_jca_steps / s_jca_scans : 0.0, s_jca_scan_t, s_jca_wakes, s_jca_rewalks);
 +    s_jca_kicks = s_jca_walks = g_jc_coalesced = s_jca_sync_bins = s_jca_sync_ab = s_jca_scans = s_jca_wakes = 0;
++    s_jca_rewalks = 0;
 +    s_jca_steps = 0;
 +    s_jca_walk_t = s_jca_scan_t = 0.0;
 +    s_jca_last = now;
@@ -7535,26 +7548,49 @@ index b09220e2..55898b9b 100644
 +#endif
 +    ps3_thread_name("spurs jc walker %d", i);
 +    { extern void spu_stack_track_self(void); spu_stack_track_self(); }
-+    int during = 0;   /* the pending run came while this thread walked */
 +    for (;;) {
 +        if (__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST)) {
 +            while (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) != 0) Sleep(1);   /* a walk here */
 +            const long had = _InterlockedExchange(&s_jc_pending[i], 0);
 +            if (had) {
 +                const double t0 = jc_now();
-+                s_jc_resume[i].coalesce = during;
++                /* hw61: a run is taken as one the last walk answered only when no kick has come since that walk
++                 * read its END (jc_execute_body). hw60 took any run found pending when a walk was over: a kick made
++                 * while the walker signalled or wrote its report was dropped, and the main thread waited on that
++                 * run's flag for ever (pc61a, at the first level's start). */
++                const unsigned k = __atomic_load_n(&s_jc_kicks_seq[i], __ATOMIC_ACQUIRE);
++                s_jc_resume[i].coalesce = s_jc_resume[i].valid && k == s_jc_resume[i].end_kicks;
 +                jc_execute(s_jobchains[i].entry_ea, s_jobchains[i].jc_ea, s_jobchains[i].size_desc, &s_jc_resume[i]);
 +                s_jc_resume[i].coalesce = 0;
++                if (s_jc_resume[i].skipped) s_jc_skip_t[i] = t0;
 +                s_jca_walks++;
 +                s_jca_walk_t += jc_now() - t0;
 +            }
 +            __atomic_store_n(&s_jobchains[i].running, 0, __ATOMIC_SEQ_CST);
 +            if (had) jc_signal_done(s_jobchains[i].jc_ea, -1);
-+            during = had != 0;
 +            jc_async_report();
++            { static int s_tail = -1;   /* hw61 test: SPURS_JC_TAIL_MS=<ms> waits after each walk (the race window) */
++              if (s_tail < 0) { const char* e = getenv("SPURS_JC_TAIL_MS"); s_tail = e ? atoi(e) : 0; }
++              if (s_tail > 0 && had) Sleep((unsigned)s_tail); }
 +            continue;
 +        }
-+        during = 0;
++        /* hw61: a skipped run that is still the chain's last, 30 ms on, with a PPU thread blocked in an event flag
++         * wait: walk it after all (from the entry, as a run of an unchanged chain). A chain written again the same
++         * while the walk before read its END looks to the hash like one whose kick that walk took. */
++        if (s_jc_resume[i].skipped && __atomic_load_n(&s_ef_ppu_waiters, __ATOMIC_SEQ_CST) > 0 &&
++            !__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST) && jc_now() - s_jc_skip_t[i] >= 0.03 &&
++            _InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
++            const int again = s_jc_resume[i].skipped && !__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST);
++            if (again) {
++                s_jc_resume[i].coalesce = 0;
++                jc_execute(s_jobchains[i].entry_ea, s_jobchains[i].jc_ea, s_jobchains[i].size_desc, &s_jc_resume[i]);
++                s_jca_rewalks++;
++                s_jca_walks++;
++            }
++            __atomic_store_n(&s_jobchains[i].running, 0, __ATOMIC_SEQ_CST);
++            if (again) jc_signal_done(s_jobchains[i].jc_ea, -1);
++            continue;
++        }
 +        AcquireSRWLockExclusive(&s_jcw[i].lock);
 +        __atomic_store_n(&s_jcw[i].asleep, 1, __ATOMIC_SEQ_CST);
 +        if (!__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST)) {
@@ -7588,6 +7624,7 @@ index b09220e2..55898b9b 100644
 +        __atomic_store_n(&s_jcw[i].started, 1, __ATOMIC_RELEASE);
 +    }
 +    s_jca_kicks++;
++    __atomic_add_fetch(&s_jc_kicks_seq[i], 1u, __ATOMIC_SEQ_CST);   /* hw61: after the run's commands, before pending */
 +    _InterlockedExchange(&s_jc_pending[i], 1);
 +    if (__atomic_load_n(&s_jcw[i].asleep, __ATOMIC_SEQ_CST)) {
 +        AcquireSRWLockExclusive(&s_jcw[i].lock);

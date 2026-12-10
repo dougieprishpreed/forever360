@@ -2,6 +2,80 @@
 
 Newest first.
 
+## 2026-12-10: hw61 staged (the 1280x720 targets drawn at 672 rows; hw60's chain walker race fixed)
+
+The user, before running hw60: go ahead with rendering slightly under 720p so the frame fits the 360's 10 MB eDRAM in
+one piece. hw61 is hw60 plus the changes below (hw60 was staged but not run on the console).
+
+**What fitting eDRAM is worth (a correction to the last report):** the last report said fitting would "roughly halve" the
+two heaviest passes. This project's own measurement says otherwise. hw47's band A/B: a third band adds 0.04-0.4 ms a
+pass, so fitting eDRAM saves under 1 ms a frame; the two-colour passes are limited by their pixels, plus a fixed cost
+per pass (~2.5 ms for a one-draw 1280x720 pass: the targets drawn back and resolved). At 672 rows, each 1280x720 pass
+has 6.7% fewer pixels, on top of the banding saved. hw59's 1280x720 passes are nearly all of the GPU's 33-41 ms a
+present, so expect ~2-4 ms a present less. The GPU was not hw59's limit (the CPU side was, at ~16 frames a second);
+this cut matters once that side nears 30.
+
+**In hw61:**
+
+- **The 1280x720 targets drawn at 672 rows** (rsx_vulkan_backend.c vk_rs_*; F360_RENDER_ROWS=672 in f360_defaults.h,
+  16-719 picks the rows, 0 draws them at 720 as before):
+  - A 1280x720 colour or depth target is made 1280x672. The engine keeps 720 rows: viewports' y and height and
+    scissors are scaled by 672/720.
+  - The guest's writes into a target (color_target_write, the seed upload) are resampled to the nearest row. Readbacks
+    (guest reads, depth reads) map each of the engine's rows to its nearest image row.
+  - Depth snapshots and depth-as-colour are sized to the image's rows.
+  - The present samples the 672-row image with its linear sampler, stretched to 720.
+  - No game fragment program reads the pixel position (WPOS: none in work/shaders), so no shader changed.
+  - eDRAM: three 1280x672 surfaces are 3 x 672 of eDRAM's 2,048 tiles (at 720: 3 x 720 = 2,160), so the two-colour
+    passes are no longer banded.
+  - Look: a 7% vertical stretch, slightly softer thin horizontal lines and text. PC captures (half size) show every
+    screen correct: the loading screens, RoboKing's instructions, the tutorial boxes, the pause menu.
+- **hw60's chain walker race fixed** (cellSpurs.c, patch 0003):
+  - The bug: pc61a (672 rows) hung at the first level's start. The main thread waited on flag 0x11B12500 for good,
+    with no walk after the walker's 10 s report line. pc61r0 (rows off) and pc61s (rows on, SPURS_JC_ASYNC=0) passed.
+  - Cause: hw60's walker took any run it found pending right after a walk (`during`) as one that walk had answered. The
+    chain, by its hash, looked as the walk left it, so the run was skipped. A kick made while the walker signalled or
+    wrote its report was dropped, and so were the jobs that set the main thread's flag. The hw60 console build has the
+    same race.
+  - Fix: kicks are counted (s_jc_kicks_seq) after the run's commands are written. At its END a walk reads the count,
+    then reads the END again; if the END has changed, the walk goes on. A run is skipped only when no kick has come
+    since the last walk's END.
+  - Safety net: a skipped run that is still the chain's last, 30 ms on, with a PPU thread blocked in an event flag
+    wait, is walked after all, from the entry. This covers a chain written again identically while the walk before
+    read its END, which a hash cannot tell apart.
+  - The report line adds "skipped runs walked after all for a flag waiter (hw61) N". SPURS_JC_TAIL_MS=<ms> (a test)
+    waits after each walk.
+  - pc61c (672 rows, walker on): to flip 6,000 through both scene changes, no blocked waits. 749-1,197 of ~5-6,500
+    walks a 10 s skipped, the safety net 0.
+  - pc61t (SPURS_JC_TAIL_MS=3, the window made wide): 0-2 skipped a 10 s, no hang, the safety net 0.
+- **Why the scene's passes break up** (rsx_vulkan_backend.c, every 600 flips): "passes begun again on the same targets
+  within a frame (hw61) N, by the line that ended the one before: L<line> n ...; other N. On the same first colour with
+  other targets N: L<line> n ...; other N".
+  - Why: hw59's pass trace has five two-colour 1280x720 passes a frame on one image (19B70000). Two of them hold one
+    draw each, at ~2.8 ms of GPU apiece. Each pass's first texture is a new allocation, 64 KB below the last
+    (177C0000, 177B0000, ... across frames), so something is made per pass.
+  - On the PC (pc61d, in play from flip ~3,600, per 600 flips):
+    - ~300 restarts on the same targets after the batch's forced submit (vk_eng_flush_async: a full vertex ring), about
+      one a rendered frame;
+    - 2-63 after texture creates, 1-14 after uploads into the batch (vk_eb_upload);
+    - ~300 passes on the same first colour with other targets, closed where the targets changed: the scene's one-colour
+      full-screen pass on the main image, then the two-colour passes again (hw59's passes 9 and 10).
+  - The console's line says what ends its passes. Merging them is the next GPU job: each pass loads and resolves both
+    1280x720 colours and the depth.
+- **A batch near its end submitted where a pass ends** (rsx_vulkan_backend.c vk_eb_early; F360_EB_EARLY=<percent>,
+  default 50, 0 off):
+  - Past half its draws, sets or any ring, the batch is submitted at the next draw that begins another pass. The
+    forced submit (1,024 draws, a full ring) then rarely lands inside a pass.
+  - hw59's console made ~1.1-1.4 submissions a frame at up to 1,024 draws each (busy views: 932-1,222 draws a flip);
+    each one inside a two-colour pass costs the pass after it a load and resolve of the targets.
+  - The 600-flip line adds "Batches submitted early where a pass ended: N".
+
+  - pc61e (in play, per 600 flips): restarts after the forced submit 0 (pc61d ~300); 300 batches submitted early;
+    every capture correct, play with the katamari included.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 38c83b73e86e238df090e93627bda4edc9d6213a (8,462,336 bytes). Patches 0003
+and 0007 regenerated; all ten reverse-apply, 86/86 files.
+
 ## 2026-12-10: hw60 staged (the job chain walked off the main thread; the kept index runs on the console)
 
 The user, on hw59's console run: the gain was only a few frames a second, but the average is dragged down where a complex
