@@ -1169,7 +1169,7 @@ static int img5_loop_parts(spu_context* ctx, const img5_k* k, const img4_mat* m0
 {
 #define L5P(n) spu_pref_ld(&ctx->gpr[n])
     if (l5_par_env < 0) { const char* e = getenv("F360_L5_PARTS"); l5_par_env = !(e && *e == '0'); }
-    if (!l5_par_env || !vm_base || tag > 31u) return 0;
+    if (!l5_par_env || tag > 31u) return 0;   /* hw63: no vm_base test (the console maps guest memory 1:1, vm_base 0) */
     const uint32_t sp = spu_pref_ld(&ctx->gpr[1]);
     const uint32_t r82 = L5P(82), r83 = L5P(83), r85 = L5P(85), r86 = L5P(86), r87 = L5P(87), r88 = L5P(88);
     const uint32_t r91 = L5P(91), r92 = L5P(92), r94 = L5P(94), r96 = L5P(96), r99 = L5P(99), r101 = L5P(101);

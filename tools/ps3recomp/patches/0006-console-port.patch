@@ -3352,10 +3352,18 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..063adf55 100644
+index f922b745..381bb00c 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
-@@ -26,6 +26,17 @@
+@@ -9,6 +9,7 @@
+ #include "spu_lifted_job.h"   /* spu_run_lifted_job */
+ #include "../ps3_log.h"      /* ps3_log_verbose */
+ #include <stdio.h>
++#include <math.h>
+ #include <time.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -26,6 +27,17 @@
  static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
                                       uint32_t owner_ea);   /* below */
  
@@ -3373,7 +3381,7 @@ index f922b745..063adf55 100644
  #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
  
  /* Set by the MFC DMA engine (spu_dma.h) when the cri task (image 22) issues a
-@@ -1021,9 +1032,98 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+@@ -1021,9 +1033,98 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
      return 0;
  }
  #else
@@ -3382,7 +3390,7 @@ index f922b745..063adf55 100644
 +/* The test host measured 336 and 337 KB deep for the game's two job threads after 200 s (work/run/hw01r): 2 MB is
 + * six times that, against the 1 MB default and the 256 MB the console refused. */
 +#define F360_SPU_JOB_STACK (2u << 20)
- #endif
++#endif
 +#if defined(F360_CONSOLE) && defined(__linux__)
 +/* forever360's big-endian test host: how deep each SPU job thread's stack went, to size the console's (where a
 + * thread's whole stack is committed memory and an overflow hangs the console). glibc maps the 256 MB untouched, so
@@ -3398,7 +3406,7 @@ index f922b745..063adf55 100644
 +        if (*(volatile const uint64_t*)a) return (size_t)(hi - a);
 +    return 0;
 +}
- 
++
 +void spu_async_report_stacks(void)
 +{
 +    const unsigned n = s_spu_stack_count < SPU_STACK_SLOTS ? s_spu_stack_count : SPU_STACK_SLOTS;
@@ -3467,13 +3475,13 @@ index f922b745..063adf55 100644
 +}
 +#else
 +void spu_stack_track_self(void) {}
-+#endif
-+
+ #endif
+ 
 +static void jobprof_line(const char* l) { fprintf(stderr, "%s\n", l); }   /* forever360 (hw56b) */
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
  {
-@@ -1085,20 +1185,44 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1085,20 +1186,44 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      static int s_prof = -1;
      if (s_prof < 0) { const char* e = ps3_env_once("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
      struct timespec t0, t1;
@@ -3524,7 +3532,7 @@ index f922b745..063adf55 100644
              }
          }
      }
-@@ -1467,18 +1591,422 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1592,468 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3571,6 +3579,15 @@ index f922b745..063adf55 100644
 +static unsigned long long s_ab_ms[3], s_ab_t0;
 +static unsigned s_ab_fr[3], s_ab_f0;
 +extern unsigned rsx_draw_engine_frames(void) __attribute__((weak));
++extern unsigned long long rsx_draw_engine_draws(void) __attribute__((weak));
++/* forever360 (hw63): each A/B turn's frames a second and draws a frame, kept so a turn is set against the turns either
++ * side of it (the same stretch of play, about): a level's load moves over tens of seconds, so whole-run totals by mode
++ * mostly say which mode drew the heavy stretches. Each turn of mode k between two turns of the other mode gives
++ * (its fps) - (their mean); the mode's effect is the mean of those, the other mode's sign flipped. */
++enum { AB_TURNS = 512 };
++static struct { unsigned char mode; float fps, dpf; } s_ab_turn[AB_TURNS];
++static unsigned s_ab_nturn;
++static unsigned long long s_ab_d0;
 +extern double g_jw_wait_by_mode[3] __attribute__((weak));
 +static void* sp_thread(void* arg);
 +static void sp_start(void)
@@ -3890,6 +3907,14 @@ index f922b745..063adf55 100644
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
++        const unsigned long long dr = rsx_draw_engine_draws ? rsx_draw_engine_draws() : 0ull;
++        if (s_ab_t0 && fr >= 1800u && now > s_ab_t0 && fr > s_ab_f0 && s_ab_nturn < AB_TURNS) {   /* hw63 */
++            s_ab_turn[s_ab_nturn].mode = (unsigned char)m;
++            s_ab_turn[s_ab_nturn].fps = (float)((fr - s_ab_f0) * 1000.0 / (double)(now - s_ab_t0));
++            s_ab_turn[s_ab_nturn].dpf = (float)((double)(dr - s_ab_d0) / (double)(fr - s_ab_f0));
++            s_ab_nturn++;
++        }
++        s_ab_d0 = dr;
 +        if (s_ab_t0) { s_ab_ms[m] += now - s_ab_t0; s_ab_fr[m] += fr - s_ab_f0; }
 +        s_ab_t0 = now; s_ab_f0 = fr;
 +        char d[480];
@@ -3901,6 +3926,35 @@ index f922b745..063adf55 100644
 +                                  k_ab_name[k], s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
 +        }
 +        out(d);
++        if (s_ab_nturn >= 3u) {   /* hw63: the paired view (play turns only: 300+ draws a frame) */
++            double sum = 0.0, sq = 0.0, dsum = 0.0;
++            unsigned np = 0, other = 0;
++            for (unsigned i = 1; i + 1 < s_ab_nturn; i++) {
++                const unsigned a = s_ab_turn[i - 1].mode, b = s_ab_turn[i].mode, c = s_ab_turn[i + 1].mode;
++                if (a == b || c == b || a != c) continue;
++                if (s_ab_turn[i - 1].dpf < 300.f || s_ab_turn[i].dpf < 300.f || s_ab_turn[i + 1].dpf < 300.f) continue;
++                double x = s_ab_turn[i].fps - 0.5 * (s_ab_turn[i - 1].fps + s_ab_turn[i + 1].fps);
++                double y = s_ab_turn[i].dpf - 0.5 * (s_ab_turn[i - 1].dpf + s_ab_turn[i + 1].dpf);
++                if (b == 0) { x = -x; y = -y; other = a; } else other = b;
++                sum += x; sq += x * x; dsum += y; np++;
++            }
++            if (np >= 2u) {
++                const double mean = sum / np, var = sq / np - mean * mean;
++                const double se = var > 0.0 ? sqrt(var / (np - 1u)) : 0.0;
++                snprintf(d, sizeof d, "[spuprof] the A/B paired (hw63): %s against as built, each turn against the turns "
++                         "either side: %+.2f frames a s (+- %.2f, %u turns), the draws a frame meanwhile %+.0f (the load's "
++                         "own drift, near 0 when the pairing holds)", k_ab_name[other < 3u ? other : 0], mean, se, np,
++                         dsum / np);
++                out(d);
++            }
++            {   /* the last 8 turns, as they ran */
++                size_t q = (size_t)snprintf(d, sizeof d, "[spuprof] the A/B's last turns (mode: frames a s / draws a frame):");
++                for (unsigned i = s_ab_nturn > 8u ? s_ab_nturn - 8u : 0u; i < s_ab_nturn && q < sizeof d; i++)
++                    q += (size_t)snprintf(d + q, sizeof d - q, " %c %.1f/%.0f", s_ab_turn[i].mode ? 'B' : 'A',
++                                          s_ab_turn[i].fps, s_ab_turn[i].dpf);
++                out(d);
++            }
++        }
 +        for (int im = 1; im < SJ_IMAGES; im++) {   /* each job image's time a job by mode, so far */
 +            unsigned nn[3] = { 0, 0, 0 };
 +            unsigned long long tk[3] = { 0, 0, 0 };
@@ -3947,7 +4001,7 @@ index f922b745..063adf55 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2211,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2258,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

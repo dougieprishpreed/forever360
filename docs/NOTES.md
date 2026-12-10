@@ -2,6 +2,59 @@
 
 Newest first.
 
+## 2026-12-10: hw63 staged (image 5 in parts really on; fetch plans keyed without addresses; the A/B paired turn by turn)
+
+The user, with hw62's log: is a 10 s A/B fair when the level's load moves? Some heavy stretches felt faster.
+
+**What hw62 showed (work/hw62/console/f360.log):**
+
+- **Image 5 in parts never ran on the console.** All 91 reports say 0 jobs. img5_loop_parts refused on `!vm_base`: the
+  console maps guest memory 1:1 (vm_base is 0). On PC it is a real pointer, so pc62v/pc62w took the path. Image 5 still
+  cost 0.62-0.66 ms a job, 85% of its samples in the object loop.
+- **The A/B, as the user suspected:** the running totals by mode said as built 19.7 frames a second against the
+  backend's worker on hardware thread 4 at 18.1. They mostly say which mode drew the heavy stretches.
+  - Each turn set against the mean of the turns either side (the same stretch of play, about): worker on hardware thread
+    4 +1.1 a turn (18 turns, +-0.5), as built -0.9 (19 turns, +-0.5). So the worker on hardware thread 4 is ~2 frames a
+    second faster, about 3 standard errors.
+  - The cost: image 5's jobs ran 0.66 ms there against 0.62 (hardware thread 4's job worker loses time to it).
+- **Levels:** 12-26 a 10 s turn, mostly 14-16, as in hw61.
+- **The walk:** 83% busy, ~58 ms a frame at ~960 draws.
+  - Draws 23.6 s a 600 flips: vertex fetch 7.6 (the plan 3.6), the backend's draw 4.7, textures 4.1.
+  - Outside draws 11.5 s: ~100,000 methods a frame at 0.19 us; only 13% of the words written are new values.
+- **The fetch plan regressed:** "draw: fetch plan" took 5.0% of the walk (hw61: 2.0%). hw62's table hashed every draw
+  and found 8,579 of 575,743, because each array's address was in its key and changes nearly every draw.
+- **Texture binds taken again:** 260,937 a 600 flips (2.95 s, including the checks and uploads they led to).
+- **Texture churn under the memory floor:** 1,040 released for memory a 600 flips (43 MB), 955 made again (0.67 s), and
+  texture_create's queue drains 384 ms. That is the console's <40 MB free rule, not something to fix in the walk.
+- **The main thread:** imports 44% (the job chain's hidden waits), game code 30%, the render wait 13%.
+
+**In hw63:**
+
+- **Image 5 in parts, on for the console:** the vm_base test removed (the sequential loop already reads vm_base + ea
+  the same way). PC: "the first job, 128 objects in 8 parts", as before.
+- **Fetch plans keyed by formats, defaults, divider and layout only** (dc_plan_get, dc_plan_addrs):
+  - On a find, the plan's address fields are patched in from the registers: base_offset (0x1738) and each attribute's
+    desc.offset and desc.location (0x1680 + 4a). These are its only fields set from them (rsx_vertex_fetch_plan_head,
+    rsx_dsp_get_vertex_attr).
+  - PC: every draw found its plan (set up 0-5 a 600 flips; before, most of them).
+  - F360_HW62_OFF 4 still gives the draw before's alone.
+- **The A/B, paired:**
+  - Each 10 s turn's frames a second and draws a frame are kept (spu_workload.c s_ab_turn, rsx_draw_engine_draws).
+  - New lines: "[spuprof] the A/B paired (hw63)" gives each turn against the turns either side: the effect, its +-, the
+    turns used (play only, 300+ draws a frame), and the draws a frame's own drift meanwhile (near 0 when the pairing
+    holds).
+  - "[spuprof] the A/B's last turns" lists the last 8 turns as mode fps/draws.
+  - Still as built against the backend's worker on hardware thread 4, now with image 5's parts competing for hardware
+    thread 4's job worker.
+
+**What to look for in hw63's log:**
+
+1. The image 5 parts line: jobs, parts other workers took. Also t1's import share (hw62: 44%) and image 5's ms a job.
+2. The A/B paired line.
+3. "draw: fetch plan" in the walk's profile (hw62: 5.0%) and "set up" in the plans line.
+
+**Staged:** E:\Apps\forever360\f360.xex (work/hw63/f360.xex, SHA-1 e15cb1c601969e2ded2e73c3bc8e07702f7a5e2f). PC checks: pc63a, pc63b (image 5 in parts, plans set up 0-5 a 600 flips, frames correct; both runs ended in the known paused-tutorial route variant).
+
 ## 2026-12-10: hw62 staged (image 5's object loop shared across the job workers; the walk's draws cut; the backend's worker placement A/B)
 
 The user, with hw61's log: improve the code seriously so nothing keeps the game from a locked 30.
