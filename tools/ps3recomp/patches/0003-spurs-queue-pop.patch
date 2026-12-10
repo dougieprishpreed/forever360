@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..a4d7c8c0 100644
+index b09220e2..b0cbb320 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4645 @@
+@@ -1,3774 +1,4698 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6608,6 +6608,16 @@ index b09220e2..a4d7c8c0 100644
 +    u32 a_head, a_tail, a_out;            /* queued at a_tail, taken at a_head; a_out queued or running */
 +} s_jcp = { SRWLOCK_INIT };
 +static volatile long s_jcp_busy;
++/* forever360 (hw62): one job's work in parts that the pool's idle workers share (spurs_parallel_for, below), under
++ * s_jcp.lock. hw61's console: image 5 (one job at a time, ~0.4-0.8 ms each, ~30 a frame) the main thread waited on
++ * (~19 ms a frame) while the other workers slept. */
++static struct {
++    void (*fn)(void*, unsigned);
++    void* arg;
++    u32 count, next, finished;
++    CONDITION_VARIABLE done;
++} s_jps;
++static unsigned long long s_jps_calls, s_jps_parts, s_jps_by_others, s_jps_refused;
 +static int s_jcp_workers = -1;
 +static u32 s_jca_bins[JC_ASYNC_BINS];
 +static int s_jca_nbins = -1;
@@ -6698,8 +6708,19 @@ index b09220e2..a4d7c8c0 100644
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    for (;;) {
 +        /* hw59's A/B sat this worker out in mode 2 on the main thread's core: the same frame rate either way (hw60) */
-+        while (!(s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail))
++        while (!(s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail || (s_jps.fn && s_jps.next < s_jps.count)))
 +            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
++        if (s_jps.fn && s_jps.next < s_jps.count) {   /* forever360 (hw62): a part of a job another runner shares */
++            const u32 k = s_jps.next++;
++            void (*const fn)(void*, unsigned) = s_jps.fn;
++            void* const arg = s_jps.arg;
++            ReleaseSRWLockExclusive(&s_jcp.lock);
++            fn(arg, k);
++            AcquireSRWLockExclusive(&s_jcp.lock);
++            s_jps_by_others++;
++            if (++s_jps.finished == s_jps.count) WakeAllConditionVariable(&s_jps.done);
++            continue;
++        }
 +        if (s_jcp.next < s_jcp.count) {   /* an open list first: its walker waits for all of it */
 +            const u32 k = s_jcp.next++;
 +            const u32 ea = s_jcp.base + k * s_jcp.stride, stride = s_jcp.stride, idx = s_jcp.first_idx + k;
@@ -6720,6 +6741,37 @@ index b09220e2..a4d7c8c0 100644
 +}
 +
 +static int jc_pool_workers(void);
++/* forever360 (hw62): fn(arg, 0 .. count - 1), the parts shared with the pool's idle workers; this thread takes parts
++ * too and returns when all are done. 0 (nothing run) when there is no pool or another job's parts are out: the caller
++ * runs them itself. A part must not run SPU code or wait on the pool. */
++int spurs_parallel_for(void (*fn)(void*, unsigned), void* arg, unsigned count)
++{
++    if (!fn || count < 2u || jc_pool_workers() <= 0) return 0;
++    AcquireSRWLockExclusive(&s_jcp.lock);
++    if (s_jps.fn) { s_jps_refused++; ReleaseSRWLockExclusive(&s_jcp.lock); return 0; }
++    s_jps.fn = fn; s_jps.arg = arg; s_jps.count = count; s_jps.next = 0; s_jps.finished = 0;
++    s_jps_calls++;
++    s_jps_parts += count;
++    WakeAllConditionVariable(&s_jcp.work);
++    while (s_jps.next < s_jps.count) {
++        const u32 k = s_jps.next++;
++        ReleaseSRWLockExclusive(&s_jcp.lock);
++        fn(arg, k);
++        AcquireSRWLockExclusive(&s_jcp.lock);
++        s_jps.finished++;
++    }
++    while (s_jps.finished < s_jps.count) SleepConditionVariableSRW(&s_jps.done, &s_jcp.lock, INFINITE, 0);
++    s_jps.fn = NULL;
++    s_jps.arg = NULL;
++    ReleaseSRWLockExclusive(&s_jcp.lock);
++    return 1;
++}
++/* for the report: calls, parts, parts the other workers took, calls refused (another's out); read and cleared */
++void spurs_parallel_for_counts(unsigned long long out[4])
++{
++    out[0] = s_jps_calls; out[1] = s_jps_parts; out[2] = s_jps_by_others; out[3] = s_jps_refused;
++    s_jps_calls = s_jps_parts = s_jps_by_others = s_jps_refused = 0;
++}
 +/* Whether a JOB command's job (its header's eaBinary) is one SPURS_JOB_ASYNC names, and there are workers to run it. */
 +static int jc_async_eligible(u32 desc_ea)
 +{
@@ -7607,7 +7659,8 @@ index b09220e2..a4d7c8c0 100644
 +{
 +    extern volatile int g_f360_ab_mode;
 +    if (!jc_async_walk_on()) return 0;
-+    if (g_f360_ab_mode == 2) { s_jca_sync_ab++; return 0; }
++    /* hw62: the A/B's mode 2 is the backend's worker's placement now (rehost_main.c); the chain walked as built */
++    if (g_f360_ab_mode == 2 && 0) { s_jca_sync_ab++; return 0; }
 +    {
 +        const double t0 = jc_now();
 +        const int holds = jc_holds_sync_job(s_jobchains[i].entry_ea);

@@ -432,7 +432,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..55965d66 100644
+index f073f327..14981323 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -615,7 +615,7 @@ index f073f327..55965d66 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,6 +2427,17 @@ static int gcm_report_hold(void)
+@@ -2310,9 +2427,70 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -633,7 +633,60 @@ index f073f327..55965d66 100644
  /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
   * on every semaphore method. getenv walks the whole environment and showed in
   * RSX-thread profiles, so each is read once and cached, like the other knobs. */
-@@ -2359,6 +2487,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
++/* forever360 (hw62): F360_FIFO_MAP=<flip word>: three frames of the FIFO laid out from that flip word on, one line a
++ * segment (from where the walk entered it to its jump, call, return or flip): its IO range, words, headers seen by the
++ * loop, BEGIN_END headers and a hash of its words. Says whether the game's per-object commands sit at fixed addresses
++ * with the same words frame after frame (a cache by address), or are written anew into a ring. A PC diagnostic. */
++static int s_fm_target = -2;
++static u32 s_fm_flipwords, s_fm_on, s_fm_seg, s_fm_draws, s_fm_hdrs;
++static void fm_end(char kind, u32 at, u32 tgt)
++{
++    if (!s_fm_on) return;
++    u32 h = 2166136261u, n = 0;
++    if (at >= s_fm_seg && at - s_fm_seg < 0x100000u)
++        for (u32 o = s_fm_seg; o < at; o += 4) {
++            const u32 ea = gcm_io2ea(o);
++            h = (h ^ (ea ? vm_read32(ea) : 0xDEADu)) * 16777619u;
++            n++;
++        }
++    fprintf(stderr, "[fifomap] f%u %08X-%08X w=%u h=%u d=%u x=%08X %c %08X\n", s_fm_flipwords, s_fm_seg, at, n,
++            s_fm_hdrs, s_fm_draws, h, kind, tgt);
++    {   static int dumped;   /* the first 60 segments' words, 8 a line */
++        if (dumped < 60 && n && n <= 1024u) {
++            dumped++;
++            char ln[160]; int k = 0;
++            for (u32 o = s_fm_seg, i = 0; o < at; o += 4, i++) {
++                const u32 ea = gcm_io2ea(o);
++                k += snprintf(ln + k, sizeof ln - k, " %08X", ea ? vm_read32(ea) : 0xDEADu);
++                if ((i & 7u) == 7u || o + 4 >= at) { fprintf(stderr, "[fifowords]%s\n", ln); k = 0; }
++            }
++        } }
++    s_fm_seg = tgt; s_fm_draws = 0; s_fm_hdrs = 0;
++}
++static void fm_flip(u32 at)
++{
++    fm_end('F', at, at + 4u);
++}
++/* the frames counted by flip requests (the game flips through cellGcmSetFlip, not a FIFO word): the map starts at
++ * the walk's place when request <target> is seen and ends at request <target> + 3 */
++static u32 s_fm_lastreq;
++static void fm_poll(u32 getoff, u32 req)
++{
++    if (s_fm_target == -2) { const char* e = getenv("F360_FIFO_MAP"); s_fm_target = e ? atoi(e) : -1;
++                             if (s_fm_target >= 0) fprintf(stderr, "[fifomap] from request %d\n", s_fm_target); }
++    if (s_fm_target < 0 || req == s_fm_lastreq) return;
++    if (req % 500u == 0u) fprintf(stderr, "[fifomap] request %u\n", req);
++    s_fm_lastreq = req;
++    s_fm_flipwords = req;
++    if (req == (u32)s_fm_target) { s_fm_on = 1; s_fm_seg = getoff; s_fm_draws = s_fm_hdrs = 0; }
++    if (s_fm_on) fprintf(stderr, "[fifomap] request %u, the walk at %08X\n", req, getoff);
++    if (req >= (u32)s_fm_target + 3u) { fm_end('Q', getoff, getoff); s_fm_on = 0; }
++}
++
+ static void gcm_rsx_process_fifo_unlocked(void)
+ {
+     { static unsigned _n = 0; static unsigned long long _t0 = 0;
+@@ -2359,6 +2537,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * own command ring, so everything after the jump (including the reference
       * writes its waits spin on) silently never executed. */
      u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
@@ -641,7 +694,15 @@ index f073f327..55965d66 100644
      /* The words behind `put` were stored by another thread (the title, or the
       * recycle below) before it stored `put`. On x86 the hardware keeps loads
       * in order; on arm64 it does not, so without an acquire here the ring
-@@ -2450,7 +2579,55 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2389,6 +2568,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+     }
+ 
+     u32 start_off = s_fifo_getoff;
++    fm_poll(s_fifo_getoff, s_flip_request_count);   /* forever360 (hw62) */
+     /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
+     static int s_drain_every = -1;
+     if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
+@@ -2450,7 +2630,55 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -697,7 +758,7 @@ index f073f327..55965d66 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +2654,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2705,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -714,7 +775,7 @@ index f073f327..55965d66 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,15 +2709,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,15 +2760,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -737,15 +798,16 @@ index f073f327..55965d66 100644
          u32 type = w >> 29;
          /* The walker is reading something other than the park it waited on:
           * it has left it, by the patched word (a JUMP elsewhere, or commands
-@@ -2555,6 +2745,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2555,6 +2796,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * on would mix the next frame's head into the batch (wave: every
               * frame split across 4 presents, layout flashing/zooming). */
              extern s32 cellGcmSetFlipCommand(u32 bufferId);
 +            RSX_WHERE(RW_FLIPWORD);   /* forever360 (hw40) */
++            fm_flip(s_fifo_getoff);   /* forever360 (hw62) */
              s_fifo_getoff += 4;
              gcm_fifo_flip_resets_state(&s_state);
              /* Count the flip WORDS the title actually writes into the FIFO,
-@@ -2597,11 +2788,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2597,11 +2840,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * then crawled ~1 KB a tick while the title wrote over the
               * commands ahead of it. */
              if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
@@ -759,7 +821,27 @@ index f073f327..55965d66 100644
              { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
-@@ -2677,6 +2869,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2655,6 +2899,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                   break;
+               }
+               if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
++              if (s_fm_on) fm_end('J', s_fifo_getoff, tgt);   /* forever360 (hw62) */
+               s_fifo_getoff = tgt;
+               /* get is the RSX's fetch pointer: a title polling it sees the
+                * GPU leave a segment as soon as the JUMP out of it is taken.
+@@ -2667,19 +2912,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+             { u32 tgt = w & 0x1FFFFFFCu;
+               if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
++              if (s_fm_on) fm_end('C', s_fifo_getoff, tgt);   /* forever360 (hw62) */
+               s_fifo_calloff = s_fifo_getoff + 4;
+               s_fifo_getoff  = tgt; }
+             continue;
+         }
+         if (w == 0x00020000u) {                /* RET */
++            if (s_fm_on) fm_end('R', s_fifo_getoff, s_fifo_calloff);   /* forever360 (hw62) */
+             s_fifo_getoff = s_fifo_calloff;
+             s_fifo_calloff = 0;
              continue;
          }
          if (type == 0 || type == 2) {          /* method (incrementing / NI) */
@@ -767,7 +849,14 @@ index f073f327..55965d66 100644
              u32 count  = (w >> 18) & 0x7FF;
              u32 method = w & 0x1FFCu;
              u32 subch  = (w >> 13) & 7;
-@@ -2716,6 +2909,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
++            if (s_fm_on) {   /* forever360 (hw62) */
++                s_fm_hdrs++;
++                if (method == 0x1808u || (type == 0 && method < 0x1808u && method + count * 4u > 0x1808u)) s_fm_draws++;
++            }
+             /* TCONST_FIFO=1: how the title actually streams vertex constants.
+              * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
+              * arrives NON-INCREMENTING then every dword carries the same method
+@@ -2716,6 +2968,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -775,7 +864,7 @@ index f073f327..55965d66 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2791,6 +2985,98 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +3044,98 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -874,7 +963,7 @@ index f073f327..55965d66 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3092,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3151,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -882,7 +971,7 @@ index f073f327..55965d66 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3211,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3270,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -892,7 +981,7 @@ index f073f327..55965d66 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3254,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3313,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -907,7 +996,7 @@ index f073f327..55965d66 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3810,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3869,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -3263,7 +3352,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..a68e5afb 100644
+index f922b745..063adf55 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3797,7 +3886,7 @@ index f922b745..a68e5afb 100644
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "the chain walked on the main thread" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the backend's worker on hardware thread 4" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;

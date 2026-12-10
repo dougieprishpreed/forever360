@@ -2,6 +2,97 @@
 
 Newest first.
 
+## 2026-12-10: hw62 staged (image 5's object loop shared across the job workers; the walk's draws cut; the backend's worker placement A/B)
+
+The user, with hw61's log: improve the code seriously so nothing keeps the game from a locked 30.
+
+**What hw61 showed (work/hw61/console/f360.log):**
+
+- Menus ~31 frames a second; the levels 11-23 a 10 s, mostly 13-16. The A/B's turns (the chain walked on its own
+  thread against on the main thread) were alike: ~14-16 each in the busy stretches. No hangs: the walker race fix held.
+- The GPU: 26.5-27.5 ms a present (hw59: 33-41). The 672 rows and hw60-61's pass fixes took ~7-10 ms off. Not the
+  limit now.
+- **The renderer's walk is one limit.** In the busy stretches, ~85% busy: 35.9 s of 42.1 s a 600 flips, ~60 ms a frame
+  at ~960 draws. Its draws were 23.4 s (40 us a draw), and the rest 12.5 s (21 ms a frame).
+- The walk's sampled profile (the run's end):
+
+  | Part | Share |
+  |---|---|
+  | asleep | 20.7% |
+  | binds queued | 9.6% |
+  | plain runs, one after another | 7.5% |
+  | texture binds | 5.4% |
+  | program inputs | 4.7% |
+  | constant runs | 3.9% |
+  | header decode | 3.5% |
+  | references (index scan) | 3.5% |
+  | word by word | 3.3% |
+  | vertices | 3.0% |
+  | constants | 3.0% |
+  | pipeline | 2.9% |
+  | state | 2.7% |
+  | fetch plan (native streams) | 2.6% |
+
+- The backend's worker shares the walk's core (hardware threads 2 and 3). It was ~38% busy, so the walk lost issue slots
+  and L1 to it.
+- **The main thread is the other limit.** In the walker's turns, ~68 ms a frame: game code ~42% (~28 ms), a hidden
+  import wait ~29% (~19 ms, the job chain's flag), the render wait (sc 92) 18.6%, pacing 7.6%.
+- **Image 5 is most of that wait.** cellSpurs.c says the game sends image 5 as single jobs the main thread waits on.
+  hw61: ~30 jobs a frame at 0.4-0.8 ms each (110-130 objects, ~4 us an object) while the other workers slept.
+  Even with no renderer cost, the main thread stood at ~47 ms (~21 frames a second).
+
+**In hw62:**
+
+- **Image 5's object loop in parts** (f360_native_jobs.c img5_loop_parts, cellSpurs.c spurs_parallel_for):
+  - The job's objects are taken 16 at a time (L5_PART) by its own runner and by the pool's idle workers. The pool
+    worker loop takes a part before an open list's job or a queued job; the runner takes parts too and waits for the
+    rest.
+  - Each object is the same arithmetic as before on its own box and matrix. They are read from guest memory where the
+    loop would have copied them into its double buffer; object 0's comes from the half the setup filled. Each object
+    writes only its own record.
+  - The local-store writes that outlast the loop are made once at the end, as the loop leaves them: the halves (the
+    last two objects' box and matrix), r101's slot, r88's box, and the MFC's registers as the last GET set them.
+  - It is taken only when every GET would take the lean path, the records are 16-byte aligned, and the records lie
+    clear of the lists, halves, point and slots. Otherwise the loop runs as before. One job's parts are out at a time;
+    a second job meanwhile runs alone.
+  - F360_L5_PARTS=0 turns it off.
+  - PC verify mode (F360_NATIVE_JOBS=2, pc62v) checked 16,384+ loops against the lifted code: 0 differ.
+  - New report line: "[spuprof] image 5's object loop in parts (hw62)". It gives jobs, objects, parts shared, parts
+    other workers took, and calls refused.
+- **Texture binds taken again across frames** (rsx_draw_engine.c sink_bind_textures, s_ua):
+  - The unit's plain-path decode is kept in a 512 x 2 table by its registers, for as long as no colour or depth target
+    has moved (s_surf_gen).
+  - A frame's first bind of a texture now runs only eng_texture_slot with the kept decode: the cache lookup and its
+    once-a-frame check. Before, it ran the whole way: unit and sampler decodes, colour and depth target scans, the
+    lookup.
+  - PC: ~20,000-27,000 binds a 600 flips taken this way.
+  - F360_HW62_OFF 1 turns it off.
+- **Kept index tables read where they are kept** (dc_fused_index_cached, dc_o2u): no per-draw copy of the occurrence
+  table (~450 bytes a draw). F360_HW62_OFF 2 turns it off.
+- **Sixteen fetch plans kept** (dc_plan_get): the plan set up for a layout and its registers is copied back when they
+  return. Before, only the draw before's was kept: 21% of the level's draws. F360_HW62_OFF 4 turns it off.
+- **The draw census off** (F360_CENSUS=16 turns it back on). It hashed every draw's vertex and index bytes (~1.7 MB)
+  on the walk each 16th frame, a question answered in hw47.
+- **The A/B's mode 2: the backend's worker on hardware thread 4** (rehost_main.c be_idle_poll, rsx_be_thread.c
+  g_rsx_be_idle_hook):
+  - In 10 s turns with "as built" (hardware thread 3, beside the walk), so the walk's core is the walk's alone in
+    mode 2.
+  - The worker moves itself only when it would sleep, never mid-batch. The first six moves are logged ("[rehost] the
+    backend's worker to hardware thread ...").
+  - The chain is walked as built in both turns (hw60's mode 2, the chain on the main thread, is retired).
+  - The trade-off: hardware thread 4's job worker gets less time there.
+  - F360_JC_AB=0 turns the A/B off; F360_BE_HW=<n> places the worker outside mode 2.
+- **New walk profile regions** split "binds queued": "draw call: before its vertex block (layout test, prefetches)",
+  "draw: the census", "draw: texture binds from an earlier frame".
+
+**What to look for in hw62's log:**
+
+1. The A/B line ("as built" against "the backend's worker on hardware thread 4"): frames a second in each turn.
+2. The image 5 parts line, and the main thread's import wait.
+3. The walk's busy share and its profile.
+
+**Staged:** E:\Apps\forever360\f360.xex (work/hw62/f360.xex, SHA-1 8722a78c66b8623f75dccc6a91002a11b74edbf1, 8,478,720 bytes). PC checks: pc62n (the texture table, the plans), pc62v (verify mode, image 5 in parts: 0 differ), pc62w (normal play, frames correct).
+
 ## 2026-12-10: hw61 staged (the 1280x720 targets drawn at 672 rows; hw60's chain walker race fixed)
 
 The user, before running hw60: go ahead with rendering slightly under 720p so the frame fits the 360's 10 MB eDRAM in

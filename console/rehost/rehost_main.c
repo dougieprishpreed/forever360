@@ -187,6 +187,21 @@ static unsigned stack_used_kb(void)
 
 /* forever360 (hw34): the draw engine's backend thread, placed as it starts (rsx_be_thread.c) */
 static void place_backend_thread(void) { f360_thread_place(F360_HW_BACKEND); }
+#if defined(F360_XSDK)
+/* hw62: the A/B's mode 2 puts the backend's worker on hardware thread 4 (core 2), leaving the walk's core (2 and 3)
+ * to the walk alone: hw61's walk was ~85% busy and the worker ~40% of it beside it on that core, sharing its issue
+ * slots and L1. Moved when the worker would sleep (rsx_be_thread.c g_rsx_be_idle_hook), so never mid-batch. */
+static void be_idle_poll(void)
+{
+    extern volatile int g_f360_ab_mode;
+    extern unsigned f360_be_hw_default(void);
+    extern int f360_thread_move_quiet(unsigned hw);
+    static unsigned cur = 99u;
+    const unsigned want = g_f360_ab_mode == 2 ? 4u : f360_be_hw_default();
+    if (want == cur) return;
+    if (f360_thread_move_quiet(want)) cur = want;
+}
+#endif
 
 static void* frame_clock(void* arg)
 {
@@ -194,6 +209,9 @@ static void* frame_clock(void* arg)
     f360_thread_place(F360_HW_RENDER);
     { extern void (*g_rsx_be_thread_start_hook)(void);
       g_rsx_be_thread_start_hook = place_backend_thread; }
+#if defined(F360_XSDK)
+    { extern void (*g_rsx_be_idle_hook)(void); g_rsx_be_idle_hook = be_idle_poll; }   /* hw62 */
+#endif
 #if defined(F360_XSDK)
     { extern void* (*g_rsx_be_alloc)(size_t);   /* forever360 (hw36): the backend queue in 64 KB pages */
       extern void* f360_big_alloc(size_t);

@@ -577,6 +577,22 @@ unsigned f360_thread_place_hw(unsigned role)
     return hw;
 }
 
+/* hw62: the backend's worker's hardware thread outside the A/B's mode 2 (F360_BE_HW, else 3), and a move made from the
+ * worker itself without the placement's log line (rehost_main.c be_idle_poll) */
+unsigned f360_be_hw_default(void)
+{
+    const char* e = getenv("F360_BE_HW");
+    return (e && *e >= '0' && *e <= '5') ? (unsigned)(*e - '0') : 3u;
+}
+int f360_thread_move_quiet(unsigned hw)
+{
+    static volatile uint32_t moves;
+    const NTSTATUS st = xsdk_thread_move(hw);
+    if (__atomic_fetch_add(&moves, 1, __ATOMIC_RELAXED) < 6u)
+        xsdk_log_write("[rehost] the backend's worker to hardware thread %u (the A/B's turn): status 0x%08X", hw, (unsigned)st);
+    return NT_SUCCESS(st);
+}
+
 /* ---- large buffers in 64 KB pages (hw36) -------------------------------------------------------------------------- */
 /* Cached physical memory in 64 KB pages, 128-byte aligned (64 KB), for the renderer's big rings: hw35's [bench] timed a
  * dependent miss over 8 MB at 316 ns in the heap's 4 KB pages and 200 ns in these, a 4 MB copy 1,058 against 1,617

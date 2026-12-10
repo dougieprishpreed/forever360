@@ -40,6 +40,7 @@ static unsigned s_nf_logged;
 static unsigned long long s_nf_unaligned;   /* constructors on a p not 16-byte aligned */
 static unsigned long long s_m4_tris, s_m4_hits;
 static unsigned long long s_l5_objects, s_l5_slow, s_l5_lifted;   /* hw59: image 5's object loop */
+static unsigned long long s_l5_par_jobs, s_l5_par_objects, s_l5_par_alone, s_l5_par_redo;   /* hw62: in parts */
 static unsigned char s_nf_off[NF_N];   /* F360_NATIVE_OFF: these stay lifted */
 
 /* F360_NATIVE_OFF=<hex address>[,...]: those functions run lifted whatever F360_NATIVE_JOBS says (by the address in
@@ -127,6 +128,17 @@ void f360_native_report(void (*out)(const char*))
     }
     s_l5_objects = s_l5_slow = s_l5_lifted = 0;
     out(b);
+    {   /* hw62: image 5's loop in parts (spurs_parallel_for) */
+        extern void spurs_parallel_for_counts(unsigned long long out[4]);
+        unsigned long long c[4];
+        spurs_parallel_for_counts(c);
+        snprintf(b, sizeof b, "[spuprof] image 5's object loop in parts (hw62): %llu jobs, %llu objects; %llu parts "
+                 "shared out in %llu calls, %llu of them taken by other workers, %llu calls refused (another's parts "
+                 "out); %llu jobs run alone (none shared), %llu run again by their own runner", s_l5_par_jobs,
+                 s_l5_par_objects, c[1], c[0], c[2], c[3], s_l5_par_alone, s_l5_par_redo);
+        out(b);
+        s_l5_par_jobs = s_l5_par_objects = s_l5_par_alone = s_l5_par_redo = 0;
+    }
 }
 
 #define NF_RET(ctx) SPU_RET_V((ctx), spu_pref_ld(&(ctx)->gpr[0]))
@@ -1064,6 +1076,164 @@ static inline int l5_get(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t s
     (void)spu_rdch_u32(ctx, MFC_RdTagStat);
     return 1;
 }
+/* hw62: the loop's objects in parts of L5_PART, shared with the pool's idle workers (cellSpurs.c spurs_parallel_for):
+ * the game sends image 5 one job at a time and the main thread waits for each (hw61: ~30 a frame at ~0.4-0.8 ms, the
+ * other workers asleep). Each object is the same arithmetic on its own inputs (its box and matrix, read from guest
+ * memory where the loop would have copied them into a half of its double buffers; object 0's from the half the setup
+ * filled) and writes only its own record (the distance word, bytes 4 and 5). The local-store writes that outlast the
+ * loop are made once at the end, as the loop leaves them: the halves (the last two objects' box and matrix), r101's
+ * slot (the last d), r88's box (the last min and max), and the MFC's registers as the last GET set them. Taken only
+ * when every object's GET would take the lean path (16-byte aligned, its pages committed) and the records (16-byte
+ * aligned) lie clear of the lists, the halves, the point at r99, r101's slot and r88's box, and the point of those. */
+enum { L5_PART = 16 };
+typedef struct {
+    spu_context* ctx;
+    img5_planes_t pa, pb;
+    u128 masks[7];
+    img5_k k;
+    img4_mat m0;
+    u128 half, c1, pt;
+    uint32_t r83, r82, r86, r91, r92, r94, r96, b0, n;
+    volatile int failed;
+    u128 last_d, last_min, last_max;
+} l5_par;
+static SPU_THREAD_LOCAL spu_context* t_l5_scr;   /* each thread's own: a box and matrix read as the local store is */
+static spu_context* l5_scratch(void)
+{
+    if (t_l5_scr) return t_l5_scr;
+    spu_context* c = (spu_context*)calloc(1, sizeof(spu_context));
+    uint8_t* raw = (uint8_t*)calloc(1, 256u);
+    if (!c || !raw) { free(c); free(raw); return NULL; }
+    c->ls = (uint8_t*)(((uintptr_t)raw + 127u) & ~(uintptr_t)127u);
+    t_l5_scr = c;
+    return c;
+}
+static void l5_object(l5_par* p, spu_context* scr, uint32_t j)
+{
+    spu_context* const ctx = p->ctx;
+    img4_mat m = p->m0;
+    u128 blo, bhi;
+    if (j == 0) {
+        const uint32_t mat = p->r94 + (p->b0 << 6), box = p->r96 + (p->b0 << 5);
+        for (uint32_t r = 0; r < 4u; r++) m.r[r] = spu_ls_read128(ctx, mat + 16u * r);
+        blo = spu_ls_read128(ctx, box);
+        bhi = spu_ls_read128(ctx, box + 16u);
+    } else {
+        const uint32_t ea1 = l5_word(ctx, p->r86 + 4u * j + p->r92), ea2 = l5_word(ctx, p->r86 + 4u * j + p->r91);
+        memcpy(scr->ls, vm_base + ea2, 64u);
+        memcpy(scr->ls + 64u, vm_base + ea1, 32u);
+        for (uint32_t r = 0; r < 4u; r++) m.r[r] = spu_ls_read128(scr, 16u * r);
+        blo = spu_ls_read128(scr, 64u);
+        bhi = spu_ls_read128(scr, 80u);
+    }
+    const u128 d = spu_fs(p->pt, m.r[3]);
+    const u128 x2 = spu_fm(d, d), y = spu_rotqbyi(d, 4), z = spu_rotqbyi(d, 8);
+    const u128 s2 = spu_fma(z, z, spu_fma(y, y, x2));
+    const u128 e = spu_fi(s2, spu_frsqest(s2));
+    const u128 t = spu_fm(e, s2);
+    const u128 dist = spu_fma(spu_fnms(e, t, p->c1), spu_fm(t, p->half), t);
+    const uint32_t r82 = p->r82 + 16u * j, a = r82 + p->r83;
+    const u128 qa = nf_u32q(a);
+    spu_ls_write128(ctx, a, spu_shufb(dist, spu_ls_read128(ctx, a), spu_cwx(nf_u32q(r82), nf_u32q(p->r83))));
+    const u128 hi = img5_w1(&p->k, bhi), lo = img5_w1(&p->k, blo);
+    u128 vmin, vmax;
+    img5_corners_calc(&m, p->masks, hi, lo, p->k.one, &vmin, &vmax);
+    const u128 xhi = img5_w1(&p->k, vmax), xlo = img5_w1(&p->k, vmin);
+    const u128 res1 = img5_planes_test(&p->pa, xhi, xlo);
+    spu_ls_write128(ctx, a + 4u, spu_shufb(res1, spu_ls_read128(ctx, a + 4u), spu_cbd(qa, 4)));
+    const u128 res2 = img5_planes_test(&p->pb, xhi, xlo);
+    spu_ls_write128(ctx, a + 5u, spu_shufb(res2, spu_ls_read128(ctx, a + 5u), spu_cbd(qa, 5)));
+    if (j == p->n - 1u) { p->last_d = d; p->last_min = vmin; p->last_max = vmax; }
+}
+static void l5_part(void* arg, unsigned c)
+{
+    l5_par* const p = (l5_par*)arg;
+    spu_context* const scr = l5_scratch();
+    if (!scr) { p->failed = 1; return; }
+    const uint32_t j0 = (uint32_t)c * L5_PART, j1 = j0 + L5_PART < p->n ? j0 + L5_PART : p->n;
+    for (uint32_t j = j0; j < j1; j++) {
+        if (j + 1u < j1) {   /* the next object's lines on the way */
+            __builtin_prefetch(vm_base + l5_word(p->ctx, p->r86 + 4u * (j + 1u) + p->r92));
+            const uint8_t* const pm = vm_base + l5_word(p->ctx, p->r86 + 4u * (j + 1u) + p->r91);
+            __builtin_prefetch(pm);
+            __builtin_prefetch(pm + 63u);
+        }
+        l5_object(p, scr, j);
+    }
+}
+static int l5_par_env = -1;   /* F360_L5_PARTS=0: one object after another, as hw59-61 */
+static int s_l5_par_said;
+/* The objects in parts, when the shapes allow (above); 0 when not taken (nothing written) */
+static int img5_loop_parts(spu_context* ctx, const img5_k* k, const img4_mat* m0, const img5_planes_t* pa,
+                           const img5_planes_t* pb, const u128* masks, u128 half, u128 c1, uint32_t tag)
+{
+#define L5P(n) spu_pref_ld(&ctx->gpr[n])
+    if (l5_par_env < 0) { const char* e = getenv("F360_L5_PARTS"); l5_par_env = !(e && *e == '0'); }
+    if (!l5_par_env || !vm_base || tag > 31u) return 0;
+    const uint32_t sp = spu_pref_ld(&ctx->gpr[1]);
+    const uint32_t r82 = L5P(82), r83 = L5P(83), r85 = L5P(85), r86 = L5P(86), r87 = L5P(87), r88 = L5P(88);
+    const uint32_t r91 = L5P(91), r92 = L5P(92), r94 = L5P(94), r96 = L5P(96), r99 = L5P(99), r101 = L5P(101);
+    const uint32_t b0 = L5P(9) & 1u, n = r87 - r85;
+    if (n < 2u * L5_PART) return 0;
+    const uint32_t rec = r83 + r82, recn = 16u * n;
+    if ((rec & 15u) || rec + recn > SPU_LS_SIZE) return 0;
+    if (l5_overlap(rec, recn, r92 + r86, 4u * n) || l5_overlap(rec, recn, r91 + r86, 4u * n) ||
+        l5_overlap(rec, recn, r96, 64u) || l5_overlap(rec, recn, r94, 128u) || l5_overlap(rec, recn, r99, 16u) ||
+        l5_overlap(rec, recn, r101, 16u) || l5_overlap(rec, recn, r88, 32u) || l5_overlap(r99, 16u, r101, 16u) ||
+        l5_overlap(r99, 16u, r88, 32u) || l5_overlap(r99, 16u, r96, 64u) || l5_overlap(r99, 16u, r94, 128u) ||
+        l5_overlap(r92 + r86, 4u * n, r96, 64u) || l5_overlap(r92 + r86, 4u * n, r94, 128u) ||
+        l5_overlap(r91 + r86, 4u * n, r96, 64u) || l5_overlap(r91 + r86, 4u * n, r94, 128u) ||
+        l5_overlap(r92 + r86, 4u * n, r101, 16u) || l5_overlap(r91 + r86, 4u * n, r101, 16u) ||
+        l5_overlap(r92 + r86, 4u * n, r88, 32u) || l5_overlap(r91 + r86, 4u * n, r88, 32u) ||
+        r92 + r86 + 4u * n > SPU_LS_SIZE || r91 + r86 + 4u * n > SPU_LS_SIZE)
+        return 0;
+    (void)sp;
+    for (uint32_t j = 1; j < n; j++) {   /* every GET the lean one */
+        const uint32_t ea1 = l5_word(ctx, r86 + 4u * j + r92), ea2 = l5_word(ctx, r86 + 4u * j + r91);
+        if ((ea1 & 15u) || (ea2 & 15u) || !l5_pages_ok(ea1, 32u) || !l5_pages_ok(ea2, 64u)) return 0;
+    }
+    l5_par p;
+    memset(&p, 0, sizeof p);
+    p.ctx = ctx; p.pa = *pa; p.pb = *pb;
+    memcpy(p.masks, masks, sizeof p.masks);
+    p.k = *k; p.m0 = *m0; p.half = half; p.c1 = c1; p.pt = spu_ls_read128(ctx, r99);
+    p.r83 = r83; p.r82 = r82; p.r86 = r86; p.r91 = r91; p.r92 = r92; p.r94 = r94; p.r96 = r96; p.b0 = b0; p.n = n;
+    const unsigned parts = (n + L5_PART - 1u) / L5_PART;
+    extern int spurs_parallel_for(void (*fn)(void*, unsigned), void* arg, unsigned count);
+    if (!spurs_parallel_for(l5_part, &p, parts)) {
+        s_l5_par_alone++;
+        for (unsigned c = 0; c < parts; c++) l5_part(&p, c);
+    }
+    if (p.failed) {   /* a worker had no scratch: every part again here (each object's writes are its own, the same) */
+        s_l5_par_redo++;
+        p.failed = 0;
+        for (unsigned c = 0; c < parts; c++) l5_part(&p, c);
+        if (p.failed) return -1;
+    }
+    /* what the loop leaves: the last two objects' GETs in their halves, the MFC's registers as the last GET set them */
+    const uint32_t h1 = b0 ^ ((n - 1u) & 1u), h2 = h1 ^ 1u;
+    const uint32_t e1a = l5_word(ctx, r86 + 4u * (n - 1u) + r92), e1b = l5_word(ctx, r86 + 4u * (n - 1u) + r91);
+    if (n >= 3u) {
+        const uint32_t e2a = l5_word(ctx, r86 + 4u * (n - 2u) + r92), e2b = l5_word(ctx, r86 + 4u * (n - 2u) + r91);
+        memcpy(&ctx->ls[r96 + (h2 << 5)], vm_base + e2a, 32u);
+        memcpy(&ctx->ls[r94 + (h2 << 6)], vm_base + e2b, 64u);
+    }
+    memcpy(&ctx->ls[r96 + (h1 << 5)], vm_base + e1a, 32u);
+    memcpy(&ctx->ls[r94 + (h1 << 6)], vm_base + e1b, 64u);
+    ctx->mfc_lsa = r94 + (h1 << 6); ctx->mfc_eah = 0; ctx->mfc_eal = e1b; ctx->mfc_size = 64u; ctx->mfc_tag = tag & 0x1Fu;
+    spu_ls_write128(ctx, r101, p.last_d);
+    spu_ls_write128(ctx, r88 + 16u, p.last_max);
+    spu_ls_write128(ctx, r88, p.last_min);
+    if (!s_l5_par_jobs && !s_l5_par_said) {   /* once a run: the first job taken this way */
+        s_l5_par_said = 1;
+        fprintf(stderr, "[native] image 5's object loop in parts (hw62): the first job, %u objects in %u parts\n", n, parts);
+    }
+    s_l5_par_jobs++;
+    s_l5_par_objects += n;
+    s_l5_objects += n;
+    return 1;
+#undef L5P
+}
 static void img5_loop_native(spu_context* ctx)
 {
 #define L5P(n) spu_pref_ld(&ctx->gpr[n])
@@ -1097,6 +1267,11 @@ static void img5_loop_native(spu_context* ctx)
     for (uint32_t j = 0; j < 7u; j++) masks[j] = spu_ls_read128(ctx, 0x1A30u + 16u * j);
     const u128 half = spu_ilhu(0x3F00), c1 = ctx->gpr[93];
     const uint32_t n0 = r85;
+    {   /* hw62: in parts across the pool's idle workers, when the shapes allow */
+        /* -1 (no scratch anywhere): the loop below makes every write again, the same ones */
+        const int pr = img5_loop_parts(ctx, &k, &m, &pa, &pb, masks, half, c1, tag);
+        if (pr > 0) { SPU_DIRECT(ctx, 0x16B0, J5(000016B0)); }
+    }
     for (;;) {
         /* 0x14D8 */
         r85++;
