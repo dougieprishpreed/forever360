@@ -2,6 +2,42 @@
 
 Newest first.
 
+## 2026-12-09: hw57 built, not staged (hw56b is on the USB for its console run)
+
+The user, after hw56b: why wasn't image 4's main loop rewritten natively too? If it's safe and worth it, rewrite the helpers and other safe areas across the whole game's code for the next build, and rewrite fully whatever can be, over several rounds if needed. The DMA work is decided from hw56b's log and goes into the same next build.
+
+**Which code can be native.** The game's PPU code already runs natively: it is re-hosted on the same instruction set, not translated. The lifted code is the SPU side: the 10 SPURS job images and the sound engine (nuSound2). Per job image, hw55's console (work/hw55/console, 1062 s): image 4 ~3.6 s of worker time in every 10 s, image 1 ~3.0, image 5 ~2.4, image 8 ~0.8, image 2 ~0.5, image 7 ~0.26, image 9 ~0.13.
+
+**Native in hw57 (console/native/f360_native_jobs.c), all checked against the lifted code on the PC:**
+
+- **Image 4's main function** (0x40A0, the per-triangle loop): the set-up and the per-hit helpers stay lifted and are called as the code calls them (0x2B18, 0x0E10, 0x3FD8, 0x0920, 0x1DF0, 0x1C68, 0x35F0, 0x2570, 0x3670, 0x1390, 0x18C0, 0x3AF0); everything per triangle is native, with M's rows in registers. Values the lifted callees read go to the frame where the code puts them.
+- **A whole-function verify** (F360_NATIVE_JOBS=2): the native function runs on a copy of the registers and local store, then the lifted one on the original state (its results stay); every quadword of local store but the 16 KB below the entry stack pointer, the link, the stack pointer, r80-r127 and the return pc are compared.
+- **Image 4's hit path:** the PC's routes give image 4 no hits (262,808 triangles in the tutorial, 0 hits), so the per-hit code went unchecked. F360_NATIVE_HITTEST=1 (PC, with verify) rewrites the first triangles after 0x2B18 reads the job's buffers: up to 20 pairs of large triangles across the job's segment at mixed depths, both windings, so hits fill and wrap the 16-record ring and the nearest-hit skip and the 16-record cap run. 0x2B18 is a wrapper for this (off: the lifted call).
+- **Image 5's box loops:** 0x0A40 (a box against 6 planes: 2 inside, 1 crossing, 0 outside) and 0x0B68 (a box's 8 corners through a matrix, divided by w; the min and max). hw55: 0x0C80 18.7%, 0x0AC0 10.2%, 0x0B50 4.7%, 0x0A50 3.0%, 0x0B70 2.8%, 0x0A40 2.5% of image 5's samples. Its outer loop (0x13A8/0x14D8, 22%) and 0x3E150 (23%) are DMA.
+- **Image 1's skinning loop** (0x07B0-0x0A48 of 0x06B0): per vertex a position and a normal through each matrix of positive weight, summed by weight, written back in place. hw55: blocks 0x07D0, 0x09B0, 0x08D0 had 29% of image 1's samples. The function 0x06B0 has the loop inline: tools/native_jobs.py now also sends a function's inline copy of a native block to it (REDIRECT: an SPU_DIRECT at the label).
+- **F360_NATIVE_OFF=<hex>[,...]** keeps the named functions lifted (by the address in their name: 40A0, 0A40, 0B68, 07B0, 3D38, ...), to find a bad one on the console without a rebuild.
+- The [spuprof] native line adds "image 4 triangles N, hits N" a 10 s.
+
+**PC verify runs (F360_NATIVE_JOBS=2, the tutorial route):**
+
+- pc57v (150 s): image 4's main 6,950 jobs, 0 differences.
+- pc57v2 (150 s): image 4's main 20,141; image 5's 0x0A40 7.2 million, 0x0B68 3.6 million; 0 differences.
+- pc57h (120 s, F360_NATIVE_HITTEST=1, one pair): 15,333 image 4 jobs, 1,405 hits, 0 differences.
+- pc57h2 (150 s, F360_NATIVE_HITTEST=1, 20 pairs): image 4 15,352 jobs with 38,360 hits (20 a job: the ring wraps, the cap
+  applies); image 5 6.0 and 3.0 million calls; image 1's loop 84,340 jobs; 0 differences.
+- pc57n (150 s, F360_NATIVE_JOBS=1): through the tutorial's level, no differences or halts logged; in a 10 s: image 4's main
+  3,212 jobs (179,872 triangles, 0 hits; one hit came up on its own earlier), image 5's 0x0A40 1.06 million and 0x0B68
+  530,000 calls, image 1's loop 18,867 jobs. PC times are not a guide to the console's.
+
+**Not native, and why:**
+
+- Image 1's 0x0A48 block had 53% of its samples: its output put and whatever follows until the job's end; image 1 took 41 us a command the long way in hw55, and hw56's decline counters say why. The DMA work.
+- Image 2's 0x3D00 (78%): two GETs with tag waits and one matrix product. Image 8's 0x1478 (36%) and 0x1704 (29%): DMA issue loops and tag waits. The DMA work.
+- Image 7's 0x06B0 (56% of ~0.26 s a 10 s): straight-line set-up, a later candidate.
+- The sound engine: hw56 cut the reverb's impulse 2.6 s -> 250 ms; its hot code is read from hw56b's profile.
+
+**Console build** (work/build_hw57.log, work/hw57/f360.xex, SHA-1 0fe50074054d78107e96ae79fd7a5c5aebefef97): the native strings and the 27 renamed lifted functions are in the ELF. Not staged: E:\Apps\forever360 keeps hw56b until its log is back; the staged build after it adds the DMA work.
+
 ## 2026-12-09: hw56b staged (replaces hw56 before its console run)
 
 The user, while hw56 was being staged: don't wait for a log to measure one change; take on the jobs held back as too big, starting with image 4's native rewrite, and rewrite natively as many suitable parts of the game as possible.

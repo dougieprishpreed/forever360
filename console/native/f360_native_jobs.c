@@ -21,20 +21,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static int s_native_mode = -1;
 enum { NF_VECMAT, NF_MATMUL, NF_MATCOPY, NF_VECCOPY, NF_POINT, NF_NOP900, NF_NOP798, NF_DOT4, NF_DOTP, NF_DOTP2,
        NF_LENSQ, NF_LEN, NF_SUB, NF_SUB2, NF_SUB3, NF_FEQ, NF_FABS, NF_ROWS, NF_ROWS2, NF_CTOR0,
-       NF_CTOR3, NF_CTOR4, NF_N };
+       NF_CTOR3, NF_CTOR4, NF_MAIN4, NF_PLANES5, NF_CORNERS5, NF_SKIN1, NF_N };
 static const char* const k_nf_name[NF_N] = {
     "vec4 x mat4 (0x3D38)", "mat4 x mat4 (0x3FD8)", "mat4 copy (0x3558)", "vec4 copy (0x3518)",
     "point w = 1 (0x0920)", "empty (0x0900)", "empty (0x0798)", "dot4 (0x1730)", "dot of two (0x1CA8)",
     "dot of two (0x1D28)", "length squared (0x1BB0)", "length (0x1C20)", "subtract (0x3A80)", "subtract (0x1D80)",
     "subtract (0x1DF0)", "floats close (0x0FD0)", "abs (0x0F90)", "rows w = 1 (0x0DA8)",
-    "rows w = 1 (0x0E10)", "vec w = 0 (0x07B8)", "vec x y z, w = 0 (0x0810)", "vec x y z w (0x0978)" };
+    "rows w = 1 (0x0E10)", "vec w = 0 (0x07B8)", "vec x y z, w = 0 (0x0810)", "vec x y z w (0x0978)",
+    "image 4 main (0x40A0)", "image 5 box against 6 planes (0x0A40)", "image 5 box corners (0x0B68)",
+    "image 1 skinning (0x07B0)" };
 static unsigned long long s_nf_calls[NF_N], s_nf_checked[NF_N], s_nf_differ[NF_N];
 static unsigned s_nf_logged;
 static unsigned long long s_nf_unaligned;   /* constructors on a p not 16-byte aligned */
+static unsigned long long s_m4_tris, s_m4_hits;
+static unsigned char s_nf_off[NF_N];   /* F360_NATIVE_OFF: these stay lifted */
+
+/* F360_NATIVE_OFF=<hex address>[,...]: those functions run lifted whatever F360_NATIVE_JOBS says (by the address in
+ * their name, e.g. 40A0,3D38), to find a bad one on the console without a rebuild. */
+static void nf_off_parse(void)
+{
+    const char* e = getenv("F360_NATIVE_OFF");
+    if (!e || !*e) return;
+    for (int f = 0; f < NF_N; f++) {
+        const char* a = strstr(k_nf_name[f], "(0x");
+        if (!a) continue;
+        const unsigned long addr = strtoul(a + 3, NULL, 16);
+        for (const char* q = e; *q; ) {
+            char* end;
+            const unsigned long v = strtoul(q, &end, 16);
+            if (end == q) { q++; continue; }
+            if (v == addr) { s_nf_off[f] = 1; fprintf(stderr, "[native] %s stays lifted (F360_NATIVE_OFF)\n", k_nf_name[f]); }
+            q = end;
+        }
+    }
+}
 
 void f360_native_report(void (*out)(const char*));
 static int native_mode(void)
@@ -44,11 +69,13 @@ static int native_mode(void)
     int m = 1;
     if (e && *e >= '0' && *e <= '2') m = *e - '0';
     { extern void (*g_f360_native_report)(void (*out)(const char*)); g_f360_native_report = f360_native_report; }
-    fprintf(stderr, "[native] job code: %s (F360_NATIVE_JOBS=%d): image 4's vector helpers\n",
+    fprintf(stderr, "[native] job code: %s (F360_NATIVE_JOBS=%d): image 4's helpers and main function, image 5's box loops, image 1's skinning\n",
             m == 0 ? "the lifted functions" : m == 2 ? "verified against the lifted functions" : "native", m);
+    nf_off_parse();
     s_native_mode = m;
     return m;
 }
+static inline int nf_m(int f) { const int m = native_mode(); return s_nf_off[f] ? 0 : m; }
 
 /* verify mode where no [spuprof] report runs (the PC): a summary at each power of two, then every 2^20 */
 static void nf_checked(int f)
@@ -88,7 +115,10 @@ void f360_native_report(void (*out)(const char*))
         n += snprintf(b + n, sizeof b - n, "%s", e);
         s_nf_calls[f] = 0;
     }
-    if (s_nf_unaligned) snprintf(b + n, sizeof b - n, " unaligned constructions %llu;", s_nf_unaligned);
+    if (s_nf_unaligned) n += snprintf(b + n, sizeof b - n, " unaligned constructions %llu;", s_nf_unaligned);
+    if (s_m4_tris && n < 440)
+        snprintf(b + n, sizeof b - n, " image 4 triangles %llu, hits %llu;", s_m4_tris, s_m4_hits);
+    s_m4_tris = s_m4_hits = 0;
     out(b);
 }
 
@@ -122,7 +152,7 @@ static inline u128 img4_vecmat(spu_context* ctx, uint32_t mat, uint32_t vec)
 
 void J4(00003D38)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_VECMAT);
     s_nf_calls[NF_VECMAT]++;
     if (m == 0) { J4(00003D38_lifted)(ctx); return; }
     SPU_PC_HINT(ctx, 0x33D38);
@@ -143,7 +173,7 @@ void J4(00003D38)(spu_context* ctx)
  * builds them on its stack and copies them out with 0x3558) */
 void J4(00003FD8)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_MATMUL);
     s_nf_calls[NF_MATMUL]++;
     if (m == 0) { J4(00003FD8_lifted)(ctx); return; }
     SPU_PC_HINT(ctx, 0x33FD8);
@@ -165,7 +195,7 @@ void J4(00003FD8)(spu_context* ctx)
 /* 0x3558 (dst r3, src r4): four quadwords, each read and then written in turn (0x3518 each) */
 void J4(00003558)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_MATCOPY);
     s_nf_calls[NF_MATCOPY]++;
     if (m == 0) { J4(00003558_lifted)(ctx); return; }
     SPU_PC_HINT(ctx, 0x33558);
@@ -190,7 +220,7 @@ void J4(00003558)(spu_context* ctx)
 /* 0x3518 (dst r3, src r4): one quadword */
 void J4(00003518)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_VECCOPY);
     s_nf_calls[NF_VECCOPY]++;
     if (m == 0) { J4(00003518_lifted)(ctx); return; }
     SPU_PC_HINT(ctx, 0x33518);
@@ -210,7 +240,7 @@ void J4(00003518)(spu_context* ctx)
 /* 0x0920 (p r3): the empty 0x0900 on p, then the word at p + 12 (w) = 1.0f, put in by cwd/shufb as the code does */
 void J4(00000920)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_POINT);
     s_nf_calls[NF_POINT]++;
     if (m == 0) { J4(00000920_lifted)(ctx); return; }
     SPU_PC_HINT(ctx, 0x30920);
@@ -230,14 +260,14 @@ void J4(00000920)(spu_context* ctx)
 /* 0x0900, 0x0798 (p r3): store the argument in their own frame and return: nothing a caller can see */
 void J4(00000900)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_NOP900);
     s_nf_calls[NF_NOP900]++;
     if (m != 1) { J4(00000900_lifted)(ctx); return; }
     NF_RET(ctx);
 }
 void J4(00000798)(spu_context* ctx)
 {
-    const int m = native_mode();
+    const int m = nf_m(NF_NOP798);
     s_nf_calls[NF_NOP798]++;
     if (m != 1) { J4(00000798_lifted)(ctx); return; }
     NF_RET(ctx);
@@ -275,7 +305,7 @@ static inline u128 img4_sqrt(u128 x)
  * its argument with cwd/shufb, so the other words are whatever the frame held) and callers read only that word. */
 #define NF_VALUE(F, addr, lifted, expr)                                                         \
     do {                                                                                        \
-        const int m_ = native_mode();                                                           \
+        const int m_ = nf_m(F);                                                           \
         s_nf_calls[F]++;                                                                        \
         if (m_ == 0) { lifted(ctx); return; }                                                   \
         SPU_PC_HINT(ctx, 0x30000u | (addr));                                                    \
@@ -337,7 +367,7 @@ void J4(00000FD0)(spu_context* ctx) { NF_VALUE(NF_FEQ, 0x0FD0, J4(00000FD0_lifte
 /* 0x3A80, 0x1D80 (out r3, a r4, b r5): *out = *a - *b, also left in r3; 0x1DF0 (the same arguments) calls 0x1D80 */
 #define NF_SUB(F, addr, lifted)                                                                 \
     do {                                                                                        \
-        const int m_ = native_mode();                                                           \
+        const int m_ = nf_m(F);                                                           \
         s_nf_calls[F]++;                                                                        \
         if (m_ == 0) { lifted(ctx); return; }                                                   \
         SPU_PC_HINT(ctx, 0x30000u | (addr));                                                    \
@@ -365,7 +395,7 @@ void J4(00000DA8_lifted)(spu_context* ctx);
 void J4(00000E10_lifted)(spu_context* ctx);
 static void img4_rows_w1(spu_context* ctx, int f, uint32_t addr, void (*lifted)(spu_context*))
 {
-    const int m = native_mode();
+    const int m = nf_m(f);
     s_nf_calls[f]++;
     if (m == 0) { lifted(ctx); return; }
     SPU_PC_HINT(ctx, 0x30000u | addr);
@@ -397,7 +427,7 @@ void J4(00000978_lifted)(spu_context* ctx);
 static void img4_ctor(spu_context* ctx, int f, uint32_t addr, void (*lifted)(spu_context*),
                       const u128* vals, const uint32_t* idx, unsigned n)
 {
-    const int m = native_mode();
+    const int m = nf_m(f);
     s_nf_calls[f]++;
     if (m == 0) { lifted(ctx); return; }
     SPU_PC_HINT(ctx, 0x30000u | addr);
@@ -443,4 +473,618 @@ void J4(00000978)(spu_context* ctx)
     const u128 v[4] = { ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->gpr[7] };
     static const uint32_t i[4] = { 0, 4, 8, 12 };
     img4_ctor(ctx, NF_CTOR4, 0x0978, J4(00000978_lifted), v, i, 4);
+}
+
+/* ---- whole functions (hw57) ----------------------------------------------------------------------------------------
+ * A native whole function calls lifted ones for its rare parts (set-up, DMA, the per-hit helpers) exactly as lifted code
+ * does (nf_call), and does its loops itself. Its verify mode (F360_NATIVE_JOBS=2) runs the native function on a copy of
+ * the registers and local store, then the lifted one on the original state (whose results stay), and compares every
+ * quadword of local store but the frames below the entry stack pointer (scratch to the caller), the link, stack pointer
+ * and callee-saved registers (r80-r127), and the return pc. Both runs make the lifted callees' DMA: on the PC only. */
+static inline void nf_call(spu_context* ctx, void (*fn)(spu_context*), uint32_t ret)
+{
+    ctx->gpr[0] = spu_link(ret);
+    const int32_t si = (int32_t)ctx->image_id;
+    ctx->host_depth++;
+    fn(ctx);
+    spu_drain_call(ctx, ret);
+    ctx->host_depth--;
+    spu_img_restore(ctx, si);
+}
+/* a quadword whose preferred word is x (the others as iohl/ilhu leave them) */
+static inline u128 nf_u32q(uint32_t x) { return spu_iohl(spu_ilhu((uint16_t)(x >> 16)), (uint16_t)(x & 0xFFFFu)); }
+
+typedef struct { u128 gpr[128]; uint8_t ls[SPU_LS_SIZE]; } nf_state;
+enum { NF_VW_SLOTS = 8, NF_VW_STACK = 0x4000 };
+static struct { spu_context* volatile ctx; nf_state* s[2]; } s_vw[NF_VW_SLOTS];
+static volatile int s_vw_lock;
+static nf_state** nf_vw_states(spu_context* ctx)
+{
+    for (int i = 0; i < NF_VW_SLOTS; i++)
+        if (__atomic_load_n(&s_vw[i].ctx, __ATOMIC_ACQUIRE) == ctx) return s_vw[i].s;
+    while (__atomic_exchange_n(&s_vw_lock, 1, __ATOMIC_ACQUIRE)) { }
+    nf_state** r = NULL;
+    for (int i = 0; i < NF_VW_SLOTS && !r; i++)
+        if (!s_vw[i].ctx) {
+            s_vw[i].s[0] = (nf_state*)malloc(sizeof(nf_state));
+            s_vw[i].s[1] = (nf_state*)malloc(sizeof(nf_state));
+            if (s_vw[i].s[0] && s_vw[i].s[1]) { __atomic_store_n(&s_vw[i].ctx, ctx, __ATOMIC_RELEASE); r = s_vw[i].s; }
+            else break;
+        }
+    __atomic_store_n(&s_vw_lock, 0, __ATOMIC_RELEASE);
+    return r;
+}
+static void nf_save(const spu_context* ctx, nf_state* s)
+{
+    memcpy(s->gpr, ctx->gpr, sizeof s->gpr);
+    memcpy(s->ls, ctx->ls, SPU_LS_SIZE);
+}
+static void nf_load(spu_context* ctx, const nf_state* s)
+{
+    memcpy(ctx->gpr, s->gpr, sizeof s->gpr);
+    memcpy(ctx->ls, s->ls, SPU_LS_SIZE);
+}
+static void nf_verify_whole(spu_context* ctx, int f, void (*native)(spu_context*), void (*lifted)(spu_context*))
+{
+    nf_state** st = nf_vw_states(ctx);
+    if (!st) { lifted(ctx); return; }
+    const uint32_t sp0 = spu_pref_ld(&ctx->gpr[1]) & SPU_LS_MASK, ret = spu_pref_ld(&ctx->gpr[0]);
+    nf_save(ctx, st[0]);
+    native(ctx);
+    spu_drain_call(ctx, ret);   /* a native block's transfer to lifted code, run to the return */
+    const uint32_t pc_n = ctx->pc;
+    nf_save(ctx, st[1]);
+    nf_load(ctx, st[0]);
+    lifted(ctx);
+    spu_drain_call(ctx, ret);   /* a transfer the lifted one left to the trampoline runs to its return */
+    nf_checked(f);
+    const uint32_t lo = sp0 > NF_VW_STACK ? sp0 - NF_VW_STACK : 0;
+    unsigned nq = 0;
+    uint32_t first = 0;
+    for (uint32_t a = 0; a < SPU_LS_SIZE; a += 16) {
+        if (a >= lo && a < sp0) continue;
+        if (memcmp(ctx->ls + a, st[1]->ls + a, 16)) { if (!nq) first = a; nq++; }
+    }
+    int rbad = -1;
+    if (memcmp(&ctx->gpr[0], &st[1]->gpr[0], 16)) rbad = 0;
+    else if (memcmp(&ctx->gpr[1], &st[1]->gpr[1], 16)) rbad = 1;
+    else for (int r = 80; r < 128 && rbad < 0; r++) if (memcmp(&ctx->gpr[r], &st[1]->gpr[r], 16)) rbad = r;
+    if (rbad < 0 && ((ctx->pc ^ pc_n) & SPU_LS_MASK)) rbad = 128;
+    if (!nq && rbad < 0) return;
+    s_nf_differ[f]++;
+    if (s_nf_logged >= 12u) return;
+    s_nf_logged++;
+    if (nq) {
+        const uint32_t* w = (const uint32_t*)(ctx->ls + first);
+        const uint32_t* g = (const uint32_t*)(st[1]->ls + first);
+        fprintf(stderr, "[native] %s differs: %u quadwords of local store (sp 0x%05X), first at 0x%05X: lifted %08X %08X "
+                "%08X %08X, native %08X %08X %08X %08X\n", k_nf_name[f], nq, sp0, first, w[0], w[1], w[2], w[3],
+                g[0], g[1], g[2], g[3]);
+    }
+    if (rbad >= 0)
+        fprintf(stderr, "[native] %s differs: %s %d (lifted pc 0x%05X, native 0x%05X)\n", k_nf_name[f],
+                rbad == 128 ? "the return pc" : "register", rbad, ctx->pc, pc_n);
+}
+
+/* ---- image 4's main function (0x40A0; its body 0x40B0, 0x4434-0x4B5C) ----------------------------------------------
+ * For each triangle of the job's vertex buffer: its three vertices through M (the frame's matrix, 0x0E10 then 0x3FD8 of
+ * two of the job's matrices); 2D edge functions e0 = t0.x t1.y - t1.x t0.y, e1, e2 (t1-t2, t2-t0); a triangle with any
+ * of them > 0 is passed over. Then its normal N (0x1390 of t0 - t2, t1 - t2), passed over when |N.z| is within the
+ * constant at LS 0x5460 of 0 (0x0FD0); the depth d = dot(N, t0) / N.z (the code's frest/fi/Newton division), passed
+ * over below 0 or above L (the length of 0x1DF0's difference of two job vectors, 0x1C68). A hit fills one of 16 96-byte
+ * records in a ring at io[0]'s buffer: the point (0, 0, d, 1) through one matrix, the normal through another and
+ * 0x18C0's result of it, the three vertices through a third, then d / L, d, the triangle's index and a 1 byte. The
+ * ring index skips the nearest hit's record. At the end up to 16 records go out by 0x3AF0 (a DMA put).
+ * The set-up (0x2B18 reads the job's buffers into io[7]; 0x1C68, 0x35F0, 0x2570, 0x3670) and the per-hit 0x1390 and
+ * 0x18C0 stay lifted, called as the code calls them; everything per triangle is here. Values the lifted calls read go
+ * to the frame where the code puts them; the rest stays in registers. */
+void J4(000040A0_lifted)(spu_context* ctx);
+void J4(00002B18)(spu_context* ctx);
+void J4(00000E10)(spu_context* ctx);
+void J4(00003FD8)(spu_context* ctx);
+void J4(00000920)(spu_context* ctx);
+void J4(00001DF0)(spu_context* ctx);
+void J4(00001C68)(spu_context* ctx);
+void J4(000035F0)(spu_context* ctx);
+void J4(00002570)(spu_context* ctx);
+void J4(00003670)(spu_context* ctx);
+void J4(00001390)(spu_context* ctx);
+void J4(000018C0)(spu_context* ctx);
+void J4(00003AF0)(spu_context* ctx);
+
+/* 0x3D38's arithmetic on a vector already in a register */
+static inline u128 img4_vecmat_v(spu_context* ctx, uint32_t mat, u128 v)
+{
+    const u128 mx = spu_ila(0x10203);
+    const u128 my = spu_iohl(spu_ilhu(0x405), 0x607);
+    const u128 mz = spu_iohl(spu_ilhu(0x809), 0xA0B);
+    const u128 mw = spu_iohl(spu_ilhu(0xC0D), 0xE0F);
+    u128 a = spu_fm(spu_ls_read128(ctx, mat), spu_shufb(v, v, mx));
+    u128 b = spu_fm(spu_ls_read128(ctx, mat + 16u), spu_shufb(v, v, my));
+    a = spu_fma(spu_ls_read128(ctx, mat + 32u), spu_shufb(v, v, mz), a);
+    b = spu_fma(spu_ls_read128(ctx, mat + 48u), spu_shufb(v, v, mw), b);
+    return spu_fa(a, b);
+}
+/* the same with the matrix's rows in registers */
+typedef struct { u128 r[4], mx, my, mz, mw; } img4_mat;
+static inline u128 img4_vecmat_m(const img4_mat* m, u128 v)
+{
+    u128 a = spu_fm(m->r[0], spu_shufb(v, v, m->mx));
+    u128 b = spu_fm(m->r[1], spu_shufb(v, v, m->my));
+    a = spu_fma(m->r[2], spu_shufb(v, v, m->mz), a);
+    b = spu_fma(m->r[3], spu_shufb(v, v, m->mw), b);
+    return spu_fa(a, b);
+}
+/* the code's division x / y (frest, fi, one Newton step), in word 0 */
+static inline u128 img4_div(u128 x, u128 y)
+{
+    const u128 e = spu_fi(y, spu_frest(y));
+    const u128 q = spu_fm(x, e);
+    return spu_fma(spu_fnms(q, y, x), e, q);
+}
+/* the frame-slot store the -O0 code makes: v's preferred word into word 0 of the quadword at sp + off */
+#define I4_FS0(off, v) spu_ls_write128(ctx, sp + (off), spu_shufb((v), spu_ls_read128(ctx, sp + (off)), spu_cwd(R1, 0)))
+#define I4_FL(off) spu_ls_read128(ctx, sp + (off))
+static inline uint32_t i4_pref(u128 q) { return spu_pref_ld(&q); }
+#define I4_P(q) i4_pref(q)
+
+static void img4_main_native(spu_context* ctx)
+{
+    /* 0x40A0: the link and r126 saved, r126 the code's PIC base (0) */
+    const uint32_t sp0 = spu_pref_ld(&ctx->gpr[1]);
+    spu_ls_write128(ctx, sp0 + 0x10u, ctx->gpr[0]);
+    spu_ls_write128(ctx, sp0 - 0x10u, ctx->gpr[126]);
+    ctx->gpr[2] = spu_ila(0x40B0);
+    ctx->gpr[126] = spu_sf(ctx->gpr[2], spu_link(0x40B0));
+    /* 0x40B0: an 864-byte frame */
+    spu_ls_write128(ctx, sp0 - 0x360u, ctx->gpr[1]);
+    ctx->gpr[1] = spu_a(ctx->gpr[1], spu_il(-864));
+    const u128 R1 = ctx->gpr[1];
+    const uint32_t sp = spu_pref_ld(&ctx->gpr[1]);
+    SPU_PC_HINT(ctx, 0x340B0);
+    I4_FS0(0x310, ctx->gpr[3]);
+    I4_FS0(0x320, ctx->gpr[4]);
+    for (uint32_t o = 0x2A0; o <= 0x300; o += 16) spu_ls_write128(ctx, sp + o, spu_il(0));   /* io[7] */
+    I4_FS0(0x2A0, spu_il(1));
+    I4_FS0(0x2C0, spu_il(3));
+    I4_FS0(0x2D0, spu_il(3));
+    I4_FS0(0x2E0, spu_il(3));
+    I4_FS0(0x2F0, spu_il(5));
+    I4_FS0(0x300, spu_il(5));
+    ctx->gpr[3] = spu_a(spu_ai(R1, 32), spu_il(640));
+    ctx->gpr[4] = spu_il(7);
+    ctx->gpr[5] = I4_FL(0x320);
+    ctx->gpr[6] = ctx->gpr[2] = I4_FL(0x310);
+    nf_call(ctx, J4(00002B18), 0x41B8);   /* io[i]: word 1 a buffer, word 2 a count */
+    I4_FS0(0x180, spu_rotqbyi(I4_FL(0x2A0), 4));                   /* the records' ring */
+    I4_FS0(0x170, spu_rotqbyi(I4_FL(0x2B0), 4));                   /* the vertices */
+    I4_FS0(0x160, spu_rotqbyi(I4_FL(0x2C0), 4));                   /* four matrices */
+    I4_FS0(0x150, spu_ai(spu_rotqbyi(I4_FL(0x2C0), 4), 64));
+    I4_FS0(0x140, spu_ai(spu_rotqbyi(I4_FL(0x2C0), 4), 128));
+    I4_FS0(0x130, spu_ai(spu_rotqbyi(I4_FL(0x2C0), 4), 192));
+    I4_FS0(0x120, spu_rotqbyi(I4_FL(0x2D0), 4));                   /* two vectors */
+    I4_FS0(0x110, spu_ai(spu_rotqbyi(I4_FL(0x2D0), 4), 16));
+    I4_FS0(0x100, spu_rotqbyi(I4_FL(0x2E0), 4));
+    I4_FS0(0x0F0, spu_rotqbyi(I4_FL(0x2F0), 8));                   /* the first triangle's index */
+    I4_FS0(0x0E0, spu_rotqbyi(I4_FL(0x300), 8));                   /* the vertex count */
+    ctx->gpr[3] = ctx->gpr[2] = spu_a(spu_ai(R1, 32), spu_il(576));
+    nf_call(ctx, J4(00000E10), 0x4300);                            /* M: rows' w = 1 */
+    ctx->gpr[3] = spu_a(spu_ai(R1, 32), spu_il(576));
+    ctx->gpr[4] = I4_FL(0x130);
+    ctx->gpr[5] = ctx->gpr[2] = I4_FL(0x160);
+    nf_call(ctx, J4(00003FD8), 0x4320);                            /* M = the two matrices' product */
+    ctx->gpr[3] = ctx->gpr[2] = spu_ai(R1, 416);
+    nf_call(ctx, J4(00000920), 0x432C);
+    ctx->gpr[3] = spu_ai(R1, 416);
+    ctx->gpr[4] = I4_FL(0x110);
+    ctx->gpr[5] = ctx->gpr[2] = I4_FL(0x120);
+    nf_call(ctx, J4(00001DF0), 0x4348);
+    ctx->gpr[3] = ctx->gpr[2] = spu_ai(R1, 416);
+    nf_call(ctx, J4(00001C68), 0x4354);                            /* L */
+    ctx->gpr[4] = ctx->gpr[3];
+    I4_FS0(0x0D0, ctx->gpr[3]);
+    I4_FS0(0x0C0, spu_il(0));
+    I4_FS0(0x0B0, spu_il(0));
+    I4_FS0(0x0A0, I4_FL(0x0D0));
+    I4_FS0(0x090, spu_il(0));
+    ctx->gpr[6] = spu_il(528);
+    ctx->gpr[3] = ctx->gpr[2] = spu_a(R1, ctx->gpr[6]);
+    nf_call(ctx, J4(000035F0), 0x43CC);
+    ctx->gpr[3] = spu_a(R1, spu_il(528));
+    ctx->gpr[4] = I4_FL(0x100);
+    ctx->gpr[5] = ctx->gpr[2] = I4_FL(0x130);
+    nf_call(ctx, J4(00002570), 0x43EC);
+    ctx->gpr[3] = spu_a(R1, spu_il(528));
+    ctx->gpr[4] = I4_FL(0x120);
+    ctx->gpr[5] = ctx->gpr[2] = I4_FL(0x110);
+    nf_call(ctx, J4(00003670), 0x440C);
+    SPU_PC_HINT(ctx, 0x340B0);
+    uint32_t hits = 0;
+    {   const u128 z = spu_xsbh(spu_ceqbi(ctx->gpr[3], 0));
+        ctx->gpr[2] = z;
+        if ((uint16_t)I4_P(z) != 0) goto done; }
+
+    {   /* the triangles */
+        img4_mat m;
+        m.mx = spu_ila(0x10203);
+        m.my = spu_iohl(spu_ilhu(0x405), 0x607);
+        m.mz = spu_iohl(spu_ilhu(0x809), 0xA0B);
+        m.mw = spu_iohl(spu_ilhu(0xC0D), 0xE0F);
+        for (uint32_t k = 0; k < 4u; k++) m.r[k] = spu_ls_read128(ctx, sp + 0x260u + 16u * k);
+        uint32_t vp = I4_P(I4_FL(0x170)), i = 0;
+        const uint32_t lim = I4_P(I4_FL(0x0E0)), first_idx = I4_P(I4_FL(0x0F0)), ring = I4_P(I4_FL(0x180));
+        const uint32_t m150 = I4_P(I4_FL(0x150)), m140 = I4_P(I4_FL(0x140)), m130 = I4_P(I4_FL(0x130));
+        const u128 Lq = I4_FL(0x0D0), zero = spu_il(0), one = spu_ilhu(0x3F80);
+        const u128 eps = spu_ls_read128(ctx, 0x5460u), sign = spu_ilhu(0x8000);
+        u128 best = Lq;
+        uint32_t slot = 0, best_slot = 0;
+        for (; lim > i; vp += 48u, i += 3u) {
+            const u128 t0 = img4_vecmat_m(&m, spu_ls_read128(ctx, vp));
+            const u128 t1 = img4_vecmat_m(&m, spu_ls_read128(ctx, vp + 16u));
+            const u128 t2 = img4_vecmat_m(&m, spu_ls_read128(ctx, vp + 32u));
+            const u128 e0 = spu_fs(spu_fm(t0, spu_rotqbyi(t1, 4)), spu_fm(t1, spu_rotqbyi(t0, 4)));
+            if (I4_P(spu_fcgt(e0, zero))) continue;
+            const u128 e1 = spu_fs(spu_fm(t1, spu_rotqbyi(t2, 4)), spu_fm(t2, spu_rotqbyi(t1, 4)));
+            if (I4_P(spu_fcgt(e1, zero))) continue;
+            const u128 e2 = spu_fs(spu_fm(t2, spu_rotqbyi(t0, 4)), spu_fm(t0, spu_rotqbyi(t2, 4)));
+            if (I4_P(spu_fcgt(e2, zero))) continue;
+            /* 0x4628: N's w = 1 (0x0920), the edges t0 - t2 and t1 - t2 (0x3A80) where 0x1390 reads them */
+            spu_ls_write128(ctx, sp + 0x1DCu,
+                            spu_shufb(one, spu_ls_read128(ctx, sp + 0x1DCu), spu_cwd(spu_ai(R1, 464), 12)));
+            spu_ls_write128(ctx, sp + 0x1B0u, spu_fs(t0, t2));
+            spu_ls_write128(ctx, sp + 0x1C0u, spu_fs(t1, t2));
+            ctx->gpr[3] = ctx->gpr[2] = spu_ai(R1, 464);
+            ctx->gpr[4] = spu_ai(R1, 432);
+            ctx->gpr[5] = spu_ai(R1, 448);
+            nf_call(ctx, J4(00001390), 0x46B4);                     /* N */
+            SPU_PC_HINT(ctx, 0x34628);
+            const u128 N = spu_ls_read128(ctx, sp + 0x1D0u);
+            {   /* 0x0FD0 (&N.z, &0): |N.z - 0| > eps ? 0 : 1 */
+                const u128 pz = spu_ai(spu_ai(R1, 464), 8);
+                const u128 a = spu_rotqby(spu_ls_read128(ctx, I4_P(pz)), pz);
+                const u128 d = spu_andc(spu_fs(a, zero), sign);
+                const u128 gt = spu_fcgt(d, eps);
+                if (I4_P(spu_andi(spu_sfi(spu_nor(gt, gt), 0), 255)) & 0xFFu) continue;
+            }
+            const u128 dq = img4_div(img4_dot4(N, t0), spu_rotqbyi(N, 8));
+            if (I4_P(spu_fcgt(zero, dq))) continue;
+            if (I4_P(spu_fcgt(dq, Lq))) continue;
+            /* 0x4760: a hit, into the ring's record `slot` */
+            SPU_PC_HINT(ctx, 0x34760);
+            const uint32_t out = (slot + slot + slot) * 32u + ring;
+            const u128 outq = nf_u32q(out);
+            u128 pt = spu_shufb(zero, zero, spu_cwd(R1, 0));     /* the frame slot 0x1E0, as the code fills it */
+            pt = spu_shufb(zero, pt, spu_cwd(R1, 4));
+            pt = spu_shufb(dq, pt, spu_cwd(R1, 8));
+            pt = spu_shufb(one, pt, spu_cwd(R1, 12));                                   /* (0, 0, d, 1) */
+            spu_ls_write128(ctx, out, img4_vecmat_v(ctx, m150, pt));
+            const u128 n4 = spu_shufb(zero, N, spu_cwd(R1, 12));                        /* (N.x, N.y, N.z, 0) */
+            spu_ls_write128(ctx, sp + 0x200u, spu_shufb(zero, img4_vecmat_v(ctx, m140, n4), spu_cwd(R1, 12)));
+            ctx->gpr[3] = ctx->gpr[2] = spu_ai(outq, 16);
+            ctx->gpr[5] = spu_il(512);
+            ctx->gpr[4] = spu_a(R1, ctx->gpr[5]);
+            nf_call(ctx, J4(000018C0), 0x48D0);                     /* record + 16 */
+            SPU_PC_HINT(ctx, 0x34760);
+            spu_ls_write128(ctx, out + 32u, img4_vecmat_v(ctx, m130, spu_ls_read128(ctx, vp)));
+            spu_ls_write128(ctx, out + 48u, img4_vecmat_v(ctx, m130, spu_ls_read128(ctx, vp + 16u)));
+            spu_ls_write128(ctx, out + 64u, img4_vecmat_v(ctx, m130, spu_ls_read128(ctx, vp + 32u)));
+            spu_ls_write128(ctx, out + 80u, spu_shufb(img4_div(dq, Lq), spu_ls_read128(ctx, out + 80u), spu_cwd(outq, 0)));
+            spu_ls_write128(ctx, out + 84u, spu_shufb(dq, spu_ls_read128(ctx, out + 84u), spu_cwd(outq, 4)));
+            spu_ls_write128(ctx, out + 88u, spu_shufb(nf_u32q(first_idx + i), spu_ls_read128(ctx, out + 88u), spu_cwd(outq, 8)));
+            spu_ls_write128(ctx, out + 92u, spu_shufb(spu_il(1), spu_ls_read128(ctx, out + 92u), spu_cbd(outq, 12)));
+            if (I4_P(spu_fcgt(best, dq))) { best = dq; best_slot = slot; }
+            slot = (slot + 1u) & 15u;
+            if (slot == best_slot) slot = (slot + 1u) & 15u;
+            hits++;
+        }
+        I4_FS0(0x090, nf_u32q(hits));
+        s_m4_tris += i / 3u;
+        s_m4_hits += hits;
+    }
+
+done:
+    /* 0x4AD4: up to 16 records out (0x3AF0: the ring, io[0]'s word 3 as a 64-bit address, the size, the tag) */
+    SPU_PC_HINT(ctx, 0x34AD4);
+    if (hits) {
+        const u128 c = I4_FL(0x090);
+        const u128 n = spu_selb(c, spu_il(16), spu_clgti(c, 16));
+        I4_FS0(0x020, n);
+        const u128 s20 = I4_FL(0x020);
+        const u128 size = spu_shli(spu_a(spu_a(s20, s20), s20), 5);
+        const u128 ea = spu_rotqmbyi(spu_rotqbyi(I4_FL(0x2A0), 12), -4);
+        const u128 a36 = spu_a(I4_FL(0x310), spu_il(36));
+        ctx->gpr[6] = spu_rotqby(spu_ls_read128(ctx, I4_P(I4_FL(0x310)) + 36u), a36);
+        ctx->gpr[7] = size;
+        ctx->gpr[3] = ctx->gpr[2] = I4_FL(0x180);
+        ctx->gpr[4] = ea;
+        ctx->gpr[5] = size;
+        nf_call(ctx, J4(00003AF0), 0x4B5C);
+    }
+    /* 0x4B5C: the frame off, the link and r126 back */
+    ctx->gpr[0] = spu_ls_read128(ctx, sp + 0x370u);
+    ctx->gpr[2] = spu_il(864);
+    ctx->gpr[1] = spu_a(ctx->gpr[1], ctx->gpr[2]);
+    ctx->gpr[126] = spu_ls_read128(ctx, spu_pref_ld(&ctx->gpr[1]) - 0x10u);
+    NF_RET(ctx);
+}
+
+void J4(000040A0)(spu_context* ctx)
+{
+    const int m = nf_m(NF_MAIN4);
+    s_nf_calls[NF_MAIN4]++;
+    if (m == 0) { J4(000040A0_lifted)(ctx); return; }
+    if (m == 2) { nf_verify_whole(ctx, NF_MAIN4, img4_main_native, J4(000040A0_lifted)); return; }
+    img4_main_native(ctx);
+}
+
+/* ---- image 5 (kfjob_00547200): the culling job's two box loops (hw57) ---------------------------------------------
+ * hw55's sampler: 0x0C80 16.5% (0x0B78's corner loop), 0x0AC0 9.3% and 0x0A40/0x0A50 5% (0x0A50's plane loop), 0x0B50
+ * 3.8%, 0x0B70 3.4%. Both are entered by their callers (0x0D18, 0x13A8) at 0x0A40 and 0x0B68, which make a PIC base of
+ * 0 and fall into the loops; these replace the entry, its loop and return. Same SPU helpers in the same order; the
+ * loops' stores to their own frames (below the caller's stack pointer) are left out. */
+#define J5(a) kfjob_00547200_spu_func_##a
+void J5(00000A40_lifted)(spu_context* ctx);
+void J5(00000B68_lifted)(spu_context* ctx);
+
+/* 0x0A40 (planes r3: 6 planes, then at +0xE0 a byte a plane choosing a corner mask; box r4: min, max): for each plane
+ * the corner the byte's mask picks (the table at LS 0x1A20, 16 bytes an entry) and the opposite one, each as
+ * (x, y, z, 1), dotted with the plane: below 0 for the first, 0 (outside, at once); below 0 for the second, 1
+ * (crossing); else 2 (inside). r3 the result. */
+static void img5_planes_native(spu_context* ctx)
+{
+    const uint32_t pl = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]);
+    const u128 one = spu_ilhu(0x3F80), zero = spu_il(0);
+    const u128 c0 = spu_cwd(spu_ai(ctx->gpr[1], -64), 0), c4 = spu_cwd(spu_ai(ctx->gpr[1], -64), 4);
+    const u128 c8 = spu_cwd(spu_ai(ctx->gpr[1], -64), 8);
+    const u128 mn = spu_ls_read128(ctx, box), mx = spu_ls_read128(ctx, box + 16u);
+    const u128 hi = spu_shufb(spu_rotqbyi(mx, 8), spu_shufb(spu_rotqbyi(mx, 4), spu_shufb(mx, one, c0), c4), c8);
+    const u128 lo = spu_shufb(spu_rotqbyi(mn, 8), spu_shufb(spu_rotqbyi(mn, 4), spu_shufb(mn, one, c0), c4), c8);
+    u128 res = spu_il(2);
+    for (uint32_t i = 0; i < 6u; i++) {
+        const u128 plane = spu_ls_read128(ctx, pl + 16u * i);
+        const uint32_t ib = pl + i;
+        const u128 byq = spu_rotqby(spu_ls_read128(ctx, ib + 0xE0u), spu_ai(nf_u32q(ib), 13));
+        const uint32_t idx = spu_pref_ld(&byq) & 255u;
+        const u128 mask = spu_ls_read128(ctx, (idx << 4) + 0x1A20u);
+        const u128 p8 = spu_rotqbyi(plane, 4);
+        const u128 pv = spu_selb(hi, lo, mask);
+        const u128 s1 = spu_fma(p8, spu_rotqbyi(pv, 4), spu_fm(plane, pv));
+        if (i4_pref(spu_fcgt(zero, spu_fa(s1, spu_rotqbyi(s1, 8))))) { res = spu_il(0); break; }
+        const u128 nv = spu_selb(lo, hi, mask);
+        const u128 s2 = spu_fma(p8, spu_rotqbyi(nv, 4), spu_fm(plane, nv));
+        res = spu_selb(res, spu_il(1), spu_fcgt(zero, spu_fa(s2, spu_rotqbyi(s2, 8))));
+    }
+    ctx->gpr[3] = res;
+    NF_RET(ctx);
+}
+
+/* 0x0B68 (out r3, box r4: min, max; matrix r5: four rows): the box's 8 corners as (x, y, z, 1) through the matrix
+ * (0x3D38's order), each divided by its w (frest, fi, a Newton step, as the code does); out = the lane-wise minimum,
+ * out + 16 the maximum. The max corner first, then the 7 masks at LS 0x1A30. */
+static void img5_corners_native(spu_context* ctx)
+{
+    const uint32_t out = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]), mat = spu_pref_ld(&ctx->gpr[5]);
+    const u128 one = spu_ilhu(0x3F80);
+    const u128 f1 = spu_ai(ctx->gpr[1], -64);
+    const u128 c0 = spu_cwd(f1, 0), c4 = spu_cwd(f1, 4), c8 = spu_cwd(f1, 8);
+    img4_mat m;
+    m.mx = spu_ila(0x10203);
+    m.my = spu_iohl(spu_ilhu(0x405), 0x607);
+    m.mz = spu_iohl(spu_ilhu(0x809), 0xA0B);
+    m.mw = spu_iohl(spu_ilhu(0xC0D), 0xE0F);
+    for (uint32_t k = 0; k < 4u; k++) m.r[k] = spu_ls_read128(ctx, mat + 16u * k);
+    const u128 mn = spu_ls_read128(ctx, box), mx = spu_ls_read128(ctx, box + 16u);
+    const u128 hi = spu_shufb(spu_rotqbyi(mx, 8), spu_shufb(spu_rotqbyi(mx, 4), spu_shufb(mx, one, c0), c4), c8);
+    const u128 lo = spu_shufb(spu_rotqbyi(mn, 8), spu_shufb(spu_rotqbyi(mn, 4), spu_shufb(mn, one, c0), c4), c8);
+    u128 t = img4_vecmat_m(&m, hi);
+    u128 r = img4_div(one, spu_rotqbyi(t, 12));
+    u128 p = spu_fm(t, spu_shufb(r, r, m.mx));
+    u128 vmax = p, vmin = p;
+    for (uint32_t a = 0x1A30u; a != 0x1AA0u; a += 16u) {
+        const u128 c = spu_selb(hi, lo, spu_ls_read128(ctx, a));
+        t = img4_vecmat_m(&m, c);
+        r = img4_div(one, spu_rotqbyi(t, 12));
+        p = spu_fm(t, spu_shufb(r, r, m.mx));
+        const u128 gmin = spu_fcgt(p, vmin), gmax = spu_fcgt(vmax, p);
+        vmin = spu_selb(p, vmin, gmin);
+        vmax = spu_selb(p, vmax, gmax);
+    }
+    spu_ls_write128(ctx, out + 16u, vmax);
+    spu_ls_write128(ctx, out, vmin);
+    NF_RET(ctx);
+}
+
+void J5(00000A40)(spu_context* ctx)
+{
+    const int m = nf_m(NF_PLANES5);
+    s_nf_calls[NF_PLANES5]++;
+    if (m == 0) { J5(00000A40_lifted)(ctx); return; }
+    SPU_PC_HINT(ctx, 0x30A40);
+    if (m == 2) {   /* the result r3 (its preferred word) */
+        const u128 r0 = ctx->gpr[0], r3 = ctx->gpr[3];
+        img5_planes_native(ctx);
+        const u128 got = ctx->gpr[3];
+        ctx->gpr[3] = r3;
+        J5(00000A40_lifted)(ctx);
+        spu_drain_call(ctx, spu_pref_ld(&r0));
+        nf_checked(NF_PLANES5);
+        if (spu_pref_ld(&ctx->gpr[3]) != spu_pref_ld(&got)) nf_differ(NF_PLANES5, 0xA40, &ctx->gpr[3], &got, 1);
+        return;
+    }
+    img5_planes_native(ctx);
+}
+void J5(00000B68)(spu_context* ctx)
+{
+    const int m = nf_m(NF_CORNERS5);
+    s_nf_calls[NF_CORNERS5]++;
+    if (m == 0) { J5(00000B68_lifted)(ctx); return; }
+    SPU_PC_HINT(ctx, 0x30B68);
+    if (m == 2) {   /* out and out + 16 */
+        const u128 r0 = ctx->gpr[0];
+        const uint32_t out = spu_pref_ld(&ctx->gpr[3]);
+        const u128 old0 = spu_ls_read128(ctx, out), old1 = spu_ls_read128(ctx, out + 16u);
+        img5_corners_native(ctx);
+        const u128 got[2] = { spu_ls_read128(ctx, out), spu_ls_read128(ctx, out + 16u) };
+        spu_ls_write128(ctx, out, old0);
+        spu_ls_write128(ctx, out + 16u, old1);
+        J5(00000B68_lifted)(ctx);
+        spu_drain_call(ctx, spu_pref_ld(&r0));
+        const u128 want[2] = { spu_ls_read128(ctx, out), spu_ls_read128(ctx, out + 16u) };
+        nf_checked(NF_CORNERS5);
+        if (memcmp(want, got, sizeof got)) nf_differ(NF_CORNERS5, out, want, got, 2);
+        return;
+    }
+    img5_corners_native(ctx);
+}
+
+/* ---- image 4: a test of the main function's hit path (PC, F360_NATIVE_HITTEST=1 with F360_NATIVE_JOBS=2) ----------
+ * The PC's routes give image 4 no hits (hw57: 262808 triangles, 0 hits in the tutorial), so verify mode never ran the
+ * per-hit code. With the test on, 0x2B18 (the set-up's read of the job's buffers, called once by both the native and the
+ * lifted main) is followed by a rewrite of the first two triangles: a large triangle across the middle of the job's
+ * segment (io[3]'s two vectors), perpendicular to it, in both windings, so one of them passes the edge tests. Both runs
+ * see the same buffers and the comparison covers the records, the ring and 0x3AF0's put. Off: 0x2B18 as it was. */
+void J4(00002B18_lifted)(spu_context* ctx);
+static int s_hittest = -1;
+void J4(00002B18)(spu_context* ctx)
+{
+    if (__builtin_expect(s_hittest == 0, 1)) { J4(00002B18_lifted)(ctx); return; }
+    if (s_hittest < 0) {
+        const char* e = getenv("F360_NATIVE_HITTEST");
+        s_hittest = (e && *e == '1') ? 1 : 0;
+        if (s_hittest) fprintf(stderr, "[native] image 4 hit test: up to 20 pairs of triangles cross each job's segment\n");
+        if (!s_hittest) { J4(00002B18_lifted)(ctx); return; }
+    }
+    const uint32_t io = spu_pref_ld(&ctx->gpr[3]) & SPU_LS_MASK, ret = spu_pref_ld(&ctx->gpr[0]);
+    J4(00002B18_lifted)(ctx);
+    spu_drain_call(ctx, ret);
+    const u128 q1 = spu_ls_read128(ctx, io + 0x10u), q3 = spu_ls_read128(ctx, io + 0x30u), q6 = spu_ls_read128(ctx, io + 0x60u);
+    const uint32_t verts = q1._u32[1] & SPU_LS_MASK, vec = q3._u32[1] & SPU_LS_MASK, lim = q6._u32[2];
+    uint32_t pairs = lim / 6u;
+    if (pairs > 20u) pairs = 20u;   /* more than the ring's 16 records, at mixed depths: the nearest, the ring, the cap */
+    if (!pairs || verts + 96u * pairs > SPU_LS_SIZE || vec + 32u > SPU_LS_SIZE) return;
+    const u128 a = spu_ls_read128(ctx, vec), b = spu_ls_read128(ctx, vec + 16u);
+    double d[3], m[3], u[3], v[3];
+    for (int k = 0; k < 3; k++) d[k] = (double)b._f32[k] - a._f32[k];
+    const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!(len > 1e-6)) return;
+    /* u: perpendicular to d (crossed with the axis d is least along), v = d x u */
+    const double ax = fabs(d[0]), ay = fabs(d[1]), az = fabs(d[2]);
+    const double e[3] = { ax <= ay && ax <= az ? 1.0 : 0.0, ay < ax && ay <= az ? 1.0 : 0.0, az < ax && az < ay ? 1.0 : 0.0 };
+    u[0] = d[1] * e[2] - d[2] * e[1]; u[1] = d[2] * e[0] - d[0] * e[2]; u[2] = d[0] * e[1] - d[1] * e[0];
+    const double ul = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    for (int k = 0; k < 3; k++) u[k] /= ul;
+    v[0] = (d[1] * u[2] - d[2] * u[1]) / len; v[1] = (d[2] * u[0] - d[0] * u[2]) / len; v[2] = (d[0] * u[1] - d[1] * u[0]) / len;
+    const double r = 4.0 * len;
+    const float w = spu_ls_read128(ctx, verts)._f32[3];
+    static const double c[3][2] = { { 1.0, 0.0 }, { -0.5, 0.8660254 }, { -0.5, -0.8660254 } };
+    for (uint32_t pr = 0; pr < pairs; pr++) {
+        const double f = (double)((pr * 7u) % 19u + 1u) / 20.0;   /* along the segment, out of order */
+        for (int k = 0; k < 3; k++) m[k] = (double)a._f32[k] + f * d[k];
+        for (uint32_t t = 0; t < 2u; t++)
+            for (int k = 0; k < 3; k++) {
+                const int j = t ? 2 - k : k;   /* the second triangle in the other winding */
+                u128 p;
+                for (int i = 0; i < 3; i++) p._f32[i] = (float)(m[i] + r * (c[j][0] * u[i] + c[j][1] * v[i]));
+                p._f32[3] = w;
+                spu_ls_write128(ctx, verts + 96u * pr + 48u * t + 16u * (uint32_t)k, p);
+            }
+    }
+}
+
+/* ---- image 1 (kfjob_00538D80): the skinning loop (hw57) -------------------------------------------------------------
+ * 0x06B0's vertex loop, 0x07B0-0x0A48: each vertex (stride r38) is a position and a normal, six floats at any 4-byte
+ * address; each has a count of (matrix index, weight) pairs (three 4-byte arrays). The position (x, y, z, 1) and the
+ * normal (x, y, z, 0) go through each matrix of positive weight (0x3D38's order) and are summed by weight, from the
+ * vector at LS 0x0F20; the six floats go back in place at r24 (stride r38) by quadword inserts. hw55: blocks 0x07D0,
+ * 0x08D0, 0x09B0 had 29% of image 1's samples (2.5 million jobs in hw55's 1062 s; the rest is its put at 0x0A48).
+ * tools/native_jobs.py sends 0x06B0's inline copy (label 0x07B0) here; the loop's end goes on to the lifted 0x0A48 as
+ * the code does. The frame slots the loop writes (r1 + 0x20 to 0x50) get their last values. Registers: 0x0A48 reads
+ * r0, r1, r40, r42, r45, r46, which the loop leaves alone, and r2-r79 are the caller's scratch past the return. */
+#define J1(a) kfjob_00538D80_spu_func_##a
+void J1(000007B0_lifted)(spu_context* ctx);
+void J1(00000A48)(spu_context* ctx);
+
+static void img1_skin_native(spu_context* ctx)
+{
+    SPU_PC_HINT(ctx, 0x307B0);
+    if (spu_pref_ld(&ctx->gpr[14]) == 0) { SPU_DIRECT(ctx, 0xA48, J1(00000A48)); }
+    const u128 R1 = ctx->gpr[1];
+    const uint32_t sp = spu_pref_ld(&R1), base = spu_pref_ld(&ctx->gpr[13]);
+    uint32_t in = base, out = spu_pref_ld(&ctx->gpr[24]);
+    const uint32_t stride = spu_pref_ld(&ctx->gpr[38]), n = spu_pref_ld(&ctx->gpr[41]);
+    uint32_t cnt_p = spu_pref_ld(&ctx->gpr[10]) + base;
+    uint32_t idx_p = spu_pref_ld(&ctx->gpr[15]) + base;
+    uint32_t wt_p = spu_pref_ld(&ctx->gpr[6]) + base;
+    const uint32_t mats = spu_pref_ld(&ctx->gpr[31]);
+    const u128 one = spu_ilhu(0x3F80), zero = spu_fsmbi(0x0), izero = spu_il(0);
+    const u128 c0 = spu_cwd(R1, 0), c4 = spu_cwd(R1, 4), c8 = spu_cwd(R1, 8), c12 = spu_cwd(R1, 12);
+    img4_mat m;
+    m.mx = spu_ila(0x10203);
+    m.my = spu_iohl(spu_ilhu(0x405), 0x607);
+    m.mz = spu_iohl(spu_ilhu(0x809), 0xA0B);
+    m.mw = spu_iohl(spu_ilhu(0xC0D), 0xE0F);
+    u128 pos4 = spu_ls_read128(ctx, sp + 0x20u), nrm4 = spu_ls_read128(ctx, sp + 0x30u), last_p = pos4, last_n = nrm4;
+    int any_w = 0;
+    for (uint32_t i = 0;;) {
+        /* 0x07D8 */
+        const u128 qin = nf_u32q(in);
+        pos4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in), qin), pos4, c0);
+        pos4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in + 4u), spu_ai(qin, 4)), pos4, c4);
+        pos4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in + 8u), spu_ai(qin, 8)), pos4, c8);
+        pos4 = spu_shufb(one, pos4, c12);
+        nrm4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in + 12u), spu_ai(qin, 12)), nrm4, c0);
+        nrm4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in + 16u), qin), nrm4, c4);
+        nrm4 = spu_shufb(spu_rotqby(spu_ls_read128(ctx, in + 20u), spu_ai(qin, 20)), nrm4, c8);
+        nrm4 = spu_shufb(zero, nrm4, c12);
+        u128 accp = spu_ls_read128(ctx, 0xF20u), accn = accp;
+        const u128 cq = spu_rotqby(spu_ls_read128(ctx, cnt_p), nf_u32q(cnt_p));
+        const uint32_t cnt = spu_pref_ld(&cq);
+        if (cnt) {
+            for (uint32_t j = 0; j != cnt; j++) {   /* 0x08D0 */
+                const u128 iq = spu_rotqby(spu_ls_read128(ctx, idx_p), nf_u32q(idx_p));
+                const u128 w = spu_rotqby(spu_ls_read128(ctx, wt_p), nf_u32q(wt_p));
+                idx_p += 4u;
+                wt_p += 4u;
+                if (!i4_pref(spu_fcgt(w, izero))) continue;
+                const uint32_t mat = mats + (spu_pref_ld(&iq) << 6);
+                for (uint32_t k = 0; k < 4u; k++) m.r[k] = spu_ls_read128(ctx, mat + 16u * k);
+                const u128 ws = spu_shufb(w, w, m.mx);
+                last_p = img4_vecmat_m(&m, pos4);
+                accp = spu_fma(last_p, ws, accp);
+                last_n = img4_vecmat_m(&m, nrm4);
+                accn = spu_fma(last_n, ws, accn);
+                any_w = 1;
+            }
+        }
+        /* 0x09B0 */
+        const u128 qo = nf_u32q(out);
+        const u128 o0 = spu_cwd(qo, 0), o4 = spu_cwd(qo, 4), o8 = spu_cwd(qo, 8), o12 = spu_cwd(qo, 12);
+        spu_ls_write128(ctx, out, spu_shufb(accp, spu_ls_read128(ctx, out), o0));
+        spu_ls_write128(ctx, out + 4u, spu_shufb(spu_rotqbyi(accp, 4), spu_ls_read128(ctx, out + 4u), o4));
+        spu_ls_write128(ctx, out + 8u, spu_shufb(spu_rotqbyi(accp, 8), spu_ls_read128(ctx, out + 8u), o8));
+        spu_ls_write128(ctx, out + 12u, spu_shufb(accn, spu_ls_read128(ctx, out + 12u), o12));
+        spu_ls_write128(ctx, out + 16u, spu_shufb(spu_rotqbyi(accn, 4), spu_ls_read128(ctx, out + 16u), o0));
+        spu_ls_write128(ctx, out + 20u, spu_shufb(spu_rotqbyi(accn, 8), spu_ls_read128(ctx, out + 20u), o4));
+        i++;
+        cnt_p += 4u;
+        if (i == n) break;
+        in += stride;
+        out += stride;
+    }
+    spu_ls_write128(ctx, sp + 0x20u, pos4);
+    spu_ls_write128(ctx, sp + 0x30u, nrm4);
+    if (any_w) {
+        spu_ls_write128(ctx, sp + 0x40u, last_p);
+        spu_ls_write128(ctx, sp + 0x50u, last_n);
+    }
+    SPU_DIRECT(ctx, 0xA48, J1(00000A48));
+}
+
+void J1(000007B0)(spu_context* ctx)
+{
+    const int m = nf_m(NF_SKIN1);
+    s_nf_calls[NF_SKIN1]++;
+    if (m == 0) { J1(000007B0_lifted)(ctx); return; }
+    if (m == 2) { nf_verify_whole(ctx, NF_SKIN1, img1_skin_native, J1(000007B0_lifted)); return; }
+    img1_skin_native(ctx);
 }
