@@ -3263,7 +3263,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..378ede26 100644
+index f922b745..a68e5afb 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3435,7 +3435,7 @@ index f922b745..378ede26 100644
              }
          }
      }
-@@ -1467,18 +1591,421 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1591,422 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3785,25 +3785,26 @@ index f922b745..378ede26 100644
 +        static int s_sound_ab = -1;   /* hw53: F360_SOUND_AB=0 keeps the sound engine on */
 +        /* hw54: off unless F360_SOUND_AB=1: hw53 answered it (the level ~11 -> ~15 frames a second without it) */
 +        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = e && *e == '1'; }
-+        /* hw59: mode 2 in turns with 0: the job worker on hardware thread 1, the main thread's core, takes no jobs
-+         * (cellSpurs.c jc_pool_worker). F360_HW1_AB=0 turns it off; the console's default is on, the PC's off. */
++        /* hw59: mode 2 in turns with 0: the job worker on hardware thread 1 out (no difference). hw60: mode 2 walks the
++         * job chain on the main thread, as hw59 did (cellSpurs.c jc_async_kick), against the walker's thread of its own.
++         * F360_JC_AB=0 turns it off; the console's default is on, the PC's off. */
 +        static int s_hw1_ab = -1;
 +        if (s_hw1_ab < 0) {
-+            const char* e = getenv("F360_HW1_AB");
++            const char* e = getenv("F360_JC_AB");
 +#if defined(F360_XSDK)
 +            s_hw1_ab = !(e && *e == '0');
 +#else
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "the worker beside the main thread out" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the chain walked on the main thread" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
 +        if (s_ab_t0) { s_ab_ms[m] += now - s_ab_t0; s_ab_fr[m] += fr - s_ab_f0; }
 +        s_ab_t0 = now; s_ab_f0 = fr;
 +        char d[480];
-+        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] the A/B's turn these 10 s: %s (hw59); so far:", k_ab_name[m]);
++        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] the A/B's turn these 10 s: %s (hw60); so far:", k_ab_name[m]);
 +        for (int k = 0; k < 3 && n < sizeof d; k++) {
 +            if (!s_ab_ms[k]) continue;
 +            const double s = (double)s_ab_ms[k] / 1000.0;
@@ -3857,7 +3858,7 @@ index f922b745..378ede26 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2210,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2211,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

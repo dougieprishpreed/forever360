@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..2f002b4a 100644
+index b09220e2..55898b9b 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4432 @@
+@@ -1,3774 +1,4608 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6682,30 +6682,24 @@ index b09220e2..2f002b4a 100644
 +    }
 +}
 +
-+/* forever360 (hw59): the A/B's mode 2 (spu_workload.c, F360_HW1_AB): the worker on hardware thread 1 takes no jobs.
-+ * That hardware thread shares its core with the main thread's (0), and hw58's main thread spent ~28 ms a frame in the
-+ * game's own code, against ~20 in hw43's [where]: whether the worker there slows the main thread more than its jobs help
-+ * it. On the PC (no placement) worker 3 stands in for it. */
++/* forever360 (hw59): the A/B's mode 2 sat the worker on hardware thread 1 out (no difference in hw59's level: 16.2
++ * frames a second in, 15.6 out); hw60's mode 2 walks the chain on the main thread (jc_async_kick). */
 +extern volatile int g_f360_ab_mode;
 +static DWORD WINAPI jc_pool_worker(LPVOID p)
 +{
 +    const unsigned id = (unsigned)(uintptr_t)p;
 +#if defined(F360_XSDK)
 +    extern unsigned f360_thread_place_hw(unsigned role);
-+    const int beside_main = f360_thread_place_hw(6u) == 1u;   /* F360_HW_JOB; first, before any SPU run's setjmp */
-+#else
-+    const int beside_main = id == 3u;
++    (void)f360_thread_place_hw(6u);   /* F360_HW_JOB; first, before any SPU run's setjmp */
 +#endif
 +    ps3_thread_name("spurs job %u", id);
 +    { extern void spurs_job_set_spu_num(uint32_t n); spurs_job_set_spu_num(id); }
 +    { extern void spu_stack_track_self(void); spu_stack_track_self(); }   /* its depth at exit, on the test host */
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    for (;;) {
-+        for (;;) {   /* hw59: out in the A/B's mode 2, it looks again every 50 ms (the mode turns each 10 s) */
-+            const int out = beside_main && g_f360_ab_mode == 2;
-+            if (!out && (s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail)) break;
-+            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, out ? 50u : INFINITE, 0);
-+        }
++        /* hw59's A/B sat this worker out in mode 2 on the main thread's core: the same frame rate either way (hw60) */
++        while (!(s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail))
++            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
 +        if (s_jcp.next < s_jcp.count) {   /* an open list first: its walker waits for all of it */
 +            const u32 k = s_jcp.next++;
 +            const u32 ea = s_jcp.base + k * s_jcp.stride, stride = s_jcp.stride, idx = s_jcp.first_idx + k;
@@ -7139,7 +7133,7 @@ index b09220e2..2f002b4a 100644
 + * last walk ended are exactly what that walk ran (each command word, a JOB's descriptor, a JOBLIST's header and
 + * descriptors, hashed as they stood when it ended) and the END there has been overwritten, it carries on from there.
 + * Anything else (a rebuilt chain, nothing appended, CALL/RET/GUARD/ABORT on the way) walks from the entry as before. */
-+typedef struct { int valid; u32 steps, end_pc; u64 hash; } jc_resume_t;
++typedef struct { int valid; u32 steps, end_pc; u64 hash; int coalesce; } jc_resume_t;   /* hw60: coalesce */
 +static jc_resume_t s_jc_resume[MAX_JOBCHAINS];
 +enum { JC_END_EXT = 7 | (15 << 3) };
 +
@@ -7164,7 +7158,9 @@ index b09220e2..2f002b4a 100644
 +}
 +
 +/* The pc to carry on from, or 0 for a walk from the entry (above). */
-+static u32 jc_resume_pc(u32 entry_ea, u32 size_desc, const jc_resume_t* rs, u32* steps_out, u64* hash_out)
++/* hw60: *same_out = 1 when the chain is exactly as the last walk left it (the prefix the same, its END still there) */
++static u32 jc_resume_pc(u32 entry_ea, u32 size_desc, const jc_resume_t* rs, u32* steps_out, u64* hash_out,
++                        int* same_out)
 +{
 +    if (!rs || !rs->valid) return 0;
 +    u32 pc = entry_ea, steps = 0;
@@ -7178,7 +7174,10 @@ index b09220e2..2f002b4a 100644
 +        pc = (op == 1 || op == 3) ? (u32)(cmd & ~7ull) : pc + 8;
 +    }
 +    if (h != rs->hash || pc != rs->end_pc) return 0;
-+    if ((vm_read64(pc) & 127) == JC_END_EXT) return 0;   /* nothing appended: a run from the entry, as stopped */
++    if ((vm_read64(pc) & 127) == JC_END_EXT) {           /* nothing appended: a run from the entry, as stopped */
++        if (same_out) *same_out = 1;
++        return 0;
++    }
 +    *steps_out = steps;
 +    *hash_out = h;
 +    return pc;
@@ -7215,7 +7214,11 @@ index b09220e2..2f002b4a 100644
 +    u32 steps = 0;
 +    u64 h = 0xCBF29CE484222325ull;
 +    int plain = 1;                                        /* no CALL/RET/GUARD seen: a resume point is safe */
-+    u32 from = rs ? jc_resume_pc(entry_ea, size_desc, rs, &steps, &h) : 0;
++    int same = 0;
++    u32 from = rs ? jc_resume_pc(entry_ea, size_desc, rs, &steps, &h, &same) : 0;
++    /* forever360 (hw60): a run asked for while the walker walked, whose walk took everything there was (the PS3's
++     * running chain takes a kick as nothing more to do; a walk from the entry would run every job again) */
++    if (same && rs->coalesce) { extern unsigned g_jc_coalesced; g_jc_coalesced++; return; }
 +    if (rs) rs->valid = 0;
 +    if (from) pc = from;
 +    /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
@@ -7424,6 +7427,176 @@ index b09220e2..2f002b4a 100644
 +    jc_signal_done(s_jobchains[i].jc_ea, -1);
 +}
 +
++/* forever360 (hw60): SPURS_JC_ASYNC=1, the chain walked by a thread of its own, as the PS3's SPUs take a chain's commands
++ * while the PPU goes on. hw59's console: the main thread spent 34-42% of its time inside cellSpursRunJobChain (~93 runs a
++ * frame: the list jobs it took itself, its waits at SYNCs 0.5-0.8 s and at lists' ends ~0.6 s a 10 s, ~1 s of resume
++ * hashes and set-up), and the frame rate came near the game's 30 only where few objects were on screen. Run marks the
++ * chain pending and returns; the walker (F360_HW_CHAIN: hardware thread 1 on the console, below the game's own threads
++ * there and above the job worker) walks it on from where the last walk ended (jc_resume_pc). A run during a walk that
++ * took everything asks for nothing more (jc_resume_t.coalesce). A run whose chain holds a job of a binary
++ * SPURS_JC_SYNC_BINS names (default the loader's item copies, image 10, binary 0x563200, which the game reads straight
++ * after the run: hw06) is walked before Run returns, on the running thread, as SPURS_JC_SYNC did every run: once the
++ * walker has stopped. The A/B's mode 2 (spu_workload.c) walks every run on the running thread, as hw59 did. */
++unsigned g_jc_coalesced;
++static unsigned s_jca_walks, s_jca_kicks, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans, s_jca_wakes;
++static unsigned long long s_jca_steps;
++static double s_jca_walk_t, s_jca_scan_t, s_jca_last;
++static struct { SRWLOCK lock; CONDITION_VARIABLE wake; volatile long asleep, started; } s_jcw[MAX_JOBCHAINS];
++enum { JC_SYNC_BINS = 8 };
++static int s_jcs_nbins = -1;
++static u32 s_jcs_bins[JC_SYNC_BINS];
++
++static int jc_async_walk_on(void)
++{
++    static int s_on = -1;
++    if (s_on < 0) {
++        const char* e = getenv("SPURS_JC_ASYNC");
++        s_on = e && *e && *e != '0';
++        printf("[cellSpurs] SPURS_JC_ASYNC: the job chain %s\n", s_on ? "walked by a thread of its own (hw60)"
++                                                                       : "walked by the thread that runs it");
++    }
++    return s_on;
++}
++static int jc_sync_bin(u32 bin)
++{
++    if (s_jcs_nbins < 0) {
++        int n = 0;
++        const char* e = getenv("SPURS_JC_SYNC_BINS");
++        if (!e) e = "0x00563200";
++        while (*e && n < JC_SYNC_BINS) {
++            char* end = NULL;
++            const unsigned long v = strtoul(e, &end, 0);
++            if (end == e) break;
++            if (v) s_jcs_bins[n++] = (u32)v & ~1u;
++            e = (*end == ',') ? end + 1 : end;
++        }
++        s_jcs_nbins = n;
++    }
++    bin &= ~1u;
++    for (int k = 0; k < s_jcs_nbins; k++) if (s_jcs_bins[k] == bin) return 1;
++    return 0;
++}
++/* Whether the chain from its entry to its END holds a job SPURS_JC_SYNC_BINS names: NEXT and RESET_PC followed, at most
++ * 4096 commands. A CALL, RET, ABORT or anything the walk can't see the end of counts as holding one (walked here, as
++ * before hw60). Reads only command words and job headers' binaries: ~1-2 reads a command, no hashing. */
++static int jc_holds_sync_job(u32 entry_ea)
++{
++    u32 pc = entry_ea, steps = 0;
++    int r = 1;
++    for (; steps < 4096u; steps++) {
++        const u64 cmd = vm_read64(pc);
++        const u32 op = (u32)(cmd & 7);
++        if (cmd != 0 && op == 0) {                        /* JOB */
++            if (jc_sync_bin(vm_read32((u32)(cmd & ~7ull) + 4u))) break;
++            pc += 8; continue;
++        }
++        if (op == 1 || op == 3) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC, NEXT */
++        if (op == 6) {                                    /* JOBLIST */
++            const u32 jl = (u32)(cmd & ~7ull), n = vm_read32(jl), sz = vm_read32(jl + 4), arr = (u32)vm_read64(jl + 8);
++            int hit = 0;
++            if (arr && sz >= JH_SIZE)
++                for (u32 k = 0; k < n && k < 4096u && !hit; k++) hit = jc_sync_bin(vm_read32(arr + k * sz + 4u));
++            if (hit) break;
++            pc += 8; continue;
++        }
++        if (op == 7) {
++            const u32 ext = (u32)(cmd & 127);
++            if (ext == JC_END_EXT) { r = 0; break; }
++            if (ext == (7 | (1 << 3))) { pc += 8; continue; }   /* GUARD */
++            break;                                        /* RET, ABORT, other */
++        }
++        if (op == 4) break;                               /* CALL */
++        pc += 8;                                          /* NOP, SYNC, LWSYNC, FLUSH */
++    }
++    s_jca_scans++;
++    s_jca_steps += steps;
++    return r;
++}
++static void jc_async_report(void)
++{
++    const double now = jc_now();
++    if (now - s_jca_last < 10.0) return;
++    if (s_jca_last > 0.0)
++        fprintf(stderr, "[jobprof] the chain's runs these 10 s (hw60): %u kicked to its walker, which walked %u times "
++                "(%.2f s) and found nothing new %u times; %u walked on the running thread for the loader's jobs, %u for "
++                "the A/B; %u scans, %.1f commands a scan, %.2f s; the walker woken from sleep %u times\n",
++                s_jca_kicks, s_jca_walks, s_jca_walk_t, g_jc_coalesced, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans,
++                s_jca_scans ? (double)s_jca_steps / s_jca_scans : 0.0, s_jca_scan_t, s_jca_wakes);
++    s_jca_kicks = s_jca_walks = g_jc_coalesced = s_jca_sync_bins = s_jca_sync_ab = s_jca_scans = s_jca_wakes = 0;
++    s_jca_steps = 0;
++    s_jca_walk_t = s_jca_scan_t = 0.0;
++    s_jca_last = now;
++}
++static DWORD WINAPI jc_walker(LPVOID p)
++{
++    const int i = (int)(intptr_t)p;
++#if defined(F360_XSDK)
++    { extern unsigned f360_thread_place_hw(unsigned role); (void)f360_thread_place_hw(10u); }   /* F360_HW_CHAIN, first */
++#endif
++    ps3_thread_name("spurs jc walker %d", i);
++    { extern void spu_stack_track_self(void); spu_stack_track_self(); }
++    int during = 0;   /* the pending run came while this thread walked */
++    for (;;) {
++        if (__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST)) {
++            while (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) != 0) Sleep(1);   /* a walk here */
++            const long had = _InterlockedExchange(&s_jc_pending[i], 0);
++            if (had) {
++                const double t0 = jc_now();
++                s_jc_resume[i].coalesce = during;
++                jc_execute(s_jobchains[i].entry_ea, s_jobchains[i].jc_ea, s_jobchains[i].size_desc, &s_jc_resume[i]);
++                s_jc_resume[i].coalesce = 0;
++                s_jca_walks++;
++                s_jca_walk_t += jc_now() - t0;
++            }
++            __atomic_store_n(&s_jobchains[i].running, 0, __ATOMIC_SEQ_CST);
++            if (had) jc_signal_done(s_jobchains[i].jc_ea, -1);
++            during = had != 0;
++            jc_async_report();
++            continue;
++        }
++        during = 0;
++        AcquireSRWLockExclusive(&s_jcw[i].lock);
++        __atomic_store_n(&s_jcw[i].asleep, 1, __ATOMIC_SEQ_CST);
++        if (!__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST)) {
++            SleepConditionVariableSRW(&s_jcw[i].wake, &s_jcw[i].lock, 20u, 0);
++            s_jca_wakes++;
++        }
++        __atomic_store_n(&s_jcw[i].asleep, 0, __ATOMIC_SEQ_CST);
++        ReleaseSRWLockExclusive(&s_jcw[i].lock);
++    }
++    return 0;
++}
++/* Run's half: 1 when the walker takes this run, 0 when it is walked here (above). */
++static int jc_async_kick(int i)
++{
++    extern volatile int g_f360_ab_mode;
++    if (!jc_async_walk_on()) return 0;
++    if (g_f360_ab_mode == 2) { s_jca_sync_ab++; return 0; }
++    {
++        const double t0 = jc_now();
++        const int holds = jc_holds_sync_job(s_jobchains[i].entry_ea);
++        s_jca_scan_t += jc_now() - t0;
++        if (holds) { s_jca_sync_bins++; return 0; }
++    }
++    if (!__atomic_load_n(&s_jcw[i].started, __ATOMIC_ACQUIRE)) {
++#if defined(F360_XSDK)
++        const unsigned stack = 2u << 20;   /* committed whole on the console (jc_pool_workers) */
++#else
++        const unsigned stack = 16u << 20;
++#endif
++        if (!CreateThread(NULL, stack, jc_walker, (LPVOID)(intptr_t)i, 0, NULL)) return 0;
++        __atomic_store_n(&s_jcw[i].started, 1, __ATOMIC_RELEASE);
++    }
++    s_jca_kicks++;
++    _InterlockedExchange(&s_jc_pending[i], 1);
++    if (__atomic_load_n(&s_jcw[i].asleep, __ATOMIC_SEQ_CST)) {
++        AcquireSRWLockExclusive(&s_jcw[i].lock);
++        WakeConditionVariable(&s_jcw[i].wake);
++        ReleaseSRWLockExclusive(&s_jcw[i].lock);
++    }
++    return 1;
++}
++
 +static s32 jc_start(u64 jc_ea, const char* who)
 +{
 +    static int s_off = -1;
@@ -7438,7 +7611,10 @@ index b09220e2..2f002b4a 100644
 +            jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
 +        }
 +        if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
-+        if (jc_sync_on()) { jc_walk_here(i); return CELL_OK; }   /* forever360, above */
++        if (jc_sync_on()) {   /* forever360, above; hw60: the walker's thread unless walked here */
++            if (!jc_async_kick(i)) jc_walk_here(i);
++            return CELL_OK;
++        }
 +        /* Coalesce: a chain already being walked must not start twice. */
 +        if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
 +            HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
@@ -7504,7 +7680,7 @@ index b09220e2..2f002b4a 100644
 +     * so that frame's data was never written at all. */
 +    for (int i = 0; i < MAX_JOBCHAINS; i++) {
 +        if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
-+        while (s_jobchains[i].running) {
++        while (s_jobchains[i].running || s_jc_pending[i]) {   /* forever360 (hw60): a run the walker has yet to take */
 +#ifdef _WIN32
 +            Sleep(0);
 +#else

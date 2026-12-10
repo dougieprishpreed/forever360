@@ -556,6 +556,10 @@ unsigned f360_thread_place_hw(unsigned role)
      * core's other thread, the renderer's walk, spent ~24 ms on each new picture's texture: decode 26.8 ms, conversion
      * 13.4, ~13 pictures a second shown. */
     case F360_HW_MOVIE:   hw = 0; break;
+    /* hw60: the job chain's walker on 1, below the game's threads there (t10, t11: the render thread's per-frame finish
+     * must not wait out a 20 ms turn) and above the job worker (-2). F360_JC_HW=<n> puts it elsewhere. */
+    case F360_HW_CHAIN: { const char* e = getenv("F360_JC_HW");
+                          hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 1u; break; }
     default:              hw = 5; break;
     }
     const NTSTATUS st = xsdk_thread_move(hw);
@@ -564,6 +568,7 @@ unsigned f360_thread_place_hw(unsigned role)
      * (t11), which does the per-frame "finish" the main thread waits for (hw22: 14-26% of the main thread), woke
      * into a busy worker's turn. A worker yields to them now; on 3 it shares with nothing. */
     if (role == F360_HW_JOB) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, NULL);
+    if (role == F360_HW_CHAIN) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -1, NULL);   /* hw60 */
     f360_watch_register("role", role);
     /* the stack's alignment too: GCC keeps vector spills at r1 + 16n (the SPU helpers' VMX forms spill a lot) */
     if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)

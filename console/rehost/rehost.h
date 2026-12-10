@@ -106,7 +106,8 @@ enum { F360_HW_GUEST = 1, F360_HW_RENDER = 2, F360_HW_SPU = 3, F360_HW_SERVICE =
        F360_HW_JOB = 6 /* hw22: the SPURS job list workers (cellSpurs.c jc_pool_worker) */,
        F360_HW_BACKEND = 7 /* hw34: the draw engine's backend (rsx_be_thread.c) */,
        F360_HW_SAMPLER = 8 /* hw36: the SPU task sampler (spu_workload.c), ~1 us a ms */,
-       F360_HW_MOVIE = 9 /* hw38: cellSail's decoder thread (libs/codec/cellSail.c); hw39: hardware thread 0 */ };
+       F360_HW_MOVIE = 9 /* hw38: cellSail's decoder thread (libs/codec/cellSail.c); hw39: hardware thread 0 */,
+       F360_HW_CHAIN = 10 /* hw60: the SPURS job chain's walker (cellSpurs.c jc_walker) */ };
 void f360_thread_place(unsigned role);
 /* A CPU fault logs where it happened and ends the title (rehost_xsdk.c); xsdk has no handler of its own. */
 void rh_install_fault_handler(void);

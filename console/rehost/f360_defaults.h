@@ -25,6 +25,9 @@ static const char* const k_f360_env_defaults[][2] = {
      * The loader copies each item out of its package with chain jobs and reads the copy right after the run (hw06:
      * the prince's items, a zeroed buffer, a fault at 0x94578 on the console). */
     { "SPURS_JC_SYNC", "1" },
+    /* cellSpurs.c jc_async_kick (hw60): the walk on a thread of its own, Run returning at once, except for a chain that
+     * holds a job SPURS_JC_SYNC_BINS names (default the loader's item copies, 0x563200), walked as SPURS_JC_SYNC says. */
+    { "SPURS_JC_ASYNC", "1" },
     /* cellSpurs.c jc_async_eligible: the job binaries that run beside the walk (with SPURS_JOB_WORKERS), as the PS3's
      * SPUs take a chain's jobs while the PPU goes on; a SYNC in the chain waits for them. hw22: images 5 and 4 (these
      * binaries) were ~42% of the main thread, and the game reads their work through its event flags. Not the loader's

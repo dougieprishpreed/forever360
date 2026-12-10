@@ -2,6 +2,98 @@
 
 Newest first.
 
+## 2026-12-10: hw60 staged (the job chain walked off the main thread; the kept index runs on the console)
+
+The user, on hw59's console run: the gain was only a few frames a second, but the average is dragged down where a complex
+part of the level is in view; facing a wall or fewer objects it feels nearly 30. Passed on a porter's advice (from
+Dreamcast work): don't hold out for bit-exact numbers; approximations with tiny error are fine in a game, and the gains can
+be large. Katamari is a simple game; native rewrites and 360-specific optimisations should change neither play nor looks.
+
+**hw59's console run (work/hw59/console):**
+
+- **The A/B (the job worker beside the main thread in or out):** gameplay windows from 130 s, 16.2 frames a second in (9
+  windows), 15.6 out (8): no difference. Dropped; the worker stays in.
+- **Image 5** at 0.53-0.59 ms a job (hw58 1.23-1.30), 2.0-3.4 s a 10 s, 85-89% of its samples in the native loop, ~137
+  objects a job, "GETs through the channel 0, jobs left lifted 0".
+- **The frame rate follows the draws a frame:** the walk tops out at ~12-14,000 draws a second (1,222 draws a frame:
+  11.7 frames a second; 484: 20.2). In the busy views the walk is busy 70-95% of the time, ~65 us a draw all told (600
+  flips at 932 draws a flip: 25.0 s in the draws, of it vertex fetch 8.7 (the program's inputs 2.15, references 3.47,
+  plan 2.90), textures 3.6, the backend's draw 4.3; 12.5 s outside them, ~21 ms a flip: ~98,500 method words a flip,
+  ~45,000 plain runs at 1.1 words a run).
+- **The index cache was off on the console:** "index runs kept: 0 taken again" (hw47 left it out with inaccessible
+  pages); the index scan alone 5.8-7.0% of the walk's samples.
+- **The main thread (t1) a 10 s:** cellSpursRunJobChain 34-42%, syscalls 16-30% (its semaphore wait on the walk 6-17%),
+  game code 35-42%. Inside the chain: waits at SYNCs 0.5-0.8 s, at lists' ends 0.6 s, its own jobs ~1.7 s, ~1 s more in
+  the walk's own work (resume hashes, set-up; ~60 us a run at ~93 runs a frame).
+- **The GPU:** 33-41 ms a present (two tiled two-colour 1280x720 passes of 12.3 and 8.7 ms, full-screen passes ~14 ms):
+  not the limit yet, but near 27 frames a second's worth.
+- **The sound engine:** 4.6 s of work a 10 s, waiting 57% of its samples; DMA 214 MB a 10 s (hw54 730).
+
+**In hw60:**
+
+- **The job chain walked by a thread of its own** (cellSpurs.c jc_async_kick, jc_walker; SPURS_JC_ASYNC=1 in
+  f360_defaults.h): Run marks the chain pending and returns at once; the walker (rehost_xsdk.c F360_HW_CHAIN: hardware
+  thread 1, priority -1, below the game's threads there and above the job worker; F360_JC_HW=<n> moves it) walks on from
+  where the last walk ended. A run that came while the walker walked, when that walk already took everything (the prefix
+  the same, the END still in place), asks for nothing more: on the PS3 a kick to a running chain is nothing more to do, and
+  a walk from the entry would run every job again (jc_resume_t.coalesce). The loader's item copies (image 10, binary
+  0x563200, read straight after the run: hw06) still run before Run returns: Run scans the chain from its entry to its
+  END (command words and job headers' binaries only, no hashing) and walks it on the running thread, once the walker has
+  stopped, when it holds one (SPURS_JC_SYNC_BINS names the binaries). Join waits for a pending run too. The walker's wake
+  is atomic flags, the lock taken only when it sleeps (xsdk's rwlock is a mutex and a broadcast).
+- **The A/B, mode 2: the chain walked on the main thread** (as hw59), in turns of 10 s with the walker's thread once the
+  first level plays (spu_workload.c; F360_JC_AB=0 turns it off; the PC's default is off). "[spuprof] the A/B's turn these
+  10 s: <as built | the chain walked on the main thread> (hw60)". "[jobprof] the chain's runs these 10 s (hw60): N kicked
+  to its walker, which walked N times (T s) and found nothing new N times; N walked on the running thread for the
+  loader's jobs, N for the A/B; N scans, C commands a scan, T s; the walker woken from sleep N times".
+- **The kept index runs with inaccessible pages** (rsx_draw_engine.c dc_fused_index_cached): a miss takes the token
+  first, then reads the run between eng_wt_peek and eng_wt_peek_end (the texture check's way); a hit reads nothing of the
+  guest's. Two ways of 2,048 sets (hw43's 1,024 direct-mapped slots collided at ~500-900 runs a frame), the older way
+  given up, 2 MB of indices at most. The PC with the console's tracked window (F360_WT_NOACCESS=1, pc60a) still kept
+  none: this game's index buffers are in main memory, outside RSX local memory, so the tracking never watches them.
+  Those runs are kept by six sampled words (the first, the last, four between) and read in full every 32nd use; a run
+  rewritten in place with those six words unchanged would draw as before for at most 32 uses (an index buffer is a
+  model's, written once). F360_IXC_SAMPLED=0 turns it off. pc60b: 224,411 runs taken again and 9,675 read in 600
+  flips (96%), 67 KB kept. "index runs kept: N taken again (N by sampled words), N read (N through opened pages; K KB
+  kept)".
+- **Plain runs** (rsx_dispatch.c): the run's effect test from a table of plain-run lengths (one load, where it walked the
+  run's methods' bits), and the FIFO's lines ahead prefetched in rsx_dispatch_plain_follow, as the walk's loop does.
+- The hw59 A/B (the worker beside the main thread out) removed.
+
+**On the approximation advice:** the console already runs the SPU code's floats as the Xenon's own VMX floats (since
+hw25, SPU_VMX_APPROX_FLOAT: an estimate and one Newton step, as RPCS3 does by default, not the SPU's bit-exact tables) and
+its doubles as the host's (hw43b), the native job code included. What holds the frame now is not arithmetic: it is the
+renderer's per-draw bookkeeping (method words, state, vertex and index handling) and the main thread's chain walk, which
+are exactness of a different kind (whether a draw is drawn right). Approximations stay welcome where they pay; the next
+candidates are in the GPU's two tiled passes (a slightly smaller render size that fits eDRAM in one tile).
+
+**Not done, and why:**
+- Image 5's loop in raw VMX: already on approximate floats; ~3 s a 10 s on the workers, off the main thread now.
+- The fetch plan kept across different vertex offsets (set up anew for 80% of draws, ~5 us each), and the fragment
+  program's constants (~2.8 us a draw): next, with the walk's next profile.
+- The sound engine's FFT: the engine waits 57% of its samples; it doesn't hold the frame.
+
+**Read first in hw60's log** (work/sum60.py <log> prints each 10 s and the A/B's two halves):
+
+- The A/B: frames a second in the two halves ("as built": the walker's thread; "the chain walked on the main thread":
+  as hw59), and t1's cellSpursRunJobChain share in each (hw59 34-42%).
+- [jobprof] "the chain's runs these 10 s (hw60)": walks, the walker's seconds, "found nothing new", the loader's runs
+  walked in place (should be ~0 in play), commands a scan.
+- "index runs kept: N taken again (N by sampled words)": most draws' runs should be taken again; the [where] index scan
+  share (hw59 5.8-7.0%) should fall.
+- [where] the walk's shares: "plain runs one after another" (hw59 8.3%).
+
+**PC checks (the tutorial route, hidden, F360_WT_NOACCESS=1 as the console's window):** pc60a (150 s, the async walker:
+~4,700 runs a 10 s kicked to it, ~3,100 walks, ~560 found nothing new; the loader's runs walked in place at the scene
+load, 0 in play; ~22-45 commands a scan, under 0.01 s a 10 s; through to flip 9,000, no halts); pc60b (the sampled
+index runs: 96% taken again); pc60c (120 s, captures 2,700-4,200: the load, RoboKing's assembly instructions, the
+tutorial text and the pause menu drawn right; the route's START presses pause the room, as in pc57h/pc58r). PC times are
+not a guide to the console's.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 91a2dc2b0567cffa91af1bb2cb0ee6c1cb3ce03e (8,458,240 bytes; work/hw60).
+Patches 0003, 0006 and 0007 regenerated (the old ones in work/*-before-hw60.patch); all ten reverse-apply, 86 of 86
+files.
+
 ## 2026-12-10: hw59 staged (image 5's object loop native; an A/B of the job worker beside the main thread)
 
 The user, on hw58's console run: a major improvement; the sound smooth and continuous, the song playing through
