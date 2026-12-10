@@ -3862,7 +3862,7 @@ index f922b745..775fa566 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..6b01275e 100644
+index 9beb8932..b0717340 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -4034,7 +4034,7 @@ index 9beb8932..6b01275e 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +485,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +485,10 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -4042,9 +4042,11 @@ index 9beb8932..6b01275e 100644
 -    spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
 -    { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
 -    free(ls);
-+    spu_mfc_release(ctxp);
-+    spu_coh_unregister(ctxp);   /* stack local: out of the reserver set */
-+    { extern void spu_mfc_release(spu_context*); spu_mfc_release(ctxp); }
++    /* forever360 (hw58): the engine kept for the runner's next job, put back to a new one's state (spu_mfc_job_end:
++     * the release, twice, took the claim lock and sent every runner's next MFC access the long way); the reserver
++     * set's lock only for a context in it (coh_listed: set by this thread when it reserved) */
++    { extern void spu_mfc_job_end(spu_context*); spu_mfc_job_end(ctxp); }
++    if (__atomic_load_n(&ctxp->coh_listed, __ATOMIC_RELAXED)) spu_coh_unregister(ctxp);   /* stack local: out of the reserver set */
      return 0;
  }
 diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c

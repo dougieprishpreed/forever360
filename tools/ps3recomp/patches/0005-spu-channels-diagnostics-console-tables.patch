@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 84b7ac96..5071bc7b 100644
+index 84b7ac96..a95827ee 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -19,6 +19,7 @@
@@ -29,7 +29,68 @@ index 84b7ac96..5071bc7b 100644
  
  void spu_halt(spu_context* ctx)
  {
-@@ -613,6 +619,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+@@ -422,6 +428,7 @@ static DWORD WINAPI spu_pcsample_thread(LPVOID p)
+  * pointer with a generation published by concurrent cleanup. Saturation disables
+  * hits permanently rather than permitting a generation-wrap ABA. */
+ static _Atomic(uint64_t) s_mfc_cache_generation = 1;
++static uint32_t s_mfc_long_lookups, s_mfc_job_kept, s_mfc_job_released;   /* forever360 (hw58): spu_mfc_job_end */
+ static SPU_TLS struct {
+     spu_context* ctx;
+     mfc_engine* engine;
+@@ -470,6 +477,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
+           const char* e = getenv("SPU_PCSAMPLE");
+           if (e) CreateThread(NULL, 0, spu_pcsample_thread, (LPVOID)(uintptr_t)(atoi(e) * 1000), 0, NULL);
+       } }
++    __atomic_fetch_add(&s_mfc_long_lookups, 1u, __ATOMIC_RELAXED);   /* forever360 (hw58) */
+     AcquireSRWLockShared(&s_mfc_claim_lock);
+     for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
+         if (slot->ctx == ctx) {
+@@ -520,6 +528,44 @@ void spu_mfc_release(spu_context* ctx)
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+ }
+ 
++/* forever360 (hw58): a SPURS job's end on its runner. Jobs ended with spu_mfc_release (twice): the claim lock taken
++ * exclusive, the engine's slot freed and the lookup cache's generation bumped, so every runner's next MFC access (each
++ * job's first, and one after any other runner's job end) went through mfc_for's locks, and each job's first through a
++ * malloc. hw56b's level ran ~34,000 jobs a 10 s on five runners: image 1 (one PUT a job) took 75-110 us a command, its
++ * samples on the block issuing it, and the DMA blocks of images 2, 5 and 8 led theirs. A runner's context is a stack
++ * local at the same address job after job: its engine stays, put back to a new one's state (mfc_engine_init, as mfc_for
++ * makes one), with no lock taken and the generation left alone. It is found through the caches this thread filled with
++ * the generation unchanged (so its slot is live); else, or with SPU_MFC_JOB_KEEP=0, the release as before. A later
++ * context at the address finds the slot in that new state, as it would have found a new one. */
++void spu_mfc_job_end(spu_context* ctx)
++{
++    if (!ctx) return;
++    static int s_keep = -1;
++    if (s_keep < 0) { const char* e = getenv("SPU_MFC_JOB_KEEP"); s_keep = !(e && *e == '0'); }
++    if (s_keep && spu_mfc_cache_enabled()) {
++        const uint64_t g = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
++        mfc_engine* m = NULL;
++        if (g != UINT64_MAX) {
++            if (ctx->lean_eng && ctx->lean_gen == g) m = (mfc_engine*)ctx->lean_eng;
++            else if (s_mfc_recent.ctx == ctx && s_mfc_recent.generation == g) m = s_mfc_recent.engine;
++        }
++        if (m) {
++            mfc_engine_init(m);
++            __atomic_fetch_add(&s_mfc_job_kept, 1u, __ATOMIC_RELAXED);
++            return;
++        }
++    }
++    __atomic_fetch_add(&s_mfc_job_released, 1u, __ATOMIC_RELAXED);
++    spu_mfc_release(ctx);
++}
++/* hw58: the counts since the last call ([spuprof], each 10 s) */
++void spu_mfc_lookup_counts(uint32_t* long_lookups, uint32_t* kept, uint32_t* released)
++{
++    *long_lookups = __atomic_exchange_n(&s_mfc_long_lookups, 0u, __ATOMIC_RELAXED);
++    *kept = __atomic_exchange_n(&s_mfc_job_kept, 0u, __ATOMIC_RELAXED);
++    *released = __atomic_exchange_n(&s_mfc_job_released, 0u, __ATOMIC_RELAXED);
++}
++
+ /* Exit safety net for contexts unwound off a departing thread's stack.
+  * Pointer comparisons suffice: the abandoned context need not be readable. */
+ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
+@@ -613,6 +659,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                        int v = e ? atoi(e) : 0; s_at = e ? (v > 1 ? v : 40) : 0; }
        if (s_at) { static int _a=0; if (PS3_LOG_FIRST(_a, s_at))
          fprintf(stderr, "[atom] cmd=0x%02X ea=0x%08X (img=%d)\n", cmd, ea, ctx->image_id); } }
@@ -50,7 +111,7 @@ index 84b7ac96..5071bc7b 100644
      /* cri task (img22) atomic on the taskset: dump the loaded bitset line so we can
       * see if the task reads MY taskset (0x4005E000) with my READY bit, or elsewhere. */
      { static int s_ct=-1; if(s_ct<0) s_ct=getenv("SPU_ATOMTRACE")?1:0;
-@@ -979,7 +999,75 @@ static int channel_is_mfc(uint32_t ch)
+@@ -979,7 +1039,75 @@ static int channel_is_mfc(uint32_t ch)
  /* ===========================================================================
   * Channel write
   * ===========================================================================*/
@@ -126,7 +187,7 @@ index 84b7ac96..5071bc7b 100644
  {
      /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
       * worker that never issues an MFC command is either not being handed its
-@@ -991,7 +1079,6 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -991,7 +1119,6 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
            if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
                for (int i = 0; i < 128; i++) if (w[i])
                    fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
@@ -134,7 +195,7 @@ index 84b7ac96..5071bc7b 100644
  
      /* The MFC parameter channels only latch a value in the context (see
       * mfc_channel_write); the command write is what reaches the engine. Store
-@@ -1006,12 +1093,36 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -1006,12 +1133,36 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
      case MFC_WrTagMask: ctx->mfc_tag_mask = v;    return;
      default: break;
      }
@@ -171,7 +232,7 @@ index 84b7ac96..5071bc7b 100644
          mfc_channel_write(mfc_for(ctx), ctx, channel, v);
          /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
           * DMA completes synchronously, so the instant the program arms tag
-@@ -1147,7 +1258,7 @@ static int yz_ch_block(void)
+@@ -1147,7 +1298,7 @@ static int yz_ch_block(void)
  static void spu_resv_lost_poll(spu_context* ctx)
  {
      if (!(ctx->event_mask & 0x400u) || !ctx->resv_valid) return;
@@ -180,7 +241,7 @@ index 84b7ac96..5071bc7b 100644
      if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
          ctx->resv_valid = 0;
          SPU_EVENT_SET(ctx, 0x400u);
-@@ -1250,8 +1361,29 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+@@ -1250,8 +1401,29 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  /* ===========================================================================
   * Channel read (returns value in the preferred word slot)
   * ===========================================================================*/
@@ -210,7 +271,7 @@ index 84b7ac96..5071bc7b 100644
      spu_honour_stop_request(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
        if (s_c) { static unsigned long long r[128]; static unsigned long long n;
-@@ -1285,7 +1417,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1285,7 +1457,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  
      if (channel_is_mfc(channel)) {
          v = mfc_channel_read(mfc_for(ctx), ctx, channel);
@@ -219,7 +280,7 @@ index 84b7ac96..5071bc7b 100644
      }
  
      switch (channel) {
-@@ -1341,7 +1473,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1341,7 +1513,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
          v = 0;
          break;
      }
@@ -228,7 +289,7 @@ index 84b7ac96..5071bc7b 100644
  }
  
  /* ===========================================================================
-@@ -1560,7 +1692,11 @@ typedef struct {
+@@ -1560,7 +1732,11 @@ typedef struct {
   * task (gs_task) register LAST, so their functions were dropped wholesale and
   * every indirect branch into them fell through to a branch-to-0. Size it for
   * the real workload; the overflow is now loud (see spu_register_function). */
@@ -240,7 +301,7 @@ index 84b7ac96..5071bc7b 100644
  static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
  static uint32_t s_registry_count = 0;
  
-@@ -1590,7 +1726,11 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
+@@ -1590,7 +1766,11 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
   * walk, which is 1-3 entries (same LS addr across overlapping images).
   * Registration is startup-single-threaded; lookups treat the index as
   * read-only. Chain links store index+1 so zero-init means "empty". */
@@ -252,7 +313,7 @@ index 84b7ac96..5071bc7b 100644
  static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
  static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
-@@ -2448,7 +2588,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+@@ -2448,7 +2628,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
              }
              yz_lockstep_block_begin(ctx);
              spu_taskset_parked_add(ts, tid, wobj);
@@ -266,7 +327,7 @@ index 84b7ac96..5071bc7b 100644
              spu_taskset_parked_del(ts, tid);
              yz_lockstep_block_end(ctx);
              spu_ef_deliver_owed(ctx, wobj);
-@@ -2475,6 +2621,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+@@ -2475,6 +2661,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
  static int spu_smc_microstep(spu_context* ctx)
  {
      uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
@@ -274,7 +335,7 @@ index 84b7ac96..5071bc7b 100644
      /* Straight runs of quadword loads and stores (lqa/stqa/lqd/stqd) go through
       * a tight loop: no decode chain, no per-access probe. The WWS handler's
       * generated save and restore stubs are 76 of them and a `bi`, run on every
-@@ -2654,11 +2801,18 @@ static int spu_smc_microstep(spu_context* ctx)
+@@ -2654,11 +2841,18 @@ static int spu_smc_microstep(spu_context* ctx)
           * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
           * ordinary instruction the interpreter handles -- and with it the
           * decompression job it was running never completes. */
@@ -297,7 +358,7 @@ index 84b7ac96..5071bc7b 100644
          ctx->pc = pc;
          /* Stop at the drain's return point too: it sits mid-function, so it is
           * no lifted entry, and a job's return would otherwise run on through
-@@ -3392,6 +3546,295 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
+@@ -3392,6 +3586,307 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
      fprintf(s_trace_fp, "%05X\n", pc & SPU_LS_MASK);
  }
  
@@ -451,12 +512,15 @@ index 84b7ac96..5071bc7b 100644
 +#endif
 +    if (channel == MFC_WrTagUpdate) {
 +        if (v && (ctx->event_mask & 1u)) LEAN_NO(LD_TAGEV);   /* the tag event's producer is the long way's */
++        /* hw58: the tag update's marker (spu_wrch_u32's) while it runs; hw56b put its engine lookups on the block */
++        if (ph) ctx->pc_hint = 0x3E000u | ((MFC_WrTagUpdate & 0x7Fu) << 4);
 +        mfc_engine* const eng = spu_lean_eng(ctx);
-+        if (!eng) return 0;
++        if (!eng) { if (ph) ctx->pc_hint = ph; return 0; }
 +        ctx->mfc_tag_status = eng->tag_completed & ctx->mfc_tag_mask;
 +#ifdef SPU_LEAN_TIMED
 +        if (watched) f360_spu_dma_note(ctx, 0, ctx->mfc_size, spu_lean_tb() - t0);
 +#endif
++        if (ph) ctx->pc_hint = ph;
 +        return 1;
 +    }
 +    const uint32_t bit = 1u << (ctx->mfc_tag & 31u);
@@ -467,9 +531,10 @@ index 84b7ac96..5071bc7b 100644
 +    const uint32_t kind = mfc_lean_kind(v);
 +    const int is_list = !kind && (v == 0x44u || v == 0x45u || v == 0x46u || v == 0x24u || v == 0x25u || v == 0x26u);
 +    if (!kind && !is_list) { s_lean_cmd[ctx->image_id & 31u] = v; LEAN_NO(LD_KIND); }
++    /* spu_wrch_u32's marker, for the sampler (hw58: from the engine lookup on, which hw56b's samples put on the block) */
++    if (ph) ctx->pc_hint = 0x3E000u | ((MFC_Cmd & 0x7Fu) << 4);
 +    mfc_engine* const eng = spu_lean_eng(ctx);
-+    if (!eng) return 0;
-+    if (ph) ctx->pc_hint = 0x3E000u | ((MFC_Cmd & 0x7Fu) << 4);   /* spu_wrch_u32's marker, for the sampler */
++    if (!eng) { if (ph) ctx->pc_hint = ph; return 0; }
 +    int done;
 +    int why = -1;
 +    if (is_list) { done = spu_lean_list(ctx, eng, v, bit); if (done < 0) { why = -done; done = 0; } }
@@ -506,6 +571,14 @@ index 84b7ac96..5071bc7b 100644
 +/* hw56: the declines since the last report, per image with any, each 10 s ([spuprof] lean way). */
 +void f360_spu_lean_report(void (*out)(const char*))
 +{
++    {   /* hw58: spu_mfc_job_end's work, and mfc_for past its cache (each takes the claim lock) */
++        uint32_t lk, kept, rel;
++        spu_mfc_lookup_counts(&lk, &kept, &rel);
++        char m[200];
++        snprintf(m, sizeof m, "[spuprof] MFC engines these 10 s: %u lookups the long way (the claim lock); job ends: "
++                 "%u kept the engine, %u released it", lk, kept, rel);
++        out(m);
++    }
 +    for (unsigned im = 0; im < 32u; im++) {
 +        uint32_t no = 0;
 +        for (int r = 0; r < LD_N; r++) no += s_lean_decl[im][r];

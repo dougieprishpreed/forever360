@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..fcd89dd5 100644
+index b09220e2..d58d3d7b 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4396 @@
+@@ -1,3774 +1,4422 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6619,6 +6619,8 @@ index b09220e2..fcd89dd5 100644
 +static volatile double s_jw_done[2];
 +static double s_jw_t[2], s_jw_wake[2], s_jw_last;
 +static unsigned s_jw_n[2];
++static double s_jw_take_t;      /* hw58: queued jobs the walker ran itself at SYNCs (jc_async_wait) */
++static unsigned s_jw_take_n;
 +/* forever360 (hw49): whether a list's walker (the game's main thread) takes the list's jobs too. On the console it
 + * shares hardware thread 0 with the first worker (rehost_xsdk.c k_job_hw), at a higher priority: hw48's level had that
 + * worker running the per-frame jobs 2-4x slower than the others (images 1, 2, 7, 8), and the walker then waited for its
@@ -6666,14 +6668,17 @@ index b09220e2..fcd89dd5 100644
 +        if (s_jw_last > 0.0)
 +            fprintf(stderr, "[jobprof] the chain's walker waited: at a SYNC for the jobs sent off %u times, %.2f s "
 +                    "(woken %.1f ms after the last finished, in all); at a list's end %u times, %.2f s (woken %.1f ms "
-+                    "after); it %s a list's jobs these 10 s\n", s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1],
-+                    s_jw_t[1], s_jw_wake[1] * 1e3, s_jw_walker_takes ? "took" : "left the workers");
++                    "after); it %s a list's jobs these 10 s; at SYNCs it ran %u queued jobs itself, %.2f s\n",
++                    s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1], s_jw_t[1], s_jw_wake[1] * 1e3,
++                    s_jw_walker_takes ? "took" : "left the workers", s_jw_take_n, s_jw_take_t);
 +        /* forever360 (hw49): the A/B's turn. hw50: only once 2400 frames are past (the first level's play): hw49's
 +         * load froze the console 5 s after the first turn to "leave" (its cause not found), and a load ran as hw48's. */
 +        if (s_jw_walker_mode == 2)
 +            s_jw_walker_takes = (rsx_draw_engine_frames && rsx_draw_engine_frames() >= 2400u) ? !s_jw_walker_takes : 1;
 +        s_jw_t[0] = s_jw_t[1] = s_jw_wake[0] = s_jw_wake[1] = 0.0;
 +        s_jw_n[0] = s_jw_n[1] = 0;
++        s_jw_take_n = 0;
++        s_jw_take_t = 0.0;
 +        s_jw_last = now;
 +    }
 +}
@@ -6771,21 +6776,42 @@ index b09220e2..fcd89dd5 100644
 +    fflush(stderr);
 +}
 +
-+/* A SYNC or LWSYNC: every queued job done. hw26: in 1 s slices, the state told once past 3 s. */
++/* A SYNC or LWSYNC: every queued job done. hw26: in 1 s slices, the state told once past 3 s.
++ * forever360 (hw58): the walker runs the queued jobs no worker has taken yet itself, as a worker does (jc_pool_worker),
++ * and sleeps only while the rest run. hw56b: it slept 3.0 s a 10 s at SYNCs (60% of the main thread in
++ * cellSpursRunJobChain), with two of the four workers on hardware threads it shares with the game's threads and the
++ * sound engine. The jobs of a SYNC are independent of each other (the workers run them in any order and at once).
++ * Its own runs are left out of the wait it notes. SPURS_JOB_SYNC_TAKE=0: the workers' alone, as before. */
 +static void jc_async_wait(void)
 +{
 +    if (s_jca_nbins <= 0) return;
++    static int s_take = -1;
++    if (s_take < 0) { const char* e = getenv("SPURS_JOB_SYNC_TAKE"); s_take = !(e && *e == '0'); }
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    int slices = 0;
 +    const double t0 = s_jcp.a_out ? jc_now() : 0.0;   /* hw41 */
++    double took = 0.0;
 +    while (s_jcp.a_out) {
++        if (s_take && s_jcp.a_head != s_jcp.a_tail) {   /* hw58: one not taken yet */
++            const u32 slot = s_jcp.a_head++ % JC_ASYNC_MAX;
++            const u32 ea = s_jcp.aq[slot].ea, idx = s_jcp.aq[slot].idx, stride = s_jcp.aq[slot].stride;
++            ReleaseSRWLockExclusive(&s_jcp.lock);
++            const double j0 = jc_now();
++            jc_run_one_job(ea, (int)idx, stride);
++            took += jc_now() - j0;
++            s_jw_take_n++;
++            AcquireSRWLockExclusive(&s_jcp.lock);
++            if (--s_jcp.a_out == 0) { s_jw_done[0] = jc_now(); WakeAllConditionVariable(&s_jcp.adone); }
++            continue;
++        }
 +        if (!SleepConditionVariableSRW(&s_jcp.adone, &s_jcp.lock, 1000, 0) && ++slices == 3) {
 +            static int said;
 +            if (said++ < 8) jc_watch_state("a SYNC waits 3 s for the jobs sent off");
 +        }
 +    }
 +    ReleaseSRWLockExclusive(&s_jcp.lock);
-+    if (t0 > 0.0) jc_wait_note(0, t0);
++    s_jw_take_t += took;
++    if (t0 > 0.0) jc_wait_note(0, t0 + took);
 +}
 +
 +/* hw26: the heartbeat's check (console and test host): a walk 3 s on one command, told once a stall. */

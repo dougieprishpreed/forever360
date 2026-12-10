@@ -2,6 +2,112 @@
 
 Newest first.
 
+## 2026-12-09: hw58 staged (hw57's native job code, the SPU DMA engines kept across jobs, the walker's own runs at SYNCs, the lifted SPU code's registers in locals)
+
+The user, with hw56b's console log on the USB: decide the DMA work and put it in this build, with hw57's native job code.
+
+**hw56b's console run (work/hw56b/console, 260 s):** the menus ~30 frames a second; the tutorial's level 9-14 in its busy
+stretches (170-260 s: 10.7-14.5) and 17-24 in the lighter ones. The main thread is the limit: 59-67% of it in
+cellSpursRunJobChain (NID F31731BB; ~12,000 walks a 10 s, most of one job), 30-36% in game code. The renderer's walk
+thread was asleep 50% and its backend worker idle 79%; vulkan4xenon's replay never waited for the GPU. A 10 s in the level
+(250-260 s): the walker waited 2.99 s at SYNCs for the jobs it sent off and 0.78 s at lists' ends; jobs: image 5 8.69 s
+(3,768 x 2.31 ms), image 1 5.14 s (19,254 x 0.27 ms), image 8 1.05 s, image 4 0.94 s, image 2 0.69 s, image 7 0.49 s.
+Runner 4 (the fourth worker, on hardware thread 5 with the sound engine) ran image 5 at 3.93 ms a job against 1.83-2.27 on
+the others. The sound engine: 4.97 s of work a 10 s, waiting 52%.
+
+**Image 1's 75-110 us PUT, found.** Image 1 issues one DMA command a job (its output PUT, ~620 bytes; 18,352 commands for
+18,352 jobs a 10 s), and that command took 84-110 us, ~2.0 s a 10 s, while the copy itself (the 0x3E150 marker) had 1% of
+its samples and the issuing block 0x0A48 66%. The time was before the copy: SPURS jobs ended with spu_mfc_release, twice
+(spurs_job.c). Each took the MFC claim lock exclusive (on xsdk a mutex with a broadcast), freed the job context's engine
+slot and bumped the engine lookup cache's generation. So each job's first MFC access found no engine (mfc_for: the claim
+lock shared, then exclusive, a malloc), and every runner's next access after any other runner's job end missed the cache
+and took the lock. ~34,000 jobs a 10 s on five runners: image 1 paid it on its only command, image 5 (28% of its samples
+on its DMA block 0x14D8, where the lookups were counted) and images 2 and 8 (their DMA blocks, 72% and 59%) several times
+a job. The lean way set its 0x3E150 marker after the engine lookup, so the samples showed the issuing block.
+
+**In hw58 (deps/ps3recomp, patches 0003, 0005 and 0006):**
+
+- **The engine kept across jobs** (spu_channels.c spu_mfc_job_end, called once at a job's end): a runner's context is a
+  stack local at the same address job after job, so its engine slot stays and is put back to a new one's state
+  (mfc_engine_init, what mfc_for makes), with no lock and the generation left alone. It is found through the caches the
+  thread filled with the generation unchanged (so the slot is live); else it is released as before. SPU_MFC_JOB_KEEP=0
+  releases as before.
+- **The reserver set's lock only for a listed context:** spu_coh_unregister at a job's end only when the context reserved a
+  line (coh_listed, set by its own thread).
+- **The lean way's markers from the engine lookup on** (0x3E150 for a command, 0x3E170 for a tag update, which had none).
+- **The walker runs queued jobs at a SYNC** (cellSpurs.c jc_async_wait): the async jobs (images 5 and 4) no worker has
+  taken yet, as a worker runs them, and it sleeps only while the rest run. The jobs of a SYNC are independent (the workers
+  run them in any order and at once). SPURS_JOB_SYNC_TAKE=0: the workers' alone, as before.
+- **Logs:** [spuprof] "MFC engines these 10 s: N lookups the long way (the claim lock); job ends: N kept the engine, N
+  released it"; the [jobprof] walker line adds "at SYNCs it ran N queued jobs itself, X s" (and its wait leaves those out).
+
+hw57's native job code (image 4's main loop, image 5's box loops, image 1's skinning) is in this build too: it was built
+but not staged last round.
+
+**PC checks (the tutorial route, 150 s each, hidden):** pc58 (the kept engines): through the route, no halts. pc58b (with the walker's runs):
+the walker ran 4,860 queued jobs itself a 10 s, its SYNC wait 0.48 -> 0.16 s a 10 s; no halts. PC times are not a guide to the console's.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 95ac50aebba363d35a2ff998cc5f58a76570d0d5 (8,441,856 bytes, 200 KB less
+than without the promotion; work/hw58).
+Patches 0003, 0005 and 0006 regenerated (the old ones in work/*-before-hw58.patch).
+
+**Read first in hw58's log:**
+
+- [spuprof] MFC engines: the long-way lookups should be a few a 10 s (task starts, thread exits), job ends nearly all
+  "kept". Many "released" means the caches missed at job ends.
+- [spuprof] job image 1: DMA, the us a command (hw56b 84-110); image 5's share on 0x14D0 and 0x3E150; images 2 and 8's
+  DMA blocks.
+- [jobprof] the walker's SYNC wait (hw56b 2.99 s a 10 s) and its own runs there.
+- [time] t1: the share in F31731BB (hw56b 59-67%); the level's frames a second (beats).
+- [spuprof] the sound engine's thread: its work a 10 s (hw56b 4.97 s, waiting 52%) and its samples in 0x0BA90; runner 4
+  (hardware thread 5, with the sound engine) image 5's ms a job (hw56b 3.93 against 1.83-2.27 on the others).
+- [jobprof] each image's s a 10 s against hw56b's (image 5 8.69, image 1 5.14, 8 1.05, 4 0.94, 2 0.69, 7 0.49).
+- The promotion has no launch switch (it is the compiled code): if SPU work goes wrong only in hw58, the next build
+  restores the files (promote_regs.py --restore) to tell.
+- If jobs go wrong only on the console: SPU_MFC_JOB_KEEP=0 or SPURS_JOB_SYNC_TAKE=0 in the launch environment, and
+  F360_NATIVE_OFF=<hex> for hw57's natives.
+
+**The lifted SPU code with its registers in locals (tools/promote_regs.py, new):** the user: no more deferring the jobs
+called too big; rewrite as much hot code natively as possible. The sound engine's hot code (0x0BA90's FFT passes, ~23% of
+its samples, ~1,000 lifted lines) and all lifted job code get one mechanical rewrite instead of hand ports one at a time.
+
+- What it fixes: the lifter stores every SPU instruction's result to the context (ctx->gpr[N]). GCC already keeps the
+  values in vector registers (it can tell the context from the local store), so the cost is the stores (~2 instructions
+  each with the offset) and the reloads where its 32 vector registers run out (the SPU has 128). hw56b's FFT pass at
+  0x0C1D8: ~50 SPU instructions, 420 PowerPC instructions, 81 of them vector stores.
+- What it does: each lifted function gets its registers as vector locals (f360_gt). A register is stored to the context
+  only where something outside the function may read it: a callee's tree (its upward-exposed reads, to a fixed point
+  over the file), a transfer's target, the caller after a return (the SPU ABI: r1, r3, r80-r127; r0), a stop, an
+  indirect transfer, an interrupt check's taken path (everything). Calls are barriers (--barrier): what is still needed
+  is stored before a call and loaded again after it, so GCC never holds a local across a host call (it has 12
+  callee-saved vector registers and would save the rest to its own frame). Preferred-word reloads (pN) the lifter
+  repeats after each label are dropped where the shadow is right on every path. A double-precision helper's statement
+  (dfa/dfs/dfm/frds, which work on the halves through memory) stays on the context with its operands stored before it.
+- Measured (console compiler, the same flags, per function): the sound engine's FFT passes 0x0C1D8 420 -> 225
+  instructions, 0x0C3E0 306 -> 174, 0x0C5D0 326 -> 173 (the double-precision pass 0x0C7D8 768 -> 845, so it is the one
+  pass not helped). Whole engine -6.4% with every function; 105 functions that grew are left as lifted
+  (work/prm_skip58.txt; 0x0BA90 is kept promoted for its passes), -7.6%. The job images
+  (every function, console compiler): 0x00539E80 -16.7%, 0x0055E480 -13.2%, 0x0055FA00 -9.2%, 0x00547200 (image 5)
+  -7.9%, 0x00540700 -5.1%, 0x00541900 (image 4) -4.1%, the rest -0.1% to -3.8%; the 138 functions that grew are left
+  as lifted (work/prm_skip58_jobs.txt).
+- Tried first and dropped: a version that kept locals across calls with only each callee's tree's writes reloaded:
+  -2.4% (GCC saved the live locals around every call itself); u128 (union) locals: 2.7x bigger code (GCC copies unions
+  through memory in halves).
+- Checked on the PC with --shadow (every write also stored through, a thread-local set of the registers the normal
+  build would have stale; every context read the normal build makes, every local read and every dropped shadow checked):
+  pc58q (every sound engine and job function promoted, natives on): the route to 9,000 flips, 18 captures, no reports
+  from the sound engine; image 4's 300 were all functions the natives call after writing arguments to the context
+  (writes the check doesn't see). pc58s (F360_NATIVE_JOBS=0, the *_lifted originals promoted too, --all): 9,000
+  flips, 18 captures, 0 reports, no halts. Every function promoted is a superset of the build's selection (a function
+  left as lifted stores everything). The first shadow run found the indirect calls' callee-saved registers (a DSP module through a pointer saves
+  r81/r90 at entry): an indirect call now counts r0, r1, r3-r10 and r80-r127 as read.
+- In place in work/spu_elf and work/spu_jobs/lifted (the file as it was beside it, .prepromote; each run starts from it).
+  Restore (`--restore`) before tools/native_jobs.py or tools/lift_spu_jobs.py runs again. The PC build's sound engine
+  is pc/build/generated_spu (regenerated at a reconfigure): promote it there for a PC check.
+
+**Not done this round:** image 5's outer loop (DMA, double-buffered GETs, 0x13A8/0x14D8) as direct guest-memory reads;
+the sound engine's double-precision pass by hand. Image 7's 0x06B0 is small (0.49 s a 10 s).
+
 ## 2026-12-09: hw57 built, not staged (hw56b is on the USB for its console run)
 
 The user, after hw56b: why wasn't image 4's main loop rewritten natively too? If it's safe and worth it, rewrite the helpers and other safe areas across the whole game's code for the next build, and rewrite fully whatever can be, over several rounds if needed. The DMA work is decided from hw56b's log and goes into the same next build.
