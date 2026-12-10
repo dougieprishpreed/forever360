@@ -3263,7 +3263,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..775fa566 100644
+index f922b745..378ede26 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -26,6 +26,17 @@
@@ -3293,7 +3293,7 @@ index f922b745..775fa566 100644
 +/* The test host measured 336 and 337 KB deep for the game's two job threads after 200 s (work/run/hw01r): 2 MB is
 + * six times that, against the 1 MB default and the 256 MB the console refused. */
 +#define F360_SPU_JOB_STACK (2u << 20)
-+#endif
+ #endif
 +#if defined(F360_CONSOLE) && defined(__linux__)
 +/* forever360's big-endian test host: how deep each SPU job thread's stack went, to size the console's (where a
 + * thread's whole stack is committed memory and an overflow hangs the console). glibc maps the 256 MB untouched, so
@@ -3309,7 +3309,7 @@ index f922b745..775fa566 100644
 +        if (*(volatile const uint64_t*)a) return (size_t)(hi - a);
 +    return 0;
 +}
-+
+ 
 +void spu_async_report_stacks(void)
 +{
 +    const unsigned n = s_spu_stack_count < SPU_STACK_SLOTS ? s_spu_stack_count : SPU_STACK_SLOTS;
@@ -3378,8 +3378,8 @@ index f922b745..775fa566 100644
 +}
 +#else
 +void spu_stack_track_self(void) {}
- #endif
- 
++#endif
++
 +static void jobprof_line(const char* l) { fprintf(stderr, "%s\n", l); }   /* forever360 (hw56b) */
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
@@ -3435,7 +3435,7 @@ index f922b745..775fa566 100644
              }
          }
      }
-@@ -1467,18 +1591,409 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1591,421 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3524,7 +3524,8 @@ index f922b745..775fa566 100644
 +        extern volatile int g_f360_ab_mode;
 +        s_sj[r].image = image;
 +        s_sj_t0[r] = tb;
-+        s_sj_m[r] = g_f360_ab_mode & 1;   /* hw53: the sound engine on (0) or off (1) */
++        const int abm = g_f360_ab_mode;   /* hw53: the sound engine on (0) or off (1); hw59: the worker beside t1 out (2) */
++        s_sj_m[r] = (unsigned)abm < 3u ? abm : 0;
 +        __atomic_store_n(&s_sj[r].ctx, (spu_context*)ctx, __ATOMIC_RELEASE);
 +        if (!s_sp_started) sp_start();
 +    } else {
@@ -3784,19 +3785,30 @@ index f922b745..775fa566 100644
 +        static int s_sound_ab = -1;   /* hw53: F360_SOUND_AB=0 keeps the sound engine on */
 +        /* hw54: off unless F360_SOUND_AB=1: hw53 answered it (the level ~11 -> ~15 frames a second without it) */
 +        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = e && *e == '1'; }
-+        const int m = g_f360_ab_mode & 1;
++        /* hw59: mode 2 in turns with 0: the job worker on hardware thread 1, the main thread's core, takes no jobs
++         * (cellSpurs.c jc_pool_worker). F360_HW1_AB=0 turns it off; the console's default is on, the PC's off. */
++        static int s_hw1_ab = -1;
++        if (s_hw1_ab < 0) {
++            const char* e = getenv("F360_HW1_AB");
++#if defined(F360_XSDK)
++            s_hw1_ab = !(e && *e == '0');
++#else
++            s_hw1_ab = e && *e == '1';
++#endif
++        }
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the worker beside the main thread out" };
++        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
 +        if (s_ab_t0) { s_ab_ms[m] += now - s_ab_t0; s_ab_fr[m] += fr - s_ab_f0; }
 +        s_ab_t0 = now; s_ab_f0 = fr;
 +        char d[480];
-+        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] the sound engine %s these 10 s (the A/B, hw53); so far:",
-+                                    m ? "off" : "on");
++        size_t n = (size_t)snprintf(d, sizeof d, "[spuprof] the A/B's turn these 10 s: %s (hw59); so far:", k_ab_name[m]);
 +        for (int k = 0; k < 3 && n < sizeof d; k++) {
 +            if (!s_ab_ms[k]) continue;
 +            const double s = (double)s_ab_ms[k] / 1000.0;
-+            n += (size_t)snprintf(d + n, sizeof d - n, " sound %s %.0f s, %.2f frames a s, the chain's walker waiting %.0f%%;",
-+                                  k ? "off" : "on", s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
++            n += (size_t)snprintf(d + n, sizeof d - n, " %s %.0f s, %.2f frames a s, the chain's walker waiting %.0f%%;",
++                                  k_ab_name[k], s, s_ab_fr[k] / s, &g_jw_wait_by_mode ? 100.0 * g_jw_wait_by_mode[k] / s : -1.0);
 +        }
 +        out(d);
 +        for (int im = 1; im < SJ_IMAGES; im++) {   /* each job image's time a job by mode, so far */
@@ -3805,15 +3817,15 @@ index f922b745..775fa566 100644
 +            for (int r = 0; r < SJ_RUNNERS; r++)
 +                for (int k = 0; k < 3; k++) { nn[k] += s_sjm[r][k][im].n; tk[k] += s_sjm[r][k][im].tk; }
 +            if (!nn[0] && !nn[1] && !nn[2]) continue;
-+            n = (size_t)snprintf(d, sizeof d, "[spuprof] job image %d by the sound engine on/off, so far:", im);
++            n = (size_t)snprintf(d, sizeof d, "[spuprof] job image %d by the A/B's turn, so far:", im);
 +            for (int k = 0; k < 3 && n < sizeof d; k++)
-+                if (nn[k]) n += (size_t)snprintf(d + n, sizeof d - n, " %s %u jobs %.3f ms a job;", k ? "off" : "on", nn[k],
++                if (nn[k]) n += (size_t)snprintf(d + n, sizeof d - n, " %s %u jobs %.3f ms a job;", k_ab_name[k], nn[k],
 +                                                 (double)tk[k] / 49875.0 / nn[k]);
 +            out(d);
 +        }
 +        /* the next 10 s: once the first level plays (1800 frames), modes 1, 2, 0 in turn */
 +        /* hw53: once the first level plays (1800 frames), the sound engine on and off in turns of 10 s */
-+        g_f360_ab_mode = (s_sound_ab && fr >= 1800u) ? !m : 0;
++        g_f360_ab_mode = fr < 1800u ? 0 : s_sound_ab ? (m == 1 ? 0 : 1) : s_hw1_ab ? (m == 2 ? 0 : 2) : 0;
 +    }
 +}
 +#endif
@@ -3828,7 +3840,7 @@ index f922b745..775fa566 100644
 +    {   /* forever360 (hw53): the sound engine A/B: while the mode is "off", a task holds here, before its next signal,
 +         * so the sound engine (the taskset's lifted task, ~95% of hardware thread 5) does no work; its signals wait */
 +        extern volatile int g_f360_ab_mode;
-+        while (g_f360_ab_mode & 1) { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL); }
++        while (g_f360_ab_mode == 1) { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL); }
 +    }
 +#endif
      /* ran= is the wall time this task spent OUT of the wait (decode/mix work
@@ -3845,7 +3857,7 @@ index f922b745..775fa566 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2198,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2210,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

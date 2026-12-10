@@ -13,13 +13,14 @@ NATIVE = {
                        "00000FD0", "00000F90", "00000DA8", "00000E10",
                        "000007B8", "00000810", "00000978",
                        "000040A0", "00002B18"],
-    "kfjob_00547200": ["00000A40", "00000B68"],
+    "kfjob_00547200": ["00000A40", "00000B68", "000014D8", "000016B0"],
     "kfjob_00538D80": ["000007B0"],
 }
 # A native block (an entry of its own in the lifted code) whose code a function also has inline, under a label: the
 # function goes to the block function at the label, (job, function, block).
 REDIRECT = [
     ("kfjob_00538D80", "000006B0", "000007B0"),
+    ("kfjob_00547200", "00000D18", "000014D8"),
 ]
 
 here = os.path.dirname(os.path.abspath(__file__))

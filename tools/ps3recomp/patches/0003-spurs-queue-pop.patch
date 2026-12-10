@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..d58d3d7b 100644
+index b09220e2..2f002b4a 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4422 @@
+@@ -1,3774 +1,4432 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6634,11 +6634,9 @@ index b09220e2..d58d3d7b 100644
 +{
 +    if (s_jw_walker_mode >= 0) return;
 +    const char* e = getenv("SPURS_JOB_WALKER");
-+#if defined(F360_XSDK)
-+    s_jw_walker_mode = e && *e == '1' ? 1 : e && *e == '0' ? 0 : 2;
-+#else
++    /* hw59: takes, on the console too: hw58's A/B ran the level at the same frame rate either way, and hw59's A/B is
++     * the worker beside the main thread (jc_pool_worker) */
 +    s_jw_walker_mode = e && *e == '0' ? 0 : e && *e == 'a' ? 2 : 1;
-+#endif
 +    s_jw_walker_takes = s_jw_walker_mode != 0;
 +}
 +static double jc_now(void)
@@ -6659,7 +6657,8 @@ index b09220e2..d58d3d7b 100644
 +static void jc_wait_note(int kind, double t0)
 +{
 +    const double now = jc_now();
-+    { extern volatile int g_f360_ab_mode; g_jw_wait_by_mode[g_f360_ab_mode & 1] += now - t0; }   /* hw53: sound on/off */
++    { extern volatile int g_f360_ab_mode; const int m = g_f360_ab_mode;   /* hw53: sound on/off; hw59: mode 2 */
++      g_jw_wait_by_mode[(unsigned)m < 3u ? m : 0] += now - t0; }
 +    s_jw_t[kind] += now - t0;
 +    s_jw_n[kind]++;
 +    const double d = s_jw_done[kind];
@@ -6683,19 +6682,30 @@ index b09220e2..d58d3d7b 100644
 +    }
 +}
 +
++/* forever360 (hw59): the A/B's mode 2 (spu_workload.c, F360_HW1_AB): the worker on hardware thread 1 takes no jobs.
++ * That hardware thread shares its core with the main thread's (0), and hw58's main thread spent ~28 ms a frame in the
++ * game's own code, against ~20 in hw43's [where]: whether the worker there slows the main thread more than its jobs help
++ * it. On the PC (no placement) worker 3 stands in for it. */
++extern volatile int g_f360_ab_mode;
 +static DWORD WINAPI jc_pool_worker(LPVOID p)
 +{
 +    const unsigned id = (unsigned)(uintptr_t)p;
 +#if defined(F360_XSDK)
-+    { extern void f360_thread_place(unsigned role); f360_thread_place(6u); }   /* F360_HW_JOB; first, before any SPU run's setjmp */
++    extern unsigned f360_thread_place_hw(unsigned role);
++    const int beside_main = f360_thread_place_hw(6u) == 1u;   /* F360_HW_JOB; first, before any SPU run's setjmp */
++#else
++    const int beside_main = id == 3u;
 +#endif
 +    ps3_thread_name("spurs job %u", id);
 +    { extern void spurs_job_set_spu_num(uint32_t n); spurs_job_set_spu_num(id); }
 +    { extern void spu_stack_track_self(void); spu_stack_track_self(); }   /* its depth at exit, on the test host */
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    for (;;) {
-+        while (s_jcp.next >= s_jcp.count && s_jcp.a_head == s_jcp.a_tail)
-+            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
++        for (;;) {   /* hw59: out in the A/B's mode 2, it looks again every 50 ms (the mode turns each 10 s) */
++            const int out = beside_main && g_f360_ab_mode == 2;
++            if (!out && (s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail)) break;
++            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, out ? 50u : INFINITE, 0);
++        }
 +        if (s_jcp.next < s_jcp.count) {   /* an open list first: its walker waits for all of it */
 +            const u32 k = s_jcp.next++;
 +            const u32 ea = s_jcp.base + k * s_jcp.stride, stride = s_jcp.stride, idx = s_jcp.first_idx + k;

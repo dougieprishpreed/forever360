@@ -2,6 +2,72 @@
 
 Newest first.
 
+## 2026-12-10: hw59 staged (image 5's object loop native; an A/B of the job worker beside the main thread)
+
+The user, on hw58's console run: a major improvement; the sound smooth and continuous, the song playing through
+gameplay, only some sound effects slowing when the frame rate drops; a slower RoboKing level handled well, "nearly
+playable". Asked for: go after whatever holds the game back from 30 frames a second, always take the bigger jobs, rewrite
+everything and cut the cost of everything.
+
+**hw58's console run (work/hw58/console):** the level at 12-18 frames a second (hw56b 10.7-14.5). The main thread (t1) a
+10 s in play: cellSpursRunJobChain (NID F31731BB, ~14,000 walks) 41-48%, game code 33-40% (~25-28 ms a frame), syscalls
+13-25% (the render thread's semaphore at 0x2CBFC, the flip pacing's usleeps at 0x36B6B4/0x36B720). Inside the chain: t1 ran
+~1.4 s of jobs itself (0.8-0.95 s of it image 5's, at SYNCs), waited 0.6-1.05 s at SYNCs and 0.66-1.9 s at lists' ends.
+Jobs a 10 s: image 5 3.7-5.2 s (3,000-4,000 jobs at 1.23-1.30 ms), image 1 1.7-2.3 s (21,000-30,000 at 0.07-0.08 ms),
+image 4 0.7-1.0 s, image 8 0.3-0.8 s, image 2 0.3-0.5 s, images 7 and 9 ~0.13 s each. Image 5 was about half of all job
+time, and t1 waits for it at SYNCs. The walker A/B (it takes a list's jobs, or leaves them to the workers) came out even.
+By runner, image 5 a job: the worker on hardware thread 1 1.10 ms, on 4 1.15-1.22, on 5 (beside the sound engine)
+1.77-2.73. The sound engine: 3.0-5.4 s of work a 10 s, waiting ~71% of its samples; its FFT passes (the bucket after the
+call returning to 0x0C110) ~10% of its running samples.
+
+**In hw59:**
+
+- **Image 5's object loop native** (console/native/f360_native_jobs.c img5_loop_native, the label 0x14D8 in 0x0D18;
+  tools/native_jobs.py renames 0x14D8 and 0x16B0 to _lifted and puts an SPU_DIRECT at 0x0D18's inline label). Per object:
+  the next object's two GETs (32 and 64 bytes) as copies from guest memory into the other half of the double buffers (the
+  lean channel path's copy without the command's bookkeeping; a page the committed bitmap lacks goes through the channel
+  with a tag wait), the object after that prefetched, then the distance (frsqest, fi, one Newton step), the box corners
+  (0x0B68's arithmetic) and the two plane sets (0x0A40's) in line, the plane sets and corner masks read once a batch. The
+  channel's tag wait once at the start (the setup's GETs of object 0). Shapes it wasn't written for (checked at entry) run
+  the lifted loop. [spuprof] adds "image 5 objects N (GETs through the channel N, jobs left lifted N)".
+  hw58's console: 0x14D0 (the loop's DMA) 24% of image 5's samples, 0x3E150 (the DMA marker) 30%, 0x30A40/0x30B60 (the
+  natives it called) 30%, all of it this loop.
+- **The A/B: the worker beside the main thread** (cellSpurs.c jc_pool_worker, spu_workload.c): in turns of 10 s once the
+  first level plays (1,800 frames), the job worker on hardware thread 1 (t1's core; the busiest worker in hw58) takes no
+  jobs. The question: does it slow t1's game code (hw58 ~25-28 ms a frame, hw43's [where] ~20) more than its jobs help.
+  rehost_xsdk.c f360_thread_place_hw returns the hardware thread. F360_HW1_AB=0 turns it off (the PC: =1 turns it on, with
+  worker 3 standing in). The A/B line is now "[spuprof] the A/B's turn these 10 s: <as built | the worker beside the main
+  thread out> (hw59); so far: <each> N s, F frames a s, the chain's walker waiting W%", and "job image N by the A/B's
+  turn". The walker takes a list's jobs again on the console (SPURS_JOB_WALKER=a for its A/B).
+- **Verify of a block entered at a label** (F360_NATIVE_JOBS=2): the lifted loop comes back to 0x14D8 after every object
+  (0x13A8's end), so the whole-function check nested an object deep and compared little. Now each batch on its own: the
+  native loop, then the lifted one from the same state (its returns to 0x14D8 go straight on, lifted), both stopped at
+  0x16B0 (the loop's only exit), the local store (but the 16 KB below sp) and r1, r84, r90 compared. nf_verify_whole_at
+  also takes the frame slot of a function's return pc, for a native entered at a label (0x0D18 keeps it at entry sp + 16).
+
+**Not done, and why:**
+- The sound engine's FFT double pass (0x0C7D8) by hand: ~10% of the engine's running samples, and the engine is no longer
+  near its hardware thread's limit (3-5 s a 10 s); it doesn't hold the frame.
+- A fast path in spu_indirect_branch for each job's constructor list (the 0x00620 bucket): 2.5-13% of images 1, 2 and 8,
+  ~0.1-0.15 s a 10 s in all.
+
+**PC checks (the tutorial route, 150 s each, hidden; F360_NATIVE_JOBS=2):** pc59v (the whole-function check, before the
+fix: the drain ran on past the job's end, so no compares); pc59v2 (the return pc from the frame: 1.5 million checks, 0
+differences, but nested an object deep); pc59v3 (each batch at 0x16B0): 24,513 batches, 0 differences, no halts, image 5's
+job rate as pc58s's, through the route to flip 9,000. The A/B is console-only ([spuprof]'s sampler section), so the PC
+didn't run the worker's turn out. PC times are not a guide to the console's.
+
+**Staged:** E:\Apps\forever360\f360.xex, SHA-1 72cfd73f3c9e8590b8b2674faf041f13257a17af (8,450,048 bytes; work/hw59).
+Patches 0003 and 0006 regenerated (the old ones in work/*-before-hw59.patch); all ten reverse-apply, 86 of 86 files.
+
+**Read first in hw59's log** (work/sum59.py <log> prints each 10 s and the A/B's two halves):
+
+- [jobprof] image=5: ms a job (hw58 1.23-1.30) and the total a 10 s (3.7-5.2 s); [spuprof] "image 5 objects N (GETs
+  through the channel N, jobs left lifted N)": the last two should be ~0.
+- [jobprof] the walker's SYNC wait and its own runs (hw58 0.6-1.05 s and 0.8-0.95 s a 10 s).
+- The A/B: frames a second and t1's game code in the two halves ("as built" / "the worker beside the main thread out").
+- [time] t1: game code ms a frame (hw58 ~25-28) and cellSpursRunJobChain's share (41-48%).
+
 ## 2026-12-09: hw58 staged (hw57's native job code, the SPU DMA engines kept across jobs, the walker's own runs at SYNCs, the lifted SPU code's registers in locals)
 
 The user, with hw56b's console log on the USB: decide the DMA work and put it in this build, with hw57's native job code.

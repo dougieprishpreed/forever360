@@ -534,7 +534,10 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
 /* hw56b: a fourth on 5, the SPU threads', at -2 below them (SPURS_JOB_WORKERS=4, f360_defaults.h): it takes the
  * hardware thread while the sound engine sleeps, which hw56's 250 ms reverb impulse leaves it doing more. */
 static const uint32_t k_job_hw[4] = { 0, 4, 1, 5 };
-void f360_thread_place(unsigned role)
+unsigned f360_thread_place_hw(unsigned role);
+void f360_thread_place(unsigned role) { (void)f360_thread_place_hw(role); }
+/* hw59: the hardware thread chosen, for the job workers' A/B (cellSpurs.c jc_pool_worker) */
+unsigned f360_thread_place_hw(unsigned role)
 {
     static volatile uint32_t job_next, logged;
     uint32_t hw;
@@ -566,6 +569,7 @@ void f360_thread_place(unsigned role)
     if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)
         xsdk_log_write("[rehost] thread (role %u) to hardware thread %u: status 0x%08X, stack %% 16 = %u", role, hw,
                        (unsigned)st, (unsigned)((uintptr_t)__builtin_frame_address(0) & 15u));
+    return hw;
 }
 
 /* ---- large buffers in 64 KB pages (hw36) -------------------------------------------------------------------------- */

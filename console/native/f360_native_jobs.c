@@ -26,7 +26,7 @@
 static int s_native_mode = -1;
 enum { NF_VECMAT, NF_MATMUL, NF_MATCOPY, NF_VECCOPY, NF_POINT, NF_NOP900, NF_NOP798, NF_DOT4, NF_DOTP, NF_DOTP2,
        NF_LENSQ, NF_LEN, NF_SUB, NF_SUB2, NF_SUB3, NF_FEQ, NF_FABS, NF_ROWS, NF_ROWS2, NF_CTOR0,
-       NF_CTOR3, NF_CTOR4, NF_MAIN4, NF_PLANES5, NF_CORNERS5, NF_SKIN1, NF_N };
+       NF_CTOR3, NF_CTOR4, NF_MAIN4, NF_PLANES5, NF_CORNERS5, NF_SKIN1, NF_LOOP5, NF_N };
 static const char* const k_nf_name[NF_N] = {
     "vec4 x mat4 (0x3D38)", "mat4 x mat4 (0x3FD8)", "mat4 copy (0x3558)", "vec4 copy (0x3518)",
     "point w = 1 (0x0920)", "empty (0x0900)", "empty (0x0798)", "dot4 (0x1730)", "dot of two (0x1CA8)",
@@ -34,11 +34,12 @@ static const char* const k_nf_name[NF_N] = {
     "subtract (0x1DF0)", "floats close (0x0FD0)", "abs (0x0F90)", "rows w = 1 (0x0DA8)",
     "rows w = 1 (0x0E10)", "vec w = 0 (0x07B8)", "vec x y z, w = 0 (0x0810)", "vec x y z w (0x0978)",
     "image 4 main (0x40A0)", "image 5 box against 6 planes (0x0A40)", "image 5 box corners (0x0B68)",
-    "image 1 skinning (0x07B0)" };
+    "image 1 skinning (0x07B0)", "image 5 object loop (0x14D8)" };
 static unsigned long long s_nf_calls[NF_N], s_nf_checked[NF_N], s_nf_differ[NF_N];
 static unsigned s_nf_logged;
 static unsigned long long s_nf_unaligned;   /* constructors on a p not 16-byte aligned */
 static unsigned long long s_m4_tris, s_m4_hits;
+static unsigned long long s_l5_objects, s_l5_slow, s_l5_lifted;   /* hw59: image 5's object loop */
 static unsigned char s_nf_off[NF_N];   /* F360_NATIVE_OFF: these stay lifted */
 
 /* F360_NATIVE_OFF=<hex address>[,...]: those functions run lifted whatever F360_NATIVE_JOBS says (by the address in
@@ -69,7 +70,7 @@ static int native_mode(void)
     int m = 1;
     if (e && *e >= '0' && *e <= '2') m = *e - '0';
     { extern void (*g_f360_native_report)(void (*out)(const char*)); g_f360_native_report = f360_native_report; }
-    fprintf(stderr, "[native] job code: %s (F360_NATIVE_JOBS=%d): image 4's helpers and main function, image 5's box loops, image 1's skinning\n",
+    fprintf(stderr, "[native] job code: %s (F360_NATIVE_JOBS=%d): image 4's helpers and main function, image 5's box loops and object loop, image 1's skinning\n",
             m == 0 ? "the lifted functions" : m == 2 ? "verified against the lifted functions" : "native", m);
     nf_off_parse();
     s_native_mode = m;
@@ -117,8 +118,14 @@ void f360_native_report(void (*out)(const char*))
     }
     if (s_nf_unaligned) n += snprintf(b + n, sizeof b - n, " unaligned constructions %llu;", s_nf_unaligned);
     if (s_m4_tris && n < 440)
-        snprintf(b + n, sizeof b - n, " image 4 triangles %llu, hits %llu;", s_m4_tris, s_m4_hits);
+        n += snprintf(b + n, sizeof b - n, " image 4 triangles %llu, hits %llu;", s_m4_tris, s_m4_hits);
     s_m4_tris = s_m4_hits = 0;
+    if (s_l5_objects || s_l5_lifted) {   /* hw59 */
+        if (n > 300) { out(b); n = snprintf(b, sizeof b, "[spuprof] native job code, more:"); }
+        n += snprintf(b + n, sizeof b - n, " image 5 objects %llu (GETs through the channel %llu, jobs left "
+                      "lifted %llu);", s_l5_objects, s_l5_slow, s_l5_lifted);
+    }
+    s_l5_objects = s_l5_slow = s_l5_lifted = 0;
     out(b);
 }
 
@@ -524,11 +531,17 @@ static void nf_load(spu_context* ctx, const nf_state* s)
     memcpy(ctx->gpr, s->gpr, sizeof s->gpr);
     memcpy(ctx->ls, s->ls, SPU_LS_SIZE);
 }
-static void nf_verify_whole(spu_context* ctx, int f, void (*native)(spu_context*), void (*lifted)(spu_context*))
+/* ret_at: 0 for a function entered by a call (its return pc in r0); for a native entered at a label inside a function
+ * (image 5's 0x14D8 in 0x0D18), the frame offset of the word holding the enclosing function's return pc, so the drain
+ * stops at the job's return rather than running on into the job kernel (hw59). */
+static void nf_verify_whole_at(spu_context* ctx, int f, void (*native)(spu_context*), void (*lifted)(spu_context*),
+                               uint32_t ret_at)
 {
     nf_state** st = nf_vw_states(ctx);
     if (!st) { lifted(ctx); return; }
-    const uint32_t sp0 = spu_pref_ld(&ctx->gpr[1]) & SPU_LS_MASK, ret = spu_pref_ld(&ctx->gpr[0]);
+    const uint32_t sp0 = spu_pref_ld(&ctx->gpr[1]) & SPU_LS_MASK;
+    uint32_t ret = spu_pref_ld(&ctx->gpr[0]);
+    if (ret_at) ret = spu_ls_read32(ctx, (sp0 + ret_at) & SPU_LS_MASK & ~3u);
     nf_save(ctx, st[0]);
     native(ctx);
     spu_drain_call(ctx, ret);   /* a native block's transfer to lifted code, run to the return */
@@ -564,6 +577,10 @@ static void nf_verify_whole(spu_context* ctx, int f, void (*native)(spu_context*
     if (rbad >= 0)
         fprintf(stderr, "[native] %s differs: %s %d (lifted pc 0x%05X, native 0x%05X)\n", k_nf_name[f],
                 rbad == 128 ? "the return pc" : "register", rbad, ctx->pc, pc_n);
+}
+static void nf_verify_whole(spu_context* ctx, int f, void (*native)(spu_context*), void (*lifted)(spu_context*))
+{
+    nf_verify_whole_at(ctx, f, native, lifted, 0);
 }
 
 /* ---- image 4's main function (0x40A0; its body 0x40B0, 0x4434-0x4B5C) ----------------------------------------------
@@ -830,65 +847,102 @@ void J5(00000B68_lifted)(spu_context* ctx);
  * the corner the byte's mask picks (the table at LS 0x1A20, 16 bytes an entry) and the opposite one, each as
  * (x, y, z, 1), dotted with the plane: below 0 for the first, 0 (outside, at once); below 0 for the second, 1
  * (crossing); else 2 (inside). r3 the result. */
-static void img5_planes_native(spu_context* ctx)
+/* hw59: the arithmetic as functions of their inputs, for 0x0A40/0x0B68's own entries and for the object loop below.
+ * The box (min, max) as two (x, y, z, 1) corners; c0/c4/c8 are the word inserts cwd makes off a 16-byte aligned r1. */
+typedef struct { u128 c0, c4, c8, one; } img5_k;
+static inline img5_k img5_consts(u128 R1)
 {
-    const uint32_t pl = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]);
-    const u128 one = spu_ilhu(0x3F80), zero = spu_il(0);
-    const u128 c0 = spu_cwd(spu_ai(ctx->gpr[1], -64), 0), c4 = spu_cwd(spu_ai(ctx->gpr[1], -64), 4);
-    const u128 c8 = spu_cwd(spu_ai(ctx->gpr[1], -64), 8);
-    const u128 mn = spu_ls_read128(ctx, box), mx = spu_ls_read128(ctx, box + 16u);
-    const u128 hi = spu_shufb(spu_rotqbyi(mx, 8), spu_shufb(spu_rotqbyi(mx, 4), spu_shufb(mx, one, c0), c4), c8);
-    const u128 lo = spu_shufb(spu_rotqbyi(mn, 8), spu_shufb(spu_rotqbyi(mn, 4), spu_shufb(mn, one, c0), c4), c8);
-    u128 res = spu_il(2);
+    img5_k k;
+    const u128 f1 = spu_ai(R1, -64);
+    k.c0 = spu_cwd(f1, 0); k.c4 = spu_cwd(f1, 4); k.c8 = spu_cwd(f1, 8);
+    k.one = spu_ilhu(0x3F80);
+    return k;
+}
+static inline u128 img5_w1(const img5_k* k, u128 v)
+{
+    return spu_shufb(spu_rotqbyi(v, 8), spu_shufb(spu_rotqbyi(v, 4), spu_shufb(v, k->one, k->c0), k->c4), k->c8);
+}
+/* one set of 6 planes, read once: the plane, its words rotated by 4, the corner mask its byte picks */
+typedef struct { u128 p[6], p8[6], m[6]; } img5_planes_t;
+static inline void img5_planes_load(spu_context* ctx, uint32_t pl, img5_planes_t* s)
+{
     for (uint32_t i = 0; i < 6u; i++) {
-        const u128 plane = spu_ls_read128(ctx, pl + 16u * i);
+        s->p[i] = spu_ls_read128(ctx, pl + 16u * i);
         const uint32_t ib = pl + i;
         const u128 byq = spu_rotqby(spu_ls_read128(ctx, ib + 0xE0u), spu_ai(nf_u32q(ib), 13));
         const uint32_t idx = spu_pref_ld(&byq) & 255u;
-        const u128 mask = spu_ls_read128(ctx, (idx << 4) + 0x1A20u);
-        const u128 p8 = spu_rotqbyi(plane, 4);
-        const u128 pv = spu_selb(hi, lo, mask);
-        const u128 s1 = spu_fma(p8, spu_rotqbyi(pv, 4), spu_fm(plane, pv));
-        if (i4_pref(spu_fcgt(zero, spu_fa(s1, spu_rotqbyi(s1, 8))))) { res = spu_il(0); break; }
-        const u128 nv = spu_selb(lo, hi, mask);
-        const u128 s2 = spu_fma(p8, spu_rotqbyi(nv, 4), spu_fm(plane, nv));
+        s->m[i] = spu_ls_read128(ctx, (idx << 4) + 0x1A20u);
+        s->p8[i] = spu_rotqbyi(s->p[i], 4);
+    }
+}
+static inline u128 img5_planes_test(const img5_planes_t* s, u128 hi, u128 lo)
+{
+    const u128 zero = spu_il(0);
+    u128 res = spu_il(2);
+    for (uint32_t i = 0; i < 6u; i++) {
+        const u128 pv = spu_selb(hi, lo, s->m[i]);
+        const u128 s1 = spu_fma(s->p8[i], spu_rotqbyi(pv, 4), spu_fm(s->p[i], pv));
+        if (i4_pref(spu_fcgt(zero, spu_fa(s1, spu_rotqbyi(s1, 8))))) return spu_il(0);
+        const u128 nv = spu_selb(lo, hi, s->m[i]);
+        const u128 s2 = spu_fma(s->p8[i], spu_rotqbyi(nv, 4), spu_fm(s->p[i], nv));
         res = spu_selb(res, spu_il(1), spu_fcgt(zero, spu_fa(s2, spu_rotqbyi(s2, 8))));
     }
-    ctx->gpr[3] = res;
+    return res;
+}
+static void img5_planes_native(spu_context* ctx)
+{
+    const uint32_t pl = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]);
+    const img5_k k = img5_consts(ctx->gpr[1]);
+    img5_planes_t s;
+    img5_planes_load(ctx, pl, &s);
+    const u128 hi = img5_w1(&k, spu_ls_read128(ctx, box + 16u)), lo = img5_w1(&k, spu_ls_read128(ctx, box));
+    ctx->gpr[3] = img5_planes_test(&s, hi, lo);
     NF_RET(ctx);
 }
 
 /* 0x0B68 (out r3, box r4: min, max; matrix r5: four rows): the box's 8 corners as (x, y, z, 1) through the matrix
  * (0x3D38's order), each divided by its w (frest, fi, a Newton step, as the code does); out = the lane-wise minimum,
  * out + 16 the maximum. The max corner first, then the 7 masks at LS 0x1A30. */
-static void img5_corners_native(spu_context* ctx)
+static inline img4_mat img5_mat_shuffles(void)
 {
-    const uint32_t out = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]), mat = spu_pref_ld(&ctx->gpr[5]);
-    const u128 one = spu_ilhu(0x3F80);
-    const u128 f1 = spu_ai(ctx->gpr[1], -64);
-    const u128 c0 = spu_cwd(f1, 0), c4 = spu_cwd(f1, 4), c8 = spu_cwd(f1, 8);
     img4_mat m;
     m.mx = spu_ila(0x10203);
     m.my = spu_iohl(spu_ilhu(0x405), 0x607);
     m.mz = spu_iohl(spu_ilhu(0x809), 0xA0B);
     m.mw = spu_iohl(spu_ilhu(0xC0D), 0xE0F);
-    for (uint32_t k = 0; k < 4u; k++) m.r[k] = spu_ls_read128(ctx, mat + 16u * k);
-    const u128 mn = spu_ls_read128(ctx, box), mx = spu_ls_read128(ctx, box + 16u);
-    const u128 hi = spu_shufb(spu_rotqbyi(mx, 8), spu_shufb(spu_rotqbyi(mx, 4), spu_shufb(mx, one, c0), c4), c8);
-    const u128 lo = spu_shufb(spu_rotqbyi(mn, 8), spu_shufb(spu_rotqbyi(mn, 4), spu_shufb(mn, one, c0), c4), c8);
-    u128 t = img4_vecmat_m(&m, hi);
+    return m;
+}
+/* m's rows set; masks the 7 quadwords at LS 0x1A30; the result's min and max */
+static inline void img5_corners_calc(const img4_mat* m, const u128* masks, u128 hi, u128 lo, u128 one, u128* omin,
+                                     u128* omax)
+{
+    u128 t = img4_vecmat_m(m, hi);
     u128 r = img4_div(one, spu_rotqbyi(t, 12));
-    u128 p = spu_fm(t, spu_shufb(r, r, m.mx));
+    u128 p = spu_fm(t, spu_shufb(r, r, m->mx));
     u128 vmax = p, vmin = p;
-    for (uint32_t a = 0x1A30u; a != 0x1AA0u; a += 16u) {
-        const u128 c = spu_selb(hi, lo, spu_ls_read128(ctx, a));
-        t = img4_vecmat_m(&m, c);
+    for (uint32_t j = 0; j < 7u; j++) {
+        const u128 c = spu_selb(hi, lo, masks[j]);
+        t = img4_vecmat_m(m, c);
         r = img4_div(one, spu_rotqbyi(t, 12));
-        p = spu_fm(t, spu_shufb(r, r, m.mx));
+        p = spu_fm(t, spu_shufb(r, r, m->mx));
         const u128 gmin = spu_fcgt(p, vmin), gmax = spu_fcgt(vmax, p);
         vmin = spu_selb(p, vmin, gmin);
         vmax = spu_selb(p, vmax, gmax);
     }
+    *omin = vmin;
+    *omax = vmax;
+}
+static void img5_corners_native(spu_context* ctx)
+{
+    const uint32_t out = spu_pref_ld(&ctx->gpr[3]), box = spu_pref_ld(&ctx->gpr[4]), mat = spu_pref_ld(&ctx->gpr[5]);
+    const img5_k k = img5_consts(ctx->gpr[1]);
+    img4_mat m = img5_mat_shuffles();
+    for (uint32_t r = 0; r < 4u; r++) m.r[r] = spu_ls_read128(ctx, mat + 16u * r);
+    u128 masks[7];
+    for (uint32_t j = 0; j < 7u; j++) masks[j] = spu_ls_read128(ctx, 0x1A30u + 16u * j);
+    const u128 hi = img5_w1(&k, spu_ls_read128(ctx, box + 16u)), lo = img5_w1(&k, spu_ls_read128(ctx, box));
+    u128 vmin, vmax;
+    img5_corners_calc(&m, masks, hi, lo, k.one, &vmin, &vmax);
     spu_ls_write128(ctx, out + 16u, vmax);
     spu_ls_write128(ctx, out, vmin);
     NF_RET(ctx);
@@ -935,6 +989,240 @@ void J5(00000B68)(spu_context* ctx)
         return;
     }
     img5_corners_native(ctx);
+}
+
+/* ---- image 5's object loop (0x0D18's 0x14D8/0x13A8, hw59) -----------------------------------------------------------
+ * hw58's console: image 5 4.1-6.9 s of worker time a 10 s (1.26 ms a job, ~110 objects a job), its samples 3E150 29.5%
+ * (the DMA command), 014D0 24.3% and 013A0 9.1% (this loop), the box natives 30%; 985,000 DMA commands a 10 s at
+ * 1.15 us each. The game sends image 5 as one-job lists the main thread waits on, so its time is the frame's.
+ * The loop, per object k (the job's count at r87; two lists of addresses, r92's 32-byte boxes and r91's 64-byte
+ * matrices, a word an object): at 0x14D8 a wait for the job's tag (the word at r84 + 36), then the GETs of object k + 1
+ * into the other half of two double buffers (r96 + 32b, r94 + 64b); at 0x13A8 object k from half b: the distance from
+ * the point at r99 to the matrix's row 3 (frsqest, fi, one Newton step) into the word at r83 + 16k, the box's corners
+ * through the matrix (0x0B68, into r88: min, max) and that box against two sets of 6 planes (0x0A40; r98's into byte 4
+ * of the record, r97's into byte 5). The setup's GETs of object 0 and the PUTs after the loop (0x16B0) stay lifted.
+ * Here: the tag wait once (the channel's, so the setup's GETs are done), then each object's two GETs as the lean
+ * channel path makes them (a copy from guest memory into the same half of the same buffer, spu_channels.c
+ * spu_lean_wrch) without the command's bookkeeping, the next object's lines prefetched, the plane sets and the corner
+ * masks read once a job (nothing in the loop writes them: checked), and the arithmetic of 0x0A40/0x0B68 in line. A GET
+ * whose page the committed bitmap doesn't have goes through the channel, as before, with a tag wait after it. Every
+ * local-store write the lifted loop makes that stays visible is made (the halves, r101's slot, r88's box, the records);
+ * the stores to sp + 0x30/0x40 that 0x0B68 overwrites are left out. Registers after the loop: 0x16B0 on reads r1, r84
+ * and r90 (untouched); r80-r101 come back from the frame at the return. */
+void J5(000014D8_lifted)(spu_context* ctx);
+void J5(000016B0_lifted)(spu_context* ctx);
+void J5(000016B0)(spu_context* ctx);
+void spu_wrch_u32(spu_context* ctx, uint32_t channel, uint32_t v);
+uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel);
+extern uint8_t* vm_base;
+extern uint32_t ppu_vm_size;
+extern unsigned char g_vm_page_bitmap[65536 / 8];
+
+static inline int l5_pages_ok(uint32_t ea, uint32_t size)
+{
+    const uint32_t p0 = ea >> 16, p1 = (ea + size - 1u) >> 16;
+    return ((g_vm_page_bitmap[p0 >> 3] >> (p0 & 7u)) & (g_vm_page_bitmap[p1 >> 3] >> (p1 & 7u))) & 1u;
+}
+static inline uint32_t l5_word(spu_context* ctx, uint32_t a)   /* the word at LS a, as rotqby then the preferred word */
+{
+    const u128 q = spu_rotqby(spu_ls_read128(ctx, a), nf_u32q(a));
+    return spu_pref_ld(&q);
+}
+static inline int l5_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn)
+{
+    return a < b + bn && b < a + an;
+}
+/* a plane set's corner masks (the table at 0x1A20, by the set's bytes) clear of the frame and the records */
+static int l5_masks_clear(spu_context* ctx, uint32_t pl, uint32_t rec, uint32_t recn, uint32_t sp)
+{
+    for (uint32_t i = 0; i < 6u; i++) {
+        const uint32_t ib = pl + i;
+        const u128 byq = spu_rotqby(spu_ls_read128(ctx, ib + 0xE0u), spu_ai(nf_u32q(ib), 13));
+        const uint32_t a = ((spu_pref_ld(&byq) & 255u) << 4) + 0x1A20u;
+        if (l5_overlap(a, 16u, rec, recn) || l5_overlap(a, 16u, sp, 0x300u)) return 0;
+    }
+    return 1;
+}
+/* one GET of the loop: 0 if the lifted code would halt there */
+static inline int l5_get(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t tag, uint32_t halt_pc)
+{
+    if (tag > 31u || (ea & 15u)) {
+        extern void spu_halt(spu_context*);
+        fprintf(stderr, "[spu] HALT-ASSERT heqi pc=0x%05X img=%d\n", halt_pc, ctx->image_id);
+        ctx->status = SPU_STATUS_STOPPED_BY_HALT;
+        spu_halt(ctx);
+        return 0;
+    }
+    ctx->mfc_lsa = lsa; ctx->mfc_eah = 0; ctx->mfc_eal = ea; ctx->mfc_size = size; ctx->mfc_tag = tag & 0x1Fu;
+    if (__builtin_expect(l5_pages_ok(ea, size) && lsa + size <= SPU_LS_SIZE, 1)) {
+        memcpy(&ctx->ls[lsa], vm_base + ea, size);
+        return 1;
+    }
+    s_l5_slow++;
+    spu_wrch_u32(ctx, MFC_Cmd, 0x40u);
+    spu_wrch_u32(ctx, MFC_WrTagUpdate, 2u);   /* the mask stands from the loop's wait */
+    (void)spu_rdch_u32(ctx, MFC_RdTagStat);
+    return 1;
+}
+static void img5_loop_native(spu_context* ctx)
+{
+#define L5P(n) spu_pref_ld(&ctx->gpr[n])
+    const u128 R1 = ctx->gpr[1];
+    const uint32_t sp = spu_pref_ld(&R1);
+    const uint32_t r83 = L5P(83), r84 = L5P(84), r87 = L5P(87), r88 = L5P(88), r91 = L5P(91), r92 = L5P(92);
+    const uint32_t r94 = L5P(94), r96 = L5P(96), r97 = L5P(97), r98 = L5P(98), r99 = L5P(99), r101 = L5P(101);
+    uint32_t r85 = L5P(85), r86 = L5P(86), r82 = L5P(82), b = L5P(9) & 1u;
+    /* the shapes this was written for (the setup's constants), else the lifted loop */
+    const uint32_t rec = r83 + r82, recn = 16u * (r87 - r85) + 16u;   /* the records the loop writes */
+    const int ok = L5P(95) == 0x40u && L5P(100) == 1u && (L5P(9) == 0u || L5P(9) == 1u) && r85 < r87 &&
+                   r87 - r85 < 0x4000u && (vm_base || ppu_vm_size) && r101 == sp + 0x20u && r88 == sp + 0x30u &&
+                   !l5_overlap(r98, 0xF0u, sp, 0x300u) && !l5_overlap(r97, 0xF0u, sp, 0x300u) &&
+                   !l5_overlap(r98, 0xF0u, rec, recn) && !l5_overlap(r97, 0xF0u, rec, recn) &&
+                   !l5_overlap(0x1A20u, 0x90u, rec, recn) && !l5_overlap(0x1A20u, 0x90u, sp, 0x300u) &&
+                   l5_masks_clear(ctx, r98, rec, recn, sp) && l5_masks_clear(ctx, r97, rec, recn, sp);
+    if (!ok) { s_l5_lifted++; SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
+    SPU_PC_HINT(ctx, 0x314D8);
+    const uint32_t tag = l5_word(ctx, r84 + 36u);
+    const u128 tagmask = spu_shl(ctx->gpr[100], nf_u32q(tag));
+    /* 0x14D8's wait, once: the setup's GETs of object 0 (whichever way they went) are done after it */
+    ctx->mfc_tag_mask = spu_pref_ld(&tagmask);
+    spu_wrch_u32(ctx, MFC_WrTagUpdate, 2u);
+    (void)spu_rdch_u32(ctx, MFC_RdTagStat);
+    const img5_k k = img5_consts(R1);
+    img4_mat m = img5_mat_shuffles();
+    img5_planes_t pa, pb;
+    img5_planes_load(ctx, r98, &pa);
+    img5_planes_load(ctx, r97, &pb);
+    u128 masks[7];
+    for (uint32_t j = 0; j < 7u; j++) masks[j] = spu_ls_read128(ctx, 0x1A30u + 16u * j);
+    const u128 half = spu_ilhu(0x3F00), c1 = ctx->gpr[93];
+    const uint32_t n0 = r85;
+    for (;;) {
+        /* 0x14D8 */
+        r85++;
+        r86 += 4u;
+        const uint32_t nb = b ^ 1u;
+        if (r87 > r85) {
+            const uint32_t ea1 = l5_word(ctx, r86 + r92), ea2 = l5_word(ctx, r86 + r91);
+            if (!l5_get(ctx, r96 + (nb << 5), ea1, 32u, tag, 0x155Cu)) return;
+            if (!l5_get(ctx, r94 + (nb << 6), ea2, 64u, tag, 0x15C4u)) return;
+            if (r87 > r85 + 1u) {   /* the object after: its lines on the way while this one is worked */
+                const uint32_t pa1 = l5_word(ctx, r86 + 4u + r92), pa2 = l5_word(ctx, r86 + 4u + r91);
+                __builtin_prefetch(vm_base + pa1);
+                __builtin_prefetch(vm_base + pa2);
+                __builtin_prefetch(vm_base + pa2 + 63u);
+            }
+        }
+        /* 0x13A8: object r85 - 1 from half b */
+        const uint32_t mat = r94 + (b << 6), box = r96 + (b << 5);
+        for (uint32_t r = 0; r < 4u; r++) m.r[r] = spu_ls_read128(ctx, mat + 16u * r);
+        const u128 d = spu_fs(spu_ls_read128(ctx, r99), m.r[3]);
+        spu_ls_write128(ctx, r101, d);
+        const u128 x2 = spu_fm(d, d), y = spu_rotqbyi(d, 4), z = spu_rotqbyi(d, 8);
+        const u128 s2 = spu_fma(z, z, spu_fma(y, y, x2));
+        const u128 e = spu_fi(s2, spu_frsqest(s2));
+        const u128 t = spu_fm(e, s2);
+        const u128 dist = spu_fma(spu_fnms(e, t, c1), spu_fm(t, half), t);
+        const uint32_t a = r82 + r83;
+        const u128 qa = nf_u32q(a);
+        spu_ls_write128(ctx, a, spu_shufb(dist, spu_ls_read128(ctx, a), spu_cwx(nf_u32q(r82), nf_u32q(r83))));
+        r82 += 16u;
+        const u128 hi = img5_w1(&k, spu_ls_read128(ctx, box + 16u)), lo = img5_w1(&k, spu_ls_read128(ctx, box));
+        u128 vmin, vmax;
+        img5_corners_calc(&m, masks, hi, lo, k.one, &vmin, &vmax);
+        spu_ls_write128(ctx, r88 + 16u, vmax);
+        spu_ls_write128(ctx, r88, vmin);
+        const u128 bhi = img5_w1(&k, vmax), blo = img5_w1(&k, vmin);
+        const u128 res1 = img5_planes_test(&pa, bhi, blo);
+        spu_ls_write128(ctx, a + 4u, spu_shufb(res1, spu_ls_read128(ctx, a + 4u), spu_cbd(qa, 4)));
+        const u128 res2 = img5_planes_test(&pb, bhi, blo);
+        spu_ls_write128(ctx, a + 5u, spu_shufb(res2, spu_ls_read128(ctx, a + 5u), spu_cbd(qa, 5)));
+        if (r87 == r85) break;
+        b = nb;
+    }
+    s_l5_objects += r85 - n0;   /* racy across the runners: a count for the report only */
+    SPU_DIRECT(ctx, 0x16B0, J5(000016B0));
+#undef L5P
+}
+
+/* Verify (F360_NATIVE_JOBS=2), hw59: the lifted loop comes back to 0x14D8 after each object (0x13A8's end branches
+ * there), so a whole-function check nested one level an object and compared little. Here each batch on its own: the
+ * native loop, then the lifted one from the same state (its returns to 0x14D8 pass straight on to the lifted code), both
+ * stopped at 0x16B0 (the loop's only exit); then the local store (but the 16 KB below sp) and the registers 0x16B0 on
+ * reads (r1, r84, r90; r80-r101 come back from the frame at 0x0D18's return) compared, and the job goes on from the
+ * lifted run's state. Thread-local marks, read only in verify mode. */
+static SPU_THREAD_LOCAL spu_context* t_l5_stop;   /* 0x16B0 returns instead of running on */
+static SPU_THREAD_LOCAL spu_context* t_l5_ref;    /* 0x14D8 runs the lifted loop */
+static void l5_run_pending(spu_context* ctx)
+{
+    void (**const tr)(spu_context*) = ctx->tramp_slot ? ctx->tramp_slot : &g_spu_trampoline_fn;
+    while (*tr) { void (*fn)(spu_context*) = *tr; *tr = 0; fn(ctx); }
+}
+static void img5_loop_verify(spu_context* ctx)
+{
+    nf_state** st = nf_vw_states(ctx);
+    if (!st) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
+    const uint32_t sp0 = spu_pref_ld(&ctx->gpr[1]) & SPU_LS_MASK;
+    nf_save(ctx, st[0]);
+    t_l5_stop = ctx;
+    t_l5_ref = ctx;   /* the native's fallback (an object handed to the lifted loop) comes back lifted too */
+    img5_loop_native(ctx);
+    l5_run_pending(ctx);
+    const uint32_t pc_n = ctx->pc;
+    nf_save(ctx, st[1]);
+    nf_load(ctx, st[0]);
+    t_l5_ref = ctx;
+    J5(000014D8_lifted)(ctx);
+    l5_run_pending(ctx);
+    t_l5_ref = NULL;
+    t_l5_stop = NULL;
+    nf_checked(NF_LOOP5);
+    const uint32_t lo = sp0 > NF_VW_STACK ? sp0 - NF_VW_STACK : 0;
+    unsigned nq = 0;
+    uint32_t first = 0;
+    for (uint32_t a = 0; a < SPU_LS_SIZE; a += 16) {
+        if (a >= lo && a < sp0) continue;
+        if (memcmp(ctx->ls + a, st[1]->ls + a, 16)) { if (!nq) first = a; nq++; }
+    }
+    static const int k_live[3] = { 1, 84, 90 };
+    int rbad = -1;
+    for (int i = 0; i < 3 && rbad < 0; i++)
+        if (memcmp(&ctx->gpr[k_live[i]], &st[1]->gpr[k_live[i]], 16)) rbad = k_live[i];
+    if (rbad < 0 && (((ctx->pc ^ pc_n) & SPU_LS_MASK) || (ctx->pc & SPU_LS_MASK) != 0x16B0u)) rbad = 128;
+    if (nq || rbad >= 0) {
+        s_nf_differ[NF_LOOP5]++;
+        if (s_nf_logged < 12u) {
+            s_nf_logged++;
+            if (nq) {
+                const uint32_t* w = (const uint32_t*)(ctx->ls + first);
+                const uint32_t* g = (const uint32_t*)(st[1]->ls + first);
+                fprintf(stderr, "[native] %s differs: %u quadwords of local store (sp 0x%05X), first at 0x%05X: lifted "
+                        "%08X %08X %08X %08X, native %08X %08X %08X %08X\n", k_nf_name[NF_LOOP5], nq, sp0, first,
+                        w[0], w[1], w[2], w[3], g[0], g[1], g[2], g[3]);
+            }
+            if (rbad >= 0)
+                fprintf(stderr, "[native] %s differs: %s %d (lifted pc 0x%05X, native 0x%05X)\n", k_nf_name[NF_LOOP5],
+                        rbad == 128 ? "the exit pc" : "register", rbad, ctx->pc, pc_n);
+        }
+    }
+    if ((ctx->pc & SPU_LS_MASK) != 0x16B0u) return;   /* not seen: the lifted loop left elsewhere (a halt) */
+    SPU_DIRECT(ctx, 0x16B0, J5(000016B0_lifted));
+}
+
+void J5(000014D8)(spu_context* ctx)
+{
+    const int m = nf_m(NF_LOOP5);
+    if (m == 2 && t_l5_ref == ctx) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }   /* the reference run's next object */
+    s_nf_calls[NF_LOOP5]++;
+    if (m == 0 || s_nf_off[NF_PLANES5] || s_nf_off[NF_CORNERS5]) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
+    if (m == 2) { img5_loop_verify(ctx); return; }
+    img5_loop_native(ctx);
+}
+/* 0x16B0 (the PUTs after the loop) stays lifted; here only verify mode's stop */
+void J5(000016B0)(spu_context* ctx)
+{
+    if (__builtin_expect(s_native_mode == 2, 0) && t_l5_stop == ctx) { ctx->pc = 0x16B0; return; }
+    SPU_DIRECT(ctx, 0x16B0, J5(000016B0_lifted));
 }
 
 /* ---- image 4: a test of the main function's hit path (PC, F360_NATIVE_HITTEST=1 with F360_NATIVE_JOBS=2) ----------
