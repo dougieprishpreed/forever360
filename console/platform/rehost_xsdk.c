@@ -550,7 +550,7 @@ unsigned f360_thread_place_hw(unsigned role)
     /* hw34: the backend's thread (rsx_be_thread.c) beside the renderer's on its core, at the default priority: above
      * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
     case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
-                            hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 3u; break; }
+                            hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 4u; break; }   /* hw64: 4 (hw62-63's A/B) */
     case F360_HW_SAMPLER: hw = 0; break;   /* hw36: wakes each ms for a few loads; beside the main thread */
     /* hw39: the movie decoder on 0, the main thread's (which mostly waits while a movie plays). hw38 put it on 3, whose
      * core's other thread, the renderer's walk, spent ~24 ms on each new picture's texture: decode 26.8 ms, conversion
@@ -582,7 +582,7 @@ unsigned f360_thread_place_hw(unsigned role)
 unsigned f360_be_hw_default(void)
 {
     const char* e = getenv("F360_BE_HW");
-    return (e && *e >= '0' && *e <= '5') ? (unsigned)(*e - '0') : 3u;
+    return (e && *e >= '0' && *e <= '5') ? (unsigned)(*e - '0') : 4u;   /* hw64: 4, as the A/B found (+1.4 to +2) */
 }
 int f360_thread_move_quiet(unsigned hw)
 {

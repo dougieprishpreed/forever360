@@ -2,6 +2,59 @@
 
 Newest first.
 
+## 2026-12-11: hw64 staged (image 5 under suspicion: its split off, a sampled verify on the console, an A/B against the lifted loop)
+
+The user, with hw63's log: a regression, performance terrible. For the last few builds, walking on the storybook map has
+been slow and choppy where it was smooth and fast. Standing visual issues, set aside until performance is better:
+
+- the "King's Cosmos" / "RoboKing's Cosmos" text on the storybook map flickers constantly;
+- the object previews at the bottom left in play are missing;
+- the heart power-up's purple beacon looks black from a distance;
+- the planet is missing while the King judges the level's result;
+- the spiral closing in when a file is chosen shows corrupted pixels at its close.
+
+**What hw63 showed (work/hw63/console/f360.log):**
+
+- Levels at 3.7-4.5 frames a second, with ~4,800 draws a frame (hw62: ~960). Image 5 in parts ran (954 jobs a 10 s,
+  534 parts taken by other workers, 650 calls refused while another job's parts were out).
+- Image 5 ran ~35 jobs a frame, as in hw62, but image 4's jobs a frame doubled, and the game sent five times the draws.
+  Image 5 is the visibility and distance test (each object's box against the view's planes); its results decide what
+  the game draws. Either the split gives different answers on the console, or the play was in a much heavier place.
+  The log alone can't tell which.
+- The A/B paired (its first run): the backend's worker on hardware thread 4 +1.37 frames a second (+-0.71, 10 turns).
+  hw62's pairing gave ~+2.
+- **The storybook map** (a 60-frames-a-second scene; the menus are the game's own 30): 40-44 presents a second in
+  hw43-hw55, 38 in hw58, 33-34 in hw59 and hw61, 37 in hw62. hw59 made image 5's object loop native.
+- So both slowdowns line up with image 5's native code: hw59's loop (the map) and hw63's split (the levels).
+  - PC checks found the native loop the same as the lifted one (pc62v, 16,384+ loops). They ran the tutorial on a
+    little-endian host with exact floats; the console is big-endian with approximate floats.
+
+**In hw64:**
+
+- **Image 5 in parts off by default** (F360_L5_PARTS=1 turns it on).
+- **A sampled verify on the console** (F360_L5_VERIFY, 64; 0 none):
+  - One job in 64 runs the native loop and then the lifted one from the same state, and compares the local store and
+    the live registers (img5_loop_verify, as F360_NATIVE_JOBS=2 does for every job). It alternates between the loop
+    in parts and one object at a time.
+  - New line: "[spuprof] image 5's object loop checked against the lifted loop (hw64 ...)", with jobs and differences
+    for each way since the start. The first 12 differences are logged as "[native] image 5 object loop (0x14D8)
+    differs: ..." with the first differing local-store address and both values.
+  - The verify's stop and reference marks now work outside F360_NATIVE_JOBS=2 (thread-local, set only while a verify
+    runs).
+- **The A/B's mode 2: image 5's object loop lifted** (as hw58 ran it), in 10 s turns against native. In the paired
+  line, a jump in draws a frame between neighbouring turns would show the native loop changing what the game draws.
+- **The backend's worker on hardware thread 4 by default** (two paired A/Bs: +2, +1.4). F360_BE_HW=3 puts it back.
+- PC (pc64a, F360_L5_VERIFY=8, the A/B on): 2,048+ sampled verifies, both ways, 0 differ; no faults.
+
+**What to look for in hw64's log:**
+
+1. The verify line, and any "differs" lines (the address says which output differs: the distance word, or the two
+   plane bytes of a record).
+2. The A/B paired line: frames a second and the draws a frame's drift.
+3. On the storybook map: presents a second, against hw55's 42.
+
+**Staged:** E:\Apps\forever360\f360.xex (work/hw64/f360.xex, SHA-1 192c0e876d99642a8536daf20b94c9e6127fd107).
+
 ## 2026-12-10: hw63 staged (image 5 in parts really on; fetch plans keyed without addresses; the A/B paired turn by turn)
 
 The user, with hw62's log: is a 10 s A/B fair when the level's load moves? Some heavy stretches felt faster.

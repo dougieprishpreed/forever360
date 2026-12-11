@@ -102,6 +102,7 @@ static void nf_differ(int f, uint32_t at, const u128* want, const u128* got, uns
     }
 }
 
+static unsigned long long s_l5_vf_n[2], s_l5_vf_bad[2];   /* hw64: sampled verifies by way (parts, one at a time) */
 void f360_native_report(void (*out)(const char*))
 {
     /* lines under 400 characters: the console's xsdk_log_write cuts a line at 510 */
@@ -138,6 +139,12 @@ void f360_native_report(void (*out)(const char*))
                  s_l5_par_objects, c[1], c[0], c[2], c[3], s_l5_par_alone, s_l5_par_redo);
         out(b);
         s_l5_par_jobs = s_l5_par_objects = s_l5_par_alone = s_l5_par_redo = 0;
+    }
+    {   /* hw64: the sampled verify (F360_L5_VERIFY, 1 job in 64): each way against the lifted loop, since the start */
+        snprintf(b, sizeof b, "[spuprof] image 5's object loop checked against the lifted loop (hw64, 1 job in "
+                 "F360_L5_VERIFY), since the start: in parts %llu jobs, %llu differ; one at a time %llu jobs, %llu differ",
+                 s_l5_vf_n[0], s_l5_vf_bad[0], s_l5_vf_n[1], s_l5_vf_bad[1]);
+        out(b);
     }
 }
 
@@ -1161,15 +1168,19 @@ static void l5_part(void* arg, unsigned c)
         l5_object(p, scr, j);
     }
 }
-static int l5_par_env = -1;   /* F360_L5_PARTS=0: one object after another, as hw59-61 */
+static int l5_par_env = -1;   /* F360_L5_PARTS=1: in parts (hw63); else one object after another, as hw59-62 */
+static SPU_THREAD_LOCAL int t_l5_force;   /* hw64, the sampled verify: 1 in parts, 2 one at a time, 0 as set */
 static int s_l5_par_said;
 /* The objects in parts, when the shapes allow (above); 0 when not taken (nothing written) */
 static int img5_loop_parts(spu_context* ctx, const img5_k* k, const img4_mat* m0, const img5_planes_t* pa,
                            const img5_planes_t* pb, const u128* masks, u128 half, u128 c1, uint32_t tag)
 {
 #define L5P(n) spu_pref_ld(&ctx->gpr[n])
-    if (l5_par_env < 0) { const char* e = getenv("F360_L5_PARTS"); l5_par_env = !(e && *e == '0'); }
-    if (!l5_par_env || tag > 31u) return 0;   /* hw63: no vm_base test (the console maps guest memory 1:1, vm_base 0) */
+    /* hw64: off unless F360_L5_PARTS=1 (hw63's console: ~4,800 draws a frame against hw62's ~960 once it ran);
+     * the sampled verify takes it in turn all the same (t_l5_force) */
+    if (l5_par_env < 0) { const char* e = getenv("F360_L5_PARTS"); l5_par_env = e && *e == '1'; }
+    if (t_l5_force == 1) {} else if (t_l5_force == 2 || !l5_par_env) return 0;
+    if (tag > 31u) return 0;   /* hw63: no vm_base test (the console maps guest memory 1:1, vm_base 0) */
     const uint32_t sp = spu_pref_ld(&ctx->gpr[1]);
     const uint32_t r82 = L5P(82), r83 = L5P(83), r85 = L5P(85), r86 = L5P(86), r87 = L5P(87), r88 = L5P(88);
     const uint32_t r91 = L5P(91), r92 = L5P(92), r94 = L5P(94), r96 = L5P(96), r99 = L5P(99), r101 = L5P(101);
@@ -1387,16 +1398,38 @@ static void img5_loop_verify(spu_context* ctx)
 void J5(000014D8)(spu_context* ctx)
 {
     const int m = nf_m(NF_LOOP5);
-    if (m == 2 && t_l5_ref == ctx) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }   /* the reference run's next object */
+    if (t_l5_ref == ctx) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }   /* a verify's reference run's next object */
     s_nf_calls[NF_LOOP5]++;
+    {   /* hw64: the A/B's mode 2, the loop lifted as hw58 ran it */
+        extern volatile int g_f360_ab_mode;
+        if (g_f360_ab_mode == 2) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
+    }
     if (m == 0 || s_nf_off[NF_PLANES5] || s_nf_off[NF_CORNERS5]) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
     if (m == 2) { img5_loop_verify(ctx); return; }
+    {   /* hw64: one job in F360_L5_VERIFY (64; 0 none) verified on the console too, parts and one at a time in turn */
+        static int every = -1;
+        static volatile unsigned n;
+        if (every < 0) { const char* e = getenv("F360_L5_VERIFY"); every = e ? atoi(e) : 64; }
+        if (every > 0) {
+            const unsigned k = __atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED);
+            if (k % (unsigned)every == 0u) {
+                const int way = (int)((k / (unsigned)every) & 1u);   /* 0 parts, 1 one at a time */
+                const unsigned long long bad0 = s_nf_differ[NF_LOOP5];
+                t_l5_force = way ? 2 : 1;
+                img5_loop_verify(ctx);
+                t_l5_force = 0;
+                s_l5_vf_n[way]++;
+                if (s_nf_differ[NF_LOOP5] != bad0) s_l5_vf_bad[way]++;
+                return;
+            }
+        }
+    }
     img5_loop_native(ctx);
 }
 /* 0x16B0 (the PUTs after the loop) stays lifted; here only verify mode's stop */
 void J5(000016B0)(spu_context* ctx)
 {
-    if (__builtin_expect(s_native_mode == 2, 0) && t_l5_stop == ctx) { ctx->pc = 0x16B0; return; }
+    if (__builtin_expect(t_l5_stop == ctx, 0)) { ctx->pc = 0x16B0; return; }   /* hw64: the sampled verify's too */
     SPU_DIRECT(ctx, 0x16B0, J5(000016B0_lifted));
 }
 

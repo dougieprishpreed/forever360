@@ -197,7 +197,8 @@ static void be_idle_poll(void)
     extern unsigned f360_be_hw_default(void);
     extern int f360_thread_move_quiet(unsigned hw);
     static unsigned cur = 99u;
-    const unsigned want = g_f360_ab_mode == 2 ? 4u : f360_be_hw_default();
+    (void)g_f360_ab_mode;   /* hw64: the A/B's mode 2 is image 5's loop lifted; the worker stays put */
+    const unsigned want = f360_be_hw_default();
     if (want == cur) return;
     if (f360_thread_move_quiet(want)) cur = want;
 }

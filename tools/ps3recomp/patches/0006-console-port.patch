@@ -3352,7 +3352,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..381bb00c 100644
+index f922b745..5cb9ca7a 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -9,6 +9,7 @@
@@ -3903,7 +3903,7 @@ index f922b745..381bb00c 100644
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "the backend's worker on hardware thread 4" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "image 5's object loop lifted (as hw58)" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
