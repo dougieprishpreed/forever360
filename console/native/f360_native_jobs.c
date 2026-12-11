@@ -103,6 +103,7 @@ static void nf_differ(int f, uint32_t at, const u128* want, const u128* got, uns
 }
 
 static unsigned long long s_l5_vf_n[2], s_l5_vf_bad[2];   /* hw64: sampled verifies by way (parts, one at a time) */
+static unsigned long long s_l5_tk_touch, s_l5_tk_loop[2], s_l5_tm_jobs[2], s_l5_tm_objs[2];   /* hw65 */
 void f360_native_report(void (*out)(const char*))
 {
     /* lines under 400 characters: the console's xsdk_log_write cuts a line at 510 */
@@ -139,6 +140,22 @@ void f360_native_report(void (*out)(const char*))
                  s_l5_par_objects, c[1], c[0], c[2], c[3], s_l5_par_alone, s_l5_par_redo);
         out(b);
         s_l5_par_jobs = s_l5_par_objects = s_l5_par_alone = s_l5_par_redo = 0;
+    }
+    {   /* hw65: the object loop's time, with the touch-ahead (as built) and without (the A/B's mode 2) */
+        const double us = 49.875;
+        snprintf(b, sizeof b, "[spuprof] image 5's object loop timed (hw65), these 10 s: with the touch-ahead %llu jobs, "
+                 "%.1f objects a job, %.1f us a job (the touch %.1f us of it), %.2f us an object; without it %llu jobs, "
+                 "%.1f objects a job, %.1f us a job, %.2f us an object", s_l5_tm_jobs[0],
+                 s_l5_tm_jobs[0] ? (double)s_l5_tm_objs[0] / s_l5_tm_jobs[0] : 0.0,
+                 s_l5_tm_jobs[0] ? s_l5_tk_loop[0] / us / s_l5_tm_jobs[0] : 0.0,
+                 s_l5_tm_jobs[0] ? s_l5_tk_touch / us / s_l5_tm_jobs[0] : 0.0,
+                 s_l5_tm_objs[0] ? s_l5_tk_loop[0] / us / s_l5_tm_objs[0] : 0.0, s_l5_tm_jobs[1],
+                 s_l5_tm_jobs[1] ? (double)s_l5_tm_objs[1] / s_l5_tm_jobs[1] : 0.0,
+                 s_l5_tm_jobs[1] ? s_l5_tk_loop[1] / us / s_l5_tm_jobs[1] : 0.0,
+                 s_l5_tm_objs[1] ? s_l5_tk_loop[1] / us / s_l5_tm_objs[1] : 0.0);
+        out(b);
+        s_l5_tk_touch = 0;
+        s_l5_tk_loop[0] = s_l5_tk_loop[1] = s_l5_tm_jobs[0] = s_l5_tm_jobs[1] = s_l5_tm_objs[0] = s_l5_tm_objs[1] = 0;
     }
     {   /* hw64: the sampled verify (F360_L5_VERIFY, 1 job in 64): each way against the lifted loop, since the start */
         snprintf(b, sizeof b, "[spuprof] image 5's object loop checked against the lifted loop (hw64, 1 job in "
@@ -1245,6 +1262,59 @@ static int img5_loop_parts(spu_context* ctx, const img5_k* k, const img4_mat* m0
     return 1;
 #undef L5P
 }
+/* hw65: the timebase (49.875 a us on the console; the PC's a stand-in) */
+static inline uint32_t l5_tb(void)
+{
+#if defined(__powerpc__) || defined(__PPC__) || defined(__ppc__)
+    uint32_t tb;
+    __asm__ volatile("mftb %0" : "=r"(tb));
+    return tb;
+#else
+    return 0u;
+#endif
+}
+static int l5_touch_on(void)   /* F360_L5_TOUCH=0 turns it off */
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("F360_L5_TOUCH"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the word at local-store address a (4-aligned), read as bytes: no vector to integer move */
+static inline uint32_t l5_ls_word(const spu_context* ctx, uint32_t a)
+{
+    const uint8_t* p = ctx->ls + (a & SPU_LS_MASK & ~3u);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+/* hw65: image 5's objects, the remaining ones (r85 + 1 .. r87 - 1, their list entries at r86 + 4i), their box and
+ * matrix lines loaded before the loop, two objects at a time: eight loads issued before any is used, so their misses
+ * (~316 ns each on the console, more with a TLB miss, which drops a prefetch) overlap instead of one after another.
+ * Only touched: the loop still reads each object's bytes when it comes to it, so what it reads is unchanged. Pages
+ * not committed are skipped (a touch there would fault). */
+static volatile uint32_t s_l5_sink;
+static void l5_touch(const spu_context* ctx, uint32_t r85, uint32_t r86, uint32_t r87, uint32_t r91, uint32_t r92)
+{
+    if (r87 <= r85 + 1u) return;
+    const uint32_t cnt = r87 - r85 - 1u;
+    const uint8_t* const dummy = ctx->ls;
+    uint32_t acc = 0;
+    for (uint32_t i = 1; i <= cnt; i += 2u) {
+        const uint8_t* p[8];
+        for (uint32_t q = 0; q < 8u; q++) p[q] = dummy;
+        for (uint32_t k = 0; k < 2u && i + k <= cnt; k++) {
+            const uint32_t la = r86 + 4u * (i + k);
+            if (((la + r92) | (la + r91)) & 3u) continue;
+            const uint32_t e1 = l5_ls_word(ctx, la + r92), e2 = l5_ls_word(ctx, la + r91);
+            if (l5_pages_ok(e1, 32u)) { p[4u * k] = vm_base + e1; p[4u * k + 1u] = vm_base + e1 + 31u; }
+            if (l5_pages_ok(e2, 64u)) { p[4u * k + 2u] = vm_base + e2; p[4u * k + 3u] = vm_base + e2 + 63u; }
+        }
+        const uint32_t a0 = *(const volatile uint8_t*)p[0], a1 = *(const volatile uint8_t*)p[1];
+        const uint32_t a2 = *(const volatile uint8_t*)p[2], a3 = *(const volatile uint8_t*)p[3];
+        const uint32_t a4 = *(const volatile uint8_t*)p[4], a5 = *(const volatile uint8_t*)p[5];
+        const uint32_t a6 = *(const volatile uint8_t*)p[6], a7 = *(const volatile uint8_t*)p[7];
+        acc += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    }
+    s_l5_sink = acc;
+}
 static void img5_loop_native(spu_context* ctx)
 {
 #define L5P(n) spu_pref_ld(&ctx->gpr[n])
@@ -1278,6 +1348,14 @@ static void img5_loop_native(spu_context* ctx)
     for (uint32_t j = 0; j < 7u; j++) masks[j] = spu_ls_read128(ctx, 0x1A30u + 16u * j);
     const u128 half = spu_ilhu(0x3F00), c1 = ctx->gpr[93];
     const uint32_t n0 = r85;
+    const uint32_t l5_t0 = l5_tb();   /* hw65 */
+    {   /* hw65: every remaining object's lines touched first, two objects (eight loads) in flight at a time */
+        extern volatile int g_f360_ab_mode;
+        if (g_f360_ab_mode != 2 && l5_touch_on()) {
+            l5_touch(ctx, r85, r86, r87, r91, r92);
+            s_l5_tk_touch += l5_tb() - l5_t0;
+        }
+    }
     {   /* hw62: in parts across the pool's idle workers, when the shapes allow */
         /* -1 (no scratch anywhere): the loop below makes every write again, the same ones */
         const int pr = img5_loop_parts(ctx, &k, &m, &pa, &pb, masks, half, c1, tag);
@@ -1327,6 +1405,13 @@ static void img5_loop_native(spu_context* ctx)
         b = nb;
     }
     s_l5_objects += r85 - n0;   /* racy across the runners: a count for the report only */
+    {   /* hw65: the loop's time, by the A/B's mode (racy counts: the report's only) */
+        extern volatile int g_f360_ab_mode;
+        const int w = g_f360_ab_mode == 2;
+        s_l5_tk_loop[w] += l5_tb() - l5_t0;
+        s_l5_tm_jobs[w]++;
+        s_l5_tm_objs[w] += r85 - n0;
+    }
     SPU_DIRECT(ctx, 0x16B0, J5(000016B0));
 #undef L5P
 }
@@ -1400,16 +1485,17 @@ void J5(000014D8)(spu_context* ctx)
     const int m = nf_m(NF_LOOP5);
     if (t_l5_ref == ctx) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }   /* a verify's reference run's next object */
     s_nf_calls[NF_LOOP5]++;
-    {   /* hw64: the A/B's mode 2, the loop lifted as hw58 ran it */
-        extern volatile int g_f360_ab_mode;
-        if (g_f360_ab_mode == 2) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
-    }
+    /* hw64's A/B (the loop lifted as hw58 ran it) answered: native 0.70 ms a job, lifted 1.68; native +1 to +2
+     * frames a second paired. hw65's mode 2 is the fetch plans' (rsx_draw_engine.c dc_plan_get). */
     if (m == 0 || s_nf_off[NF_PLANES5] || s_nf_off[NF_CORNERS5]) { SPU_DIRECT(ctx, 0x14D8, J5(000014D8_lifted)); }
     if (m == 2) { img5_loop_verify(ctx); return; }
     {   /* hw64: one job in F360_L5_VERIFY (64; 0 none) verified on the console too, parts and one at a time in turn */
         static int every = -1;
         static volatile unsigned n;
-        if (every < 0) { const char* e = getenv("F360_L5_VERIFY"); every = e ? atoi(e) : 64; }
+        /* hw65: off unless asked. hw64 answered it (in parts 186 of 186 differ, one at a time 0 of 186), and its
+         * run ended with an image 5 job spinning at 0x0A40: the verify restores the registers and the local store
+         * between its runs, not the MFC's queue and channels */
+        if (every < 0) { const char* e = getenv("F360_L5_VERIFY"); every = e ? atoi(e) : 0; }
         if (every > 0) {
             const unsigned k = __atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED);
             if (k % (unsigned)every == 0u) {

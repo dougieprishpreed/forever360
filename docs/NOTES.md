@@ -2,6 +2,61 @@
 
 Newest first.
 
+## 2026-12-11: hw65 staged (hw64's freeze removed; image 5's objects touched ahead and timed)
+
+The user, with hw64's log: it froze during play (audio on, the guide button worked), so the run is short. Then: besides
+the fixes, go all out on frame rate this round.
+
+**What hw64 showed (work/hw64/console/f360.log):**
+
+- **The sampled verify answered:** image 5 in parts differs from the lifted loop in 186 of 186 jobs, one at a time in 0
+  of 186.
+  - In parts, the differences are three quadwords just above sp (0x048A0): the slots the loop leaves for the code after
+    it, the last object's distance and its box. Every job shows the same native value, with w = 0 where the lifted
+    loop's w is -1. So the parts saw the last object's matrix as zeros: they read every object at the job's start, while
+    the loop reaches the last one ~0.6 ms later.
+  - That reads as a race with whatever fills those matrices, hidden by the loop's pace. Parts stay off; not fixable
+    safely as they are.
+  - The one-at-a-time native loop (hw59 on) matches the lifted one.
+- **The A/B (the loop lifted as hw58 against native):** lifted 1.68 ms a job against native 0.70. Paired, native +1.0
+  to +2.2 frames a second. Native stays.
+- **The freeze:** at ~140 s, the main thread waited on flag 0x11B12500 for good. Image 5's job samples in the last 10 s
+  were 99.5% at 0x0A40, one worker's whole time: a job spinning, not hw60's race. hw62 and hw63 had no such hang; hw64
+  added the sampled verify. The verify restores the registers and the local store between its runs, not the MFC's queue
+  and channels, and a job left waiting on DMA that never comes would spin. So the verify is off by default now
+  (F360_L5_VERIFY=<n> turns it on).
+- **The storybook map:** 425 presents in a 10 s (42.5 a second) early in the run, hw55's rate again (hw59-62: 33-37).
+  The likeliest cause is the backend's worker on hardware thread 4 (its default since hw64).
+- **Levels:** 14-24 frames a second a turn before the freeze (hw62: 12-26, mostly 14-16).
+- **The main thread in play:** imports 50.9% (the job chain's hidden waits), game code 45.5%. Image 5 is the biggest
+  job it waits on: ~35 a frame at 0.70 ms, ~24 ms a frame.
+
+**In hw65:**
+
+- **The sampled verify off** (hw64's freeze).
+- **Image 5's objects touched ahead** (f360_native_jobs.c l5_touch):
+  - Image 5's loop costs ~4.6 us an object on the console. Its arithmetic (~300 VMX operations, all inline) should take
+    well under 1 us, so the rest is likely memory: each object's box (32 B) and matrix (64 B) lie at scattered guest
+    addresses on 4 KB pages, and the loop's one-object-ahead prefetch is dropped on a TLB miss.
+  - Before the loop, every remaining object's lines are loaded two objects (eight loads) at a time, all issued before
+    any is used, so their misses overlap.
+  - Results can't change: the loop still reads each object when it reaches it. Uncommitted pages are skipped. The list
+    entries are read as bytes (no vector-to-integer move).
+  - F360_L5_TOUCH=0 turns it off.
+- **Image 5's loop timed:** a new line, "[spuprof] image 5's object loop timed (hw65)", gives jobs, objects a job, us a
+  job (the touch's share) and us an object, with and without the touch.
+- **The A/B's mode 2: image 5 without the touch-ahead** (as hw64), paired.
+- The fetch plan's "draw before" memo is cleared while the table runs (a stale-memo hazard if the two paths alternate).
+
+**What to look for in hw65's log:**
+
+1. No freeze.
+2. The image 5 timing line: us an object with and without the touch.
+3. The A/B paired line.
+4. The main thread's import share (hw64: 50.9%).
+
+**Staged:** E:\Apps\forever360\f360.xex (work/hw65/f360.xex, SHA-1 ea938a27519fa705249665aa966b6b38747a546e). PC checks: pc65a (the hw61 plan path, F360_HW62_OFF=4: frames correct), pc65v (verify mode with the touch-ahead: 16,384+ loops, 0 differ).
+
 ## 2026-12-11: hw64 staged (image 5 under suspicion: its split off, a sampled verify on the console, an A/B against the lifted loop)
 
 The user, with hw63's log: a regression, performance terrible. For the last few builds, walking on the storybook map has
