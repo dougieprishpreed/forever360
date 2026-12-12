@@ -362,6 +362,10 @@ int f360_wt_init(uint32_t* lo, uint32_t* hi)
      * variant above: a page with no access at all is the one left to try (a fault on any access would track writes
      * at the cost of also catching reads) */
     const int na = wt_variant("a page made inaccessible (PAGE_NOACCESS)", WTV_TOUCHED | WTV_NOACCESS);
+    /* hw67: the game's heap (the RSX-mapped main memory with its meshes and index runs) is in 64 KB pages: whether one
+     * of those can be made inaccessible decides whether write tracking can cover it (the walk's sampled index checks,
+     * the vertex copies into the backend's rings) */
+    (void)wt_variant("a 64 KB page made inaccessible (hw67)", WTV_TOUCHED | WTV_LARGE | WTV_NOACCESS);
     /* hw47: hw45's console passed the inaccessible page alone (a fault in 36 us), so tracking takes it when read-only
      * fails: RSX local memory only (textures, vertex arrays, programs; the PS3's Cell reads it very slowly, so the game
      * hardly reads it, and no kernel call takes a buffer from it), each read before it is protected (rsx_draw_engine.c) */

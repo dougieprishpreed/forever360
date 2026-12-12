@@ -2,6 +2,79 @@
 
 Newest first.
 
+## 2026-12-11: hw67 staged (how the game submits its draws; fragment program shadows; no packed-tail mips on the console)
+
+The user asked why perf ideas keep needing console runs, and whether testing only the tutorial on PC was part of it.
+They asked for the visual backlog to be worked now, and for a renderer rewrite like the sound engine's.
+
+**Why PC predictions miss:** the console's walk time is guest-memory misses taken one after another (~316 ns each,
+in-order cores). The PC's out-of-order cores and big caches hide them. The PC route only reached the tutorial
+(~250 draws, a small katamari). PC runs can now load a copy of the user's save (commit 4e56370: capture on request,
+full-size and burst captures, sticks by pad file).
+
+**How Katamari Forever submits its draws** (F360_FIFO_TRACE=<flip>, a header trace, PC tutorial, flip 2200):
+
+- 53,414 headers a flip, 1,665 CALLs into command blocks in main memory (IO 0x08Dxxxxx).
+- Each object:
+  - a CALL into a vertex-setup block: 16 attribute formats and 16 offsets, one header a word, then 0x1C30;
+  - a CALL into a draw block: index array, begin, two DRAW_INDEX_ARRAY batches, end;
+  - inline in the ring: the texture registers, two transform-constant uploads, and a 4-word NV308A transfer that
+    patches one constant into the fragment program in local memory.
+- 1,480 of the flip's 1,633 called blocks are byte-identical in the next flip: per-mesh blocks built once.
+- The game's draw code is two small libgcm-style routine groups (0x3F85C0-0x3F8DDC, 0x3FAF00-0x3FB490). Intercepting
+  them would save the decode outside draws (~19 ms a frame on the console). The draw work itself (~35 ms) would remain.
+
+**The walk's cost, by part (hw65 console, per 600 flips):**
+
+| Part | Time | Per frame |
+|---|---|---|
+| Vertex fetch: fragment program read and its constants collected | 1.55 s | 2.6 ms |
+| Vertex fetch: plan preparation and native binding | 2.44 s | 4.1 ms |
+| Vertex fetch: index references (kept runs, sampled) | 1.60 s | 2.7 ms |
+| Textures | 4.2 s | 7.0 ms |
+| The per-draw fragment constant patch (0x0300/0304/030C/0400) | ~1.75 s | 2.9 ms |
+| The vertex-setup block (0x1740 runs) | 2.1 s | 3.5 ms |
+| Transform constants (0x1EFC) | 2.3 s | 3.9 ms |
+
+No single big item, as the sound engine was. It's a sum of ~15 parts of 1-10 ms each, mostly misses. Reaching
+30 fps needs the per-draw cuts and a second thread for the draw half of the walk. That split must handle the
+per-draw fragment program patch: the walk writes it into guest memory, and a draw thread reading later would see a
+later value. The shadows below are the first piece of that.
+
+**hw67:**
+
+- **Fragment program shadows** (rsx_draw_engine.c, eng_fp_shadow, rsx_fp_shadow_note):
+  - Each program is copied to host memory at its first use in a frame.
+  - The walk's own writes keep the copy current: inline NV308A words, both paths.
+  - A write the walk doesn't make drops every copy: gcm_store, SPU PUTs, the kernel's (rsx_wt_unprotect_range).
+  - The slot compare reads the copy, not guest memory. One use in 32 is compared with guest memory and a difference
+    counted.
+  - Basis: a PS3 title can only change a program the GPU may be reading through the command stream, in order with its
+    draws.
+  - PC tutorial: 236,700 of 237,900 finds from a copy, 6,900 compared and 0 different.
+  - F360_FP_SHADOW=0 turns it off; A/B mode 2 also turns it off.
+- **No mip level in the packed tail on the console** (rsx_vulkan_backend.c, vk_eng_texture_create, Xenos mode):
+  - Mip chains stop at the last level over 16 texels on a side.
+  - Every console-only item on the user's list is drawn small: the heart beacon black from afar, the Cosmos titles'
+    flicker, the spiral's sparkles.
+  - The PC draws the spiral (bursts every 3 flips) and the King's Cosmos title (12 frames) right.
+  - This is a test of the mip tail and a fix if it is the cause. F360_MIP_TAIL=1 keeps every level.
+- **Console self-test of a 64 KB page made inaccessible:** the game's heap (meshes, index runs) is in 64 KB pages.
+  Tracking it would remove the sampled index checks and allow keeping static vertex streams on the GPU.
+- **F360_FIFO_TRACE=<flip>:** every header the walk reads in that flip and the next. Counted by flip words; the
+  title's flips are lv1 words, not cellGcm calls.
+
+**For the console log:**
+
+- hw66 never ran on the console: the USB log was still hw65's. hw67 carries hw66's counters: sampled index runs found
+  changed despite unchanged samples (the disappearing-objects suspect), program runs, draw bursts.
+- The "[wt] self-test, a 64 KB page made inaccessible (hw67)" line.
+- The "fragment program shadows (hw67)" line: stale count and finds.
+- The beacon, the Cosmos titles and the spiral with the mip cap.
+
+**PC findings:** music decode errors (ATRAC) on PC only (0 on the console); the PC tutorial hung once at ~6,000 flips
+(pc66y). The storybook map runs ~62 frames a second on PC.
+
 ## 2026-12-11: hw66 staged (vertex-program uploads in one call, each draw's guest lines asked for at once)
 
 The user, with hw65's log: objects have been briefly disappearing or flickering for the past few builds, more as the
