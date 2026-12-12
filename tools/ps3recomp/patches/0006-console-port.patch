@@ -215,10 +215,20 @@ index f231ea26..18343ef9 100644
          if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
              usleep(5000);
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 5f8a2fa2..90fa8b13 100644
+index 5f8a2fa2..6fd87706 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -38,7 +38,14 @@ static double pad_clock(unsigned long long t0_ms)
+@@ -26,6 +26,9 @@
+  * frame rate, and a wall-clock schedule then presses START on the logos; a
+  * flip schedule replays the same screens however slow the run is. */
+ extern u32 cellGcm_flip_request_count(void);
++/* forever360 (hw66, PC tests): PAD_FILE's "s lx ly rx ry" lines hold the sticks ("s" alone lets go) */
++static int s_pf_stick_on;
++static unsigned char s_pf_stick[4] = { 128, 128, 128, 128 };
+ static double pad_clock(unsigned long long t0_ms)
+ {
+     static int flips = -1;
+@@ -38,7 +41,14 @@ static double pad_clock(unsigned long long t0_ms)
   * Backend selection
   * -----------------------------------------------------------------------*/
  
@@ -234,7 +244,7 @@ index 5f8a2fa2..90fa8b13 100644
    #define PAD_BACKEND_SDL2  1
    #define PAD_BACKEND_XINPUT 0
  #elif defined(_WIN32)
-@@ -49,6 +56,10 @@ static double pad_clock(unsigned long long t0_ms)
+@@ -49,6 +59,10 @@ static double pad_clock(unsigned long long t0_ms)
    #define PAD_BACKEND_XINPUT 0
  #endif
  
@@ -245,7 +255,7 @@ index 5f8a2fa2..90fa8b13 100644
  #if PAD_BACKEND_XINPUT
    #ifndef WIN32_LEAN_AND_MEAN
      #define WIN32_LEAN_AND_MEAN
-@@ -299,6 +310,12 @@ static int pad_key_down(int key)
+@@ -299,6 +313,12 @@ static int pad_key_down(int key)
  #define PADKEY_2 SDL_SCANCODE_2
  #define PADKEY_RETURN SDL_SCANCODE_RETURN
  #define PADKEY_TAB SDL_SCANCODE_TAB
@@ -258,7 +268,7 @@ index 5f8a2fa2..90fa8b13 100644
  #endif
  
  static void pad_poll_keyboard(void)
-@@ -745,6 +762,93 @@ static void pad_shutdown_backend(void)
+@@ -745,6 +765,93 @@ static void pad_shutdown_backend(void)
  
  #endif /* PAD_BACKEND_SDL2 */
  
@@ -352,7 +362,7 @@ index 5f8a2fa2..90fa8b13 100644
  /* ---------------------------------------------------------------------------
   * Poll dispatcher
   * -----------------------------------------------------------------------*/
-@@ -790,6 +894,8 @@ static void pad_poll_backend(void)
+@@ -790,6 +897,8 @@ static void pad_poll_backend(void)
  
  #if PAD_BACKEND_XINPUT
      pad_poll_xinput();
@@ -361,7 +371,46 @@ index 5f8a2fa2..90fa8b13 100644
  #elif PAD_BACKEND_SDL2
      pad_poll_sdl2();
  #endif
-@@ -1207,6 +1313,25 @@ emit:
+@@ -1058,14 +1167,24 @@ skip_inject: ;
+               FILE* f = fopen(pf_path, "rb");
+               if (f) {
+                   char buf[64]; buf[0] = 0;
+-                  if (fgets(buf, sizeof buf, f)) {
++                  if (fgets(buf, sizeof buf, f) && (buf[0] == 's' || buf[0] == 'S')) {
++                      int a = 128, b = 128, c = 128, d = 128;
++                      s_pf_stick_on = sscanf(buf + 1, "%d %d %d %d", &a, &b, &c, &d) == 4;
++                      s_pf_stick[0] = (unsigned char)a; s_pf_stick[1] = (unsigned char)b;
++                      s_pf_stick[2] = (unsigned char)c; s_pf_stick[3] = (unsigned char)d;
++                      printf("[cellPad] PAD_FILE sticks %s %d %d %d %d\n", s_pf_stick_on ? "held" : "let go", a, b, c, d);
++                      fflush(stdout);
++                      fclose(f);
++                      { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
++                      f = NULL;
++                  } else if (buf[0]) {
+                       char* rest;
+                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
+                       int n = (int)strtol(rest, 0, 0);
+                       if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+                                printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                   }
+-                  fclose(f);
++                  if (f) fclose(f);
+                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+               }
+           }
+@@ -1123,6 +1242,11 @@ skip_inject: ;
+                 fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
+                         steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
+         } } }
++    if (s_pf_stick_on) {   /* forever360 (hw66) */
++        hs->analog_lx = s_pf_stick[0]; hs->analog_ly = s_pf_stick[1];
++        hs->analog_rx = s_pf_stick[2]; hs->analog_ry = s_pf_stick[3];
++        hs->connected = 1;
++    }
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+@@ -1207,6 +1331,25 @@ emit:
          for (int _i = 0; _i < CELL_PAD_MAX_CODES; _i++)                    /* button[] u16 */
              vm_write16((unsigned long long)ea + 4 + (unsigned int)_i * 2, data->button[_i]);
      }
@@ -387,7 +436,7 @@ index 5f8a2fa2..90fa8b13 100644
      return CELL_OK;
  }
  
-@@ -1493,6 +1618,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1493,6 +1636,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
          vib.wRightMotorSpeed = (WORD)hi;
          if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
      }
