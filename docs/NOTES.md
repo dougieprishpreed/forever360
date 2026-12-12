@@ -2,6 +2,68 @@
 
 Newest first.
 
+## 2026-12-11: hw66 staged (vertex-program uploads in one call, each draw's guest lines asked for at once)
+
+The user, with hw65's log: objects have been briefly disappearing or flickering for the past few builds, more as the
+katamari grows. Make this round mainly about performance.
+
+**What hw65 showed (work/hw65/console/f360.log, ~380 s, no freeze):**
+
+- **The touch-ahead did nothing:** paired -0.03 frames a second (+- 0.39, 28 turns). Image 5 per object: 4.2-4.9 us
+  with it (the touch ~140 us of a ~590 us job), 3.9-4.7 without. Its cost isn't memory. Off by default now
+  (F360_L5_TOUCH=1 turns it on).
+- **Levels:** 13-17 frames a second a turn, 850-1,230 draws a frame.
+- **The walk is the cap:**
+  - 78% of the time over 600 flips (32.5 of 41.5 s), ~54 ms of a ~69 ms frame. Asleep 13-22% of its samples.
+  - Draws 21.3 s (35 us a draw): vertex fetch 6.2, textures 4.2, the backend's draw 4.3, program and pipeline 1.8,
+    the rest 3.5.
+  - Outside draws 11.2 s: ~106,000 methods a frame at 0.18 us.
+- **The main thread:** imports 47% (the job chain's waits), syscalls 20%, game code 33%. Image 5 jobs come one at a
+  time. Yet image 5 at 2.4x the speed (hw64's A/B) gave only 1-2 frames a second: the walk caps the frame first.
+- **The GPU:** 27.8 ms a present.
+- **Where a draw's walk time goes:** misses on guest lines read one after another (~316 ns each on the console).
+  - The fragment program: ~669 bytes, "program inputs" ~2.5 us a draw.
+  - A kept index run's six sampled words and its table set: "the index scan", ~2.2 us a draw.
+- **Vertex-program uploads:** about 1,700 words a frame (0x0B80-0x0BFC), over half the 3D words taken one at a time
+  through rsx_dispatch_method.
+
+**The disappearing objects:** not found yet.
+
+- Checked:
+  - hw63's fetch plans. A kept plan's only address fields (base_offset, each attribute's offset and location) are
+    patched from the registers at every draw (rsx_vertex_fetch_plan_head, rsx_dsp_get_vertex_attr), so nothing else
+    in it depends on them.
+  - hw64's parts difference. It came from the parts reading every object at the job's start; parts have been off
+    since.
+- Candidate: hw60's kept index runs outside the write tracking (every main-memory index buffer). Each is checked by
+  six sampled words and read in full every 32nd use. A buffer rewritten in place with those six words unchanged would
+  draw with the old indices for up to 31 draws.
+  - hw66 counts these at the full read. Line "[rsx engine] flips N: sampled index runs read again in full with their
+    sampled words unchanged X, found changed all the same Y".
+  - PC: 7,326 rechecks, 0 changed. F360_IXC_SAMPLED=0 turns the kept runs off.
+
+**In hw66:**
+
+- **Vertex-program upload runs in one call** (rsx_dispatch_prog_run, rsx_draw_engine_prog_run, cellGcmSys.c):
+  - Stores as before: the register, its seen bit, each changed program word (its hash part, vp_serial).
+  - The load pointer advances after each fourth lane.
+  - PC: 621,128 words in 24,857 runs a 600 flips; the window gone from the word-by-word list.
+- **Each draw's first guest lines asked for at once** (eng_draw_burst, at sink_end_body's start):
+  - The fragment program's lines, up to the size of the draw before's program (256-1,024 bytes).
+  - The index run's six sampled words and its table set.
+  - Prefetches only (nothing read; a prefetch of an inaccessible page is dropped). PC: ~13.6 lines a draw.
+- F360_HW66_OFF: 1 program runs off, 2 bursts off.
+- **The A/B's mode 2:** the walk without hw66's cuts, paired.
+- The recheck count above.
+
+**What to look for in hw66's log:**
+
+1. The paired A/B line (hw66's cuts against without).
+2. The walk's share and its parts ("the FIFO walk", "program inputs", "the index scan", "word by word").
+3. The recheck line's "found changed all the same" count, during the stretches where objects flicker.
+
+**Staged:** E:\Apps\forever360\f360.xex (work/hw66/f360.xex, SHA-1 8dbae55a98738b2c50269ca068d6fc16762627eb). PC check pc66a (F360_WT_NOACCESS=1): frames correct, no faults, the counts above.
+
 ## 2026-12-11: hw65 staged (hw64's freeze removed; image 5's objects touched ahead and timed)
 
 The user, with hw64's log: it froze during play (audio on, the guide button worked), so the run is short. Then: besides

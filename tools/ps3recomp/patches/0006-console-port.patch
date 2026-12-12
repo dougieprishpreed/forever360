@@ -432,7 +432,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..14981323 100644
+index f073f327..2a950ab8 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -217,7 +217,11 @@ static CellGcmControl s_control;
@@ -864,7 +864,7 @@ index f073f327..14981323 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2791,6 +3044,98 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +3044,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -889,6 +889,16 @@ index f073f327..14981323 100644
 +                        RSX_WHERE(RW_CONST);   /* forever360 (hw40) */
 +                        GCM_RUN_WORDS(words, dea, count);   /* forever360 (hw41) */
 +                        if (rsx_draw_engine_const_run(sub | method, words, count)) {
++                            s_fifo_getoff += 4 + count * 4;
++                            continue;
++                        }
++                    } else if (is3d && type == 0 && !legacy_state_live && method >= 0x0B80u && method < 0x0C00u &&
++                               count <= 32u && method + count * 4u <= 0x0C00u) {
++                        /* forever360 (hw66): a run into the transform program window, in one call (else the
++                         * word-by-word loop below, as before) */
++                        RSX_WHERE(RW_CONST);
++                        GCM_RUN_WORDS(words, dea, count);
++                        if (rsx_draw_engine_prog_run(sub | method, words, count)) {
 +                            s_fifo_getoff += 4 + count * 4;
 +                            continue;
 +                        }
@@ -963,7 +973,7 @@ index f073f327..14981323 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3151,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3161,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -971,7 +981,7 @@ index f073f327..14981323 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3270,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3280,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -981,7 +991,7 @@ index f073f327..14981323 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3313,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3323,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -996,7 +1006,7 @@ index f073f327..14981323 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3869,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +3879,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -3352,7 +3362,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..21922cc6 100644
+index f922b745..6b745c9d 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -9,6 +9,7 @@
@@ -3903,7 +3913,7 @@ index f922b745..21922cc6 100644
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "image 5 without its touch-ahead (as hw64)" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the walk without hw66's cuts (program runs, draw bursts)" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;

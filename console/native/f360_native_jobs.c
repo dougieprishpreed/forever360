@@ -1273,10 +1273,10 @@ static inline uint32_t l5_tb(void)
     return 0u;
 #endif
 }
-static int l5_touch_on(void)   /* F360_L5_TOUCH=0 turns it off */
+static int l5_touch_on(void)   /* hw66: off unless F360_L5_TOUCH=1 (hw65's console: 4.6 us an object with it, 4.2 without; paired -0.03 fps) */
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("F360_L5_TOUCH"); on = !(e && *e == '0'); }
+    if (on < 0) { const char* e = getenv("F360_L5_TOUCH"); on = e && *e == '1'; }
     return on;
 }
 /* the word at local-store address a (4-aligned), read as bytes: no vector to integer move */
@@ -1351,7 +1351,7 @@ static void img5_loop_native(spu_context* ctx)
     const uint32_t l5_t0 = l5_tb();   /* hw65 */
     {   /* hw65: every remaining object's lines touched first, two objects (eight loads) in flight at a time */
         extern volatile int g_f360_ab_mode;
-        if (g_f360_ab_mode != 2 && l5_touch_on()) {
+        if (l5_touch_on()) {
             l5_touch(ctx, r85, r86, r87, r91, r92);
             s_l5_tk_touch += l5_tb() - l5_t0;
         }
@@ -1407,7 +1407,7 @@ static void img5_loop_native(spu_context* ctx)
     s_l5_objects += r85 - n0;   /* racy across the runners: a count for the report only */
     {   /* hw65: the loop's time, by the A/B's mode (racy counts: the report's only) */
         extern volatile int g_f360_ab_mode;
-        const int w = g_f360_ab_mode == 2;
+        const int w = !l5_touch_on(); (void)g_f360_ab_mode;
         s_l5_tk_loop[w] += l5_tb() - l5_t0;
         s_l5_tm_jobs[w]++;
         s_l5_tm_objs[w] += r85 - n0;
