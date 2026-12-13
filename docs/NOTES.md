@@ -2,6 +2,83 @@
 
 Newest first.
 
+## 2026-12-13: hw69 staged (the push to 30 fps, round 1: draw records; the frames' pace, the limits, one frame's timeline)
+
+**No hw68 console log:** E:\Apps\forever360\f360.log is still hw67's (same SHA-1 as work/hw67/console/f360.log). hw68
+never ran on the console, so this round starts from hw67's numbers. hw69 carries hw68's changes: halted jobs run
+again, and the job chain's walker off the main thread's hardware thread.
+
+**Where hw67 stands (~970 draws a frame, 14.7 fps):**
+
+| Limit | Now | Needed for 30 fps |
+|---|---|---|
+| The walk (hardware thread 2) | 55.7 ms a frame: draws 35.7 (36.8 us each), outside them 20.0 | 25 ms or less |
+| t1, the main thread | game code 20-31 ms, event flag waits 20-40, syscalls 3-20 | - |
+| SPU jobs, summed over the runners | 35-72 ms; image 1 is 30-50% of it | 25 ms or less |
+| GPU | ~30 ms a present | 25 ms or less |
+| The backend's worker | ~21 ms busy | - |
+| The sound engine | 3.3-6.5 s of work in 10 s | 3 s or less |
+
+survey2's fit for hw67: frame = 20.5 ms + 49.5 us x draws, so 60.1 ms at 800 draws (16.6 fps) and 79.9 ms at
+1,200 (12.5 fps).
+
+**A1, draw records (rsx_draw_engine.c, rsx_dispatch.c):**
+
+- The walk's profile is flat: the largest single part is under 7%. Most of a draw's setup decodes the same state as
+  the last time the same object was drawn: its vertex layout and streams, the render state, the pipeline, and the
+  texture binds.
+- The dispatcher now keeps a 64-bit hash of every 3D register (`all_vhash`), updated as registers are written. Left
+  out: registers that change every draw without changing its setup (vertex constants, transform data, labels,
+  semaphores, the index range, the draw calls themselves). F360_DREC_NOKEY="lo-hi,..." adds more.
+- A draw's key: that hash, the vertex program's hash, the fragment program found by the fast path, the primitive, the
+  tiling generation, the index count and each batch's range.
+- A record keyed by it holds the layout, the native streams (taken only when the index run's range matches), the
+  render state, the pipeline (taken only when the targets match), and the texture binds. Texture binds are taken
+  only when each texture handle is unchanged, checked this frame and not rewritten.
+- Constants, the backend's binds and the draw itself still run every time.
+- Records are not kept for draws that are converted, use the built-in programs, or have a stream in the per-draw
+  constant copy or a detiled copy.
+- A table of 2,048 sets of 2 ways, ~1-2 MB, least recently used goes.
+- F360_DREC=0 off, 1 on (the default), 2 verify (every field compared with what the draw built itself, plus a check of
+  the register hash against a full recompute every 512th compare). A/B mode 2 is now "the draw records off". hw68's
+  chain walker stays off hardware thread 1 in every mode.
+- The expected saving is 9-13% of the walk's samples, ~6-9 ms a frame at 1,000 draws. That's an estimate only: PC
+  timings don't carry over.
+
+**Measuring (cellGcmSys.c, f360_tl.h):**
+
+- `[frames]` every 10 s: flips, draws a frame, and how many vblanks each frame took: 1, 2 (30 fps), 3 (20), 4 (15),
+  5 or more. This is the 30 fps goal's measure.
+- `[limits]` every 10 s: ms a frame for each limit, from the values the other reports last gave:
+  - the walk busy, with draws and outside them from the 600-flip report;
+  - t1's game code, its event flag waits (the import 0x373523D4) and its syscalls;
+  - the jobs summed over the runners;
+  - the backend's worker, without its spin;
+  - the sound engine.
+- `[timeline]`: every 300th frame (F360_TL=<frames>, 0 off), one frame's events, printed with the next `[frames]`
+  line. Events: flips; every 100th draw; labels the walk writes; t1's flag waits and the job image that let each one
+  go; job runs by runner, merged per image; the backend's submits and presents.
+- The backend's spin before it sleeps now has its own `[where]` tag ("its spin for more"), so it no longer counts as
+  recording.
+
+**PC checks (tutorial, work/pc43flips.ps1, hidden and muted):**
+
+- pc69a (F360_DREC=2): 1.1 million compares; 0 differ in layout, streams, render state, pipeline or textures; register
+  hash drift 0 of 2,153 checks. 87% of eligible draws found a record. ~11% of draws can't keep one because a stream is
+  the per-draw constant copy.
+- pc69b (F360_DREC=1): records taken for streams, render state and pipeline on every hit, and for textures on 95% of
+  hits.
+- pc69c (on) and pc69d (off), same flips: the captured frames match apart from 50-300 pixels on the animated
+  katamari.
+- The PC runs at the game's pace: 100% of frames at 2 vblanks.
+- The timeline shows the main thread waiting on flags 0x...2400 and 0x...2500 about 20 times in a row, each released
+  by one image 4 or 9 job on one runner. That's a serial hand-off chain to measure on the console (B3).
+
+**For the console run:** the `[frames]` histogram, `[limits]`, `[timeline]`, and the "draw records (hw69)" lines.
+Check: the found share near 87% in the level, verify not run (mode 1), and the walk's ms a draw against hw67's 36.8 us.
+
+Staged: E:\Apps\forever360\f360.xex (work/hw69/f360.xex, SHA-1 1712dc23addfee4e7c75021fd8726e9c361da26e).
+
 ## 2026-12-13: hw68 staged (the performance review; halted jobs run again; the job chain's walker off the main thread's hardware thread)
 
 **hw67's console run (work/hw67/console/f360.log):**

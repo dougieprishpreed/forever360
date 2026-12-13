@@ -29,6 +29,75 @@ index e7973aa8..e50e8a6c 100644
      ps3_u128 r;
      r.hi = ps3_bswap64(v.lo);
      r.lo = ps3_bswap64(v.hi);
+diff --git a/include/ps3emu/f360_tl.h b/include/ps3emu/f360_tl.h
+new file mode 100644
+index 00000000..7cf94daa
+--- /dev/null
++++ b/include/ps3emu/f360_tl.h
+@@ -0,0 +1,63 @@
++/*
++ * forever360 (hw69): one frame's timeline, on the console.
++ *
++ * The 10 s reports give shares: how long each thread spends where. They do not say what the main thread waits for at a
++ * given moment, or which job, walk or present ends the wait. Every ~300th flip (F360_TL=<flips>, 0 off) the frame that
++ * follows is recorded here, up to F360_TL_N events from every thread, and printed with the next 10 s frame report
++ * (cellGcmSys.c): the walk's flip words and every 100th draw, the semaphores it writes, the main thread's event flag
++ * waits (and the job image whose end came during one), each job's start and end by runner, the backend's submissions
++ * and presents. Off the recorded frame a hook is one load and a predictable branch.
++ *
++ * The state lives in cellGcmSys.c (g_f360_tl); rsx_engine_ticks is the clock (the timebase on the console).
++ */
++#ifndef PS3EMU_F360_TL_H
++#define PS3EMU_F360_TL_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum { F360_TL_N = 1024 };
++enum f360_tl_kind {
++    F360_TL_FLIP = 1,   /* the walk reached a flip word: a = buffer */
++    F360_TL_DRAW,       /* the walk's draws so far this frame, every 100th: a = draws */
++    F360_TL_SEMA,       /* the walk wrote a semaphore: a = offset, b = value */
++    F360_TL_EF0,        /* the main thread waits on an event flag: a = the flag, b = the bits it wants */
++    F360_TL_EF1,        /* ... and is let go: a = the flag, b = the job image whose end came in the wait (0 none) */
++    F360_TL_JOB0,       /* a job starts: who = runner, a = image */
++    F360_TL_JOB1,       /* ... ends */
++    F360_TL_SUBMIT,     /* the backend submits a command buffer */
++    F360_TL_PRESENT,    /* the engine presents: a = surface */
++    F360_TL_KINDS
++};
++typedef struct { uint32_t t; uint16_t kind, who; uint32_t a, b; } f360_tl_ev;
++typedef struct {
++    volatile int armed;           /* recording this frame */
++    volatile int ready;           /* a frame recorded, not printed yet */
++    volatile uint32_t n;          /* events claimed */
++    unsigned long long t0, t1;    /* rsx_engine_ticks at the frame's first and last flip */
++    uint32_t frame;               /* its flip, counted by the walk */
++    f360_tl_ev ev[F360_TL_N];
++} f360_tl_state;
++extern f360_tl_state g_f360_tl;
++extern unsigned long long rsx_engine_ticks(void);
++
++static inline void f360_tl(int kind, uint32_t who, uint32_t a, uint32_t b)
++{
++    if (__builtin_expect(!g_f360_tl.armed, 1)) return;
++    const uint32_t i = __atomic_fetch_add(&g_f360_tl.n, 1u, __ATOMIC_RELAXED);
++    if (i >= F360_TL_N) return;
++    f360_tl_ev* const e = &g_f360_tl.ev[i];
++    e->t = (uint32_t)(rsx_engine_ticks() - g_f360_tl.t0);
++    e->who = (uint16_t)who;
++    e->a = a;
++    e->b = b;
++    __atomic_store_n(&e->kind, (uint16_t)kind, __ATOMIC_RELEASE);   /* last: a reader skips an event still being filled */
++}
++
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/include/ps3emu/ps3types.h b/include/ps3emu/ps3types.h
 index 779e8f2b..dba26f1e 100644
 --- a/include/ps3emu/ps3types.h
@@ -481,10 +550,18 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..beb538e7 100644
+index f073f327..84a63708 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -100,6 +100,7 @@ static volatile int s_flip_lock;
+@@ -19,6 +19,7 @@
+ #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
+ #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
+ #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
++#include "../../include/ps3emu/f360_tl.h"     /* forever360 (hw69): one frame's timeline on the console */
+ 
+ /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
+  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
+@@ -100,6 +101,7 @@ static volatile int s_flip_lock;
   * while it's blocked in the FIFO-wrap recycle callback -- would show a
   * clear+few-draws frame as a visible flicker). */
  static volatile u32 s_flip_request_count = 0;
@@ -492,7 +569,166 @@ index f073f327..beb538e7 100644
  
  u32 cellGcm_flip_request_count(void)
  {
-@@ -217,7 +218,11 @@ static CellGcmControl s_control;
+@@ -165,6 +167,158 @@ static void gcm_set_current_display_buffer(u32 bufferId)
+         rsx_draw_engine_note_flip(bufferId);
+ }
+ 
++/* ---- forever360 (hw69): the frames' pace, the limits, one frame's timeline --------------------------------------
++ * At each flip word the walk counts the vblanks since the one before: the game's own pace is a new frame every 2
++ * (30 a second), so the share of frames at 2, 3 and slower is what each round moves. Every 10 s a "[frames]" line, a
++ * "[limits]" line (each thread's part of a frame, from the values the other reports left in g_f360_lim, as they last
++ * gave them) and, when one was recorded, the frame's timeline (f360_tl.h). */
++f360_tl_state g_f360_tl;
++static u32 s_vblank_count;   /* tentative: defined below */
++/* [0] t1's game code, [1] its event flag waits, [2] its syscalls (shares of its time, rehost_main.c); [3] the sound
++ * engine's work, ms a second; [4] the jobs' work summed over runners, ms a second (spu_workload.c, from its samples);
++ * [5] the walk's thread busy, [6] the backend's worker busy (shares, the [where] samples; hw69: its spin is not busy);
++ * [7] the walk's draws and [8] its time outside them, ms a frame, [9] us a draw (the 600-flip report) */
++volatile float g_f360_lim[16];
++volatile double g_rsx_tpus;   /* rsx_engine_ticks a microsecond, as the draw engine's report last measured it */
++static u32 s_fh_v_last, s_fh_hist[5], s_fh_flips, s_fh_total;
++static unsigned long long s_fh_ms0, s_fh_draws0;
++static u32 s_tl_every = ~0u, s_tl_count;
++typedef struct { u32 t; char s[28]; } gcm_tl_tok;
++static void gcm_tl_print(void)
++{
++    static f360_tl_ev ev[F360_TL_N];
++    static gcm_tl_tok tok[F360_TL_N];
++    const double tpus = g_rsx_tpus > 0.0 ? g_rsx_tpus : 49.875;
++    u32 n = g_f360_tl.n, m = 0, nt = 0;
++    if (n > F360_TL_N) n = F360_TL_N;
++    for (u32 i = 0; i < n; i++)
++        if (__atomic_load_n(&g_f360_tl.ev[i].kind, __ATOMIC_ACQUIRE)) ev[m++] = g_f360_tl.ev[i];
++    for (u32 i = 1; i < m; i++) {   /* by time (the threads claimed their slots about in order) */
++        const f360_tl_ev x = ev[i];
++        u32 j = i;
++        while (j && ev[j - 1].t > x.t) { ev[j] = ev[j - 1]; j--; }
++        ev[j] = x;
++    }
++#define TL_MS(t) ((double)(t) / tpus / 1000.0)
++    struct { u32 t0, t1, img, n; int open; } run[16];
++    memset(run, 0, sizeof run);
++    const u32 gap = (u32)(tpus * 300.0);   /* jobs of one image on one runner less than 0.3 ms apart: one span */
++    for (u32 i = 0; i < m && nt < F360_TL_N - 16u; i++) {
++        const f360_tl_ev* const e = &ev[i];
++        const u32 r = e->who & 15u;
++        if (e->kind == F360_TL_JOB0) {
++            if (run[r].open && run[r].img == e->a && e->t - run[r].t1 < gap) { run[r].n++; continue; }
++            if (run[r].open) {
++                tok[nt].t = run[r].t0;
++                snprintf(tok[nt].s, sizeof tok[nt].s, "r%u:i%u", r, run[r].img);
++                if (run[r].n > 1) snprintf(tok[nt].s + strlen(tok[nt].s), 8, "x%u", run[r].n);
++                snprintf(tok[nt].s + strlen(tok[nt].s), 10, "-%.1f", TL_MS(run[r].t1));
++                nt++;
++            }
++            run[r].open = 1; run[r].img = e->a; run[r].n = 1; run[r].t0 = run[r].t1 = e->t;
++            continue;
++        }
++        if (e->kind == F360_TL_JOB1) { if (run[r].open) run[r].t1 = e->t; continue; }
++        tok[nt].t = e->t;
++        switch (e->kind) {
++        case F360_TL_FLIP: snprintf(tok[nt].s, sizeof tok[nt].s, "FLIP"); break;
++        case F360_TL_DRAW: snprintf(tok[nt].s, sizeof tok[nt].s, "D%u", e->a); break;
++        case F360_TL_SEMA: snprintf(tok[nt].s, sizeof tok[nt].s, "L%X=%X", e->a & 0xFFFu, e->b & 0xFFFFu); break;
++        case F360_TL_EF0: snprintf(tok[nt].s, sizeof tok[nt].s, "W>%X", e->a & 0xFFFFu); break;
++        case F360_TL_EF1: snprintf(tok[nt].s, sizeof tok[nt].s, "W<%X/i%u", e->a & 0xFFFFu, e->b); break;
++        case F360_TL_SUBMIT: snprintf(tok[nt].s, sizeof tok[nt].s, "U"); break;
++        case F360_TL_PRESENT: snprintf(tok[nt].s, sizeof tok[nt].s, "P"); break;
++        default: snprintf(tok[nt].s, sizeof tok[nt].s, "?%u", e->kind); break;
++        }
++        nt++;
++    }
++    for (u32 r = 0; r < 16u && nt < F360_TL_N; r++)
++        if (run[r].open) {
++            tok[nt].t = run[r].t0;
++            snprintf(tok[nt].s, sizeof tok[nt].s, "r%u:i%ux%u-%.1f", r, run[r].img, run[r].n, TL_MS(run[r].t1));
++            nt++;
++        }
++    for (u32 i = 1; i < nt; i++) {
++        const gcm_tl_tok x = tok[i];
++        u32 j = i;
++        while (j && tok[j - 1].t > x.t) { tok[j] = tok[j - 1]; j--; }
++        tok[j] = x;
++    }
++    char line[420];
++    size_t len = (size_t)snprintf(line, sizeof line, "[timeline] the frame from flip %u, %.1f ms, by ms from its flip "
++                                  "(hw69; r runner:i image xjobs-end, W> flag wait, W< let go/image, D draws, L label, "
++                                  "U submit, P present):", g_f360_tl.frame,
++                                  TL_MS(g_f360_tl.t1 - g_f360_tl.t0));
++    u32 lines = 0;
++    for (u32 i = 0; i < nt && lines < 40u; i++) {
++        char e[48];
++        const int en = snprintf(e, sizeof e, " %.1f %s", TL_MS(tok[i].t), tok[i].s);
++        if (en <= 0) continue;
++        if (len + (size_t)en > 390u) {
++            fprintf(stderr, "%s\n", line);
++            lines++;
++            len = (size_t)snprintf(line, sizeof line, "[timeline] more:");
++        }
++        memcpy(line + len, e, (size_t)en + 1u);
++        len += (size_t)en;
++    }
++    fprintf(stderr, "%s (%u events)\n", line, m);
++#undef TL_MS
++}
++static void gcm_frames_note(void)
++{
++    extern unsigned long long ps3_ms_now(void);
++    extern unsigned long long rsx_draw_engine_draws(void);
++    const u32 v = s_vblank_count;
++    if (s_fh_total) {
++        const u32 d = v - s_fh_v_last;
++        s_fh_hist[d <= 1u ? 0u : d >= 5u ? 4u : d - 1u]++;
++    }
++    s_fh_v_last = v;
++    s_fh_total++;
++    s_fh_flips++;
++    if (s_tl_every == ~0u) { const char* e = getenv("F360_TL"); s_tl_every = e ? (u32)strtoul(e, NULL, 0) : 300u; }
++    if (g_f360_tl.armed) {   /* the recorded frame ends at this flip */
++        f360_tl(F360_TL_FLIP, 0, 0, 0);
++        g_f360_tl.t1 = rsx_engine_ticks();
++        __atomic_store_n(&g_f360_tl.armed, 0, __ATOMIC_RELEASE);
++        g_f360_tl.ready = 1;
++    } else if (s_tl_every && !g_f360_tl.ready && ++s_tl_count >= s_tl_every) {
++        s_tl_count = 0;
++        memset(g_f360_tl.ev, 0, sizeof g_f360_tl.ev);
++        g_f360_tl.n = 0;
++        g_f360_tl.frame = s_fh_total;
++        g_f360_tl.t0 = rsx_engine_ticks();
++        __atomic_store_n(&g_f360_tl.armed, 1, __ATOMIC_RELEASE);
++        f360_tl(F360_TL_FLIP, 0, 0, 0);
++    }
++    const unsigned long long now = ps3_ms_now();
++    if (!s_fh_ms0) { s_fh_ms0 = now; s_fh_draws0 = rsx_draw_engine_draws(); s_fh_flips = 0; memset(s_fh_hist, 0, sizeof s_fh_hist); return; }
++    if (now - s_fh_ms0 < 10000ull) return;
++    const double secs = (double)(now - s_fh_ms0) / 1000.0;
++    const unsigned long long dr = rsx_draw_engine_draws();
++    const double fps = (double)s_fh_flips / secs, dpf = s_fh_flips ? (double)(dr - s_fh_draws0) / s_fh_flips : 0.0;
++    u32 tot = 0;
++    for (u32 k = 0; k < 5u; k++) tot += s_fh_hist[k];
++    const double q = tot ? 100.0 / (double)tot : 0.0;
++    fprintf(stderr, "[frames] these %.1f s (hw69): %u flips, %.2f a s, %.0f draws a frame; vblanks from one flip to the "
++            "next: 1 or less %.0f%%, 2 %.0f%% (30 a s), 3 %.0f%% (20), 4 %.0f%% (15), 5 or more %.0f%%\n", secs, s_fh_flips,
++            fps, dpf, s_fh_hist[0] * q, s_fh_hist[1] * q, s_fh_hist[2] * q, s_fh_hist[3] * q, s_fh_hist[4] * q);
++    if (fps > 0.5) {
++        const double fm = 1000.0 / fps;   /* ms a frame */
++        fprintf(stderr, "[limits] ms of each frame (hw69; as each report last gave them): the walk's thread busy %.1f "
++                "(draws %.1f, outside them %.1f, %.1f us a draw, the 600-flip report's); t1 game code %.1f, flag waits "
++                "%.1f, syscalls %.1f; jobs summed over runners %.1f; the backend's worker %.1f; the sound engine %.1f\n",
++                g_f360_lim[5] * fm, g_f360_lim[7], g_f360_lim[8], g_f360_lim[9], g_f360_lim[0] * fm, g_f360_lim[1] * fm,
++                g_f360_lim[2] * fm, g_f360_lim[4] / fps, g_f360_lim[6] * fm, g_f360_lim[3] / fps);
++    }
++    if (g_f360_tl.ready && !g_f360_tl.armed) { gcm_tl_print(); g_f360_tl.ready = 0; }
++    s_fh_ms0 = now;
++    s_fh_draws0 = dr;
++    s_fh_flips = 0;
++    memset(s_fh_hist, 0, sizeof s_fh_hist);
++}
++
+ 
+ /* The two JUMP encodings of the RSX FIFO: the old 0x20000000 | offset, and the new offset | 1 (the low two bits are 01
+  * and the top three are 000, so the offset is the whole word with those bits cleared). Returns 1 and the target for
+@@ -217,7 +371,11 @@ static CellGcmControl s_control;
   * 0xFFFF means "not mapped", as it does in the host tables. */
  /* Default home for the HLE-visible GCM window; a port overrides it before
   * running guest code when its title claims this address range. */
@@ -504,7 +740,7 @@ index f073f327..beb538e7 100644
  
  static u16 s_io_address_table[65536];
  static u16 s_ea_address_table[65536];
-@@ -416,6 +421,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
+@@ -416,6 +574,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
   * routes back into cellGcm_fifo_recycle(). Lives in the injected control page,
   * never real guest code. MUST match GCM_FIFO_CALLBACK_SENTINEL_EA there. */
  #define GCM_FIFO_CALLBACK_SENTINEL_EA (VM_HLE_INJECT_BASE + 0x2F00u)
@@ -517,7 +753,7 @@ index f073f327..beb538e7 100644
  
  /* EA the ticker's RSX drain has consumed up to. Exposed so the wrap callback can
   * wait for the RSX to catch up before recycling the ring (else the frame's
-@@ -572,7 +583,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+@@ -572,7 +736,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       * Populate a plausible configuration.
       * In a real implementation these would reflect actual allocated memory.
       */
@@ -526,7 +762,7 @@ index f073f327..beb538e7 100644
      s_config.localSize       = 0x0F900000u;  /* 249 MB: retail PS3 value; 256 MB overflows 28-bit heap size field */
      s_config.ioAddress       = ioAddress;
      s_config.ioSize          = ioSize;
-@@ -693,7 +704,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
+@@ -693,7 +857,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
           * ring never recycles and the FIFO wedges once `current` reaches `end`. */
          u32 opd = galloc ? galloc(8, 8) : 0;
          if (opd) {
@@ -536,7 +772,7 @@ index f073f327..beb538e7 100644
              gwrite32(opd + 0x4, 0);                              /* toc (unused) */
              gwrite32(cdata + 0xC, opd);                          /* callback OPD */
          } else {
-@@ -1050,6 +1062,39 @@ static u32 gcm_io2ea(u32 io)
+@@ -1050,6 +1215,39 @@ static u32 gcm_io2ea(u32 io)
      return ((u32)ea_page << 20) | (io & 0xFFFFFu);
  }
  
@@ -576,7 +812,7 @@ index f073f327..beb538e7 100644
  /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
  u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
  
-@@ -1238,6 +1283,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
+@@ -1238,6 +1436,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
      const u32 l0 = d & ~127u, l1 = (d + n - 1) & ~127u;
      int reserved = 0;
      for (u32 a = l0; a <= l1 && !reserved; a += 128) reserved = spu_coh_is_reserved(a);
@@ -584,7 +820,7 @@ index f073f327..beb538e7 100644
      if (!reserved) { memmove(vm_base + d, src, n); return; }
      spu_lockline_lock();
      memmove(vm_base + d, src, n);
-@@ -1617,6 +1663,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1617,6 +1816,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                  return;
              }
              vm_write32(base + py * dst_pitch + px * 4, data);
@@ -593,7 +829,7 @@ index f073f327..beb538e7 100644
              return;
          }
          return;
-@@ -1662,6 +1710,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1662,6 +1863,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                 subch, method);
  }
  
@@ -620,7 +856,7 @@ index f073f327..beb538e7 100644
  /* Present gate for the ticker: a flip is ready once the drain has consumed
   * everything up to put. The guest blocks in its own WaitFlip right after
   * flipping, so the FIFO holds EXACTLY the completed frame -- no guest-side
-@@ -2179,7 +2247,12 @@ void cellGcm_rsx_process_fifo(void)
+@@ -2179,7 +2400,12 @@ void cellGcm_rsx_process_fifo(void)
      g_gcm_drain_tid = GetCurrentThreadId();
      const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
      AcquireSRWLockExclusive(&s_gcm_fifo_lock);
@@ -634,7 +870,7 @@ index f073f327..beb538e7 100644
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
          const uint64_t t1 = ps3_ft_now();
-@@ -2225,6 +2298,55 @@ static int gcm_word_diag(void)
+@@ -2225,6 +2451,55 @@ static int gcm_word_diag(void)
      return on;
  }
  
@@ -690,7 +926,7 @@ index f073f327..beb538e7 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,9 +2432,70 @@ static int gcm_report_hold(void)
+@@ -2310,9 +2585,70 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -761,7 +997,7 @@ index f073f327..beb538e7 100644
  static void gcm_rsx_process_fifo_unlocked(void)
  {
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
-@@ -2359,6 +2542,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2359,6 +2695,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * own command ring, so everything after the jump (including the reference
       * writes its waits spin on) silently never executed. */
      u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
@@ -769,7 +1005,7 @@ index f073f327..beb538e7 100644
      /* The words behind `put` were stored by another thread (the title, or the
       * recycle below) before it stored `put`. On x86 the hardware keeps loads
       * in order; on arm64 it does not, so without an acquire here the ring
-@@ -2389,6 +2573,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2389,6 +2726,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -777,7 +1013,7 @@ index f073f327..beb538e7 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2450,7 +2635,55 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2450,7 +2788,55 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -833,7 +1069,7 @@ index f073f327..beb538e7 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +2710,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2863,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -850,7 +1086,7 @@ index f073f327..beb538e7 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,16 +2765,28 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,16 +2918,28 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -881,17 +1117,18 @@ index f073f327..beb538e7 100644
          /* The walker is reading something other than the park it waited on:
           * it has left it, by the patched word (a JUMP elsewhere, or commands
           * written over the park) or by a resync. Forget the park here. Kept,
-@@ -2555,6 +2808,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2555,6 +2961,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * on would mix the next frame's head into the batch (wave: every
               * frame split across 4 presents, layout flashing/zooming). */
              extern s32 cellGcmSetFlipCommand(u32 bufferId);
 +            RSX_WHERE(RW_FLIPWORD);   /* forever360 (hw40) */
++            gcm_frames_note();   /* forever360 (hw69) */
 +            fm_flip(s_fifo_getoff);   /* forever360 (hw62) */
 +            s_ft_flips++;   /* hw66: F360_FIFO_TRACE's count */
              s_fifo_getoff += 4;
              gcm_fifo_flip_resets_state(&s_state);
              /* Count the flip WORDS the title actually writes into the FIFO,
-@@ -2597,11 +2853,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2597,11 +3007,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * then crawled ~1 KB a tick while the title wrote over the
               * commands ahead of it. */
              if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
@@ -905,7 +1142,7 @@ index f073f327..beb538e7 100644
              { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
-@@ -2655,6 +2912,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2655,6 +3066,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
@@ -913,7 +1150,7 @@ index f073f327..beb538e7 100644
                s_fifo_getoff = tgt;
                /* get is the RSX's fetch pointer: a title polling it sees the
                 * GPU leave a segment as soon as the JUMP out of it is taken.
-@@ -2667,19 +2925,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2667,19 +3079,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
                if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
@@ -940,7 +1177,7 @@ index f073f327..beb538e7 100644
              /* TCONST_FIFO=1: how the title actually streams vertex constants.
               * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
               * arrives NON-INCREMENTING then every dword carries the same method
-@@ -2716,6 +2981,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2716,6 +3135,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -948,7 +1185,15 @@ index f073f327..beb538e7 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2791,6 +3057,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2746,6 +3166,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                             vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
+                         atomic_thread_fence(memory_order_release);
+                         vm_write32(la, v);
++                        f360_tl(F360_TL_SEMA, 0, s_sema_offset, v);   /* forever360 (hw69) */
+                         { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
+                             fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
+                     }
+@@ -2791,6 +3212,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -1057,7 +1302,7 @@ index f073f327..beb538e7 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3174,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3329,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -1065,7 +1310,7 @@ index f073f327..beb538e7 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3293,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3448,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -1075,7 +1320,7 @@ index f073f327..beb538e7 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3336,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3491,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -1090,7 +1335,7 @@ index f073f327..beb538e7 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +3892,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +4047,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -3446,7 +3691,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..f132e9b7 100644
+index f922b745..d3a3686c 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -9,6 +9,7 @@
@@ -3547,8 +3792,8 @@ index f922b745..f132e9b7 100644
 +    return NULL;
 +}
 +#endif
-+#endif
-+
+ #endif
+ 
 +/* forever360: the calling thread's stack measured at the end as the SPU job threads' are (cellSpurs.c's JOBLIST
 + * workers, SPURS_JOB_WORKERS), on the big-endian test host; nothing elsewhere. */
 +#if defined(F360_CONSOLE) && defined(__linux__)
@@ -3569,8 +3814,8 @@ index f922b745..f132e9b7 100644
 +}
 +#else
 +void spu_stack_track_self(void) {}
- #endif
- 
++#endif
++
 +static void jobprof_line(const char* l) { fprintf(stderr, "%s\n", l); }   /* forever360 (hw56b) */
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
@@ -3626,7 +3871,7 @@ index f922b745..f132e9b7 100644
              }
          }
      }
-@@ -1467,18 +1592,469 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1592,482 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3866,6 +4111,12 @@ index f922b745..f132e9b7 100644
 +    { extern void f360_spu_lean_report(void (*out)(const char*)); f360_spu_lean_report(out); }   /* hw56 */
 +#endif
 +    if (s_rw_samples && rsx_where_name) {   /* hw40: the renderer's threads, by region */
++        {   /* hw69: for cellGcmSys.c's [limits] line: the walk's thread busy (not asleep, not outside the walk), the
++             * backend's worker busy (not idle, not in its spin: tags 0 and 8) */
++            extern volatile float g_f360_lim[16];
++            g_f360_lim[5] = 1.0f - (float)(s_rw_hist[0][0] + s_rw_hist[0][1]) / (float)s_rw_samples;
++            g_f360_lim[6] = 1.0f - (float)(s_rw_hist[1][0] + s_rw_hist[1][8]) / (float)s_rw_samples;
++        }
 +        for (int t = 0; t < 2; t++) {
 +            char b[900];
 +            size_t n = (size_t)snprintf(b, sizeof b, "[where] %s, %u samples:", t ? "the backend's worker" : "the walk's thread",
@@ -3942,6 +4193,12 @@ index f922b745..f132e9b7 100644
 +        memset(s_sp[i].hist, 0, sizeof s_sp[i].hist);
 +        s_sp[i].samples = s_sp[i].waiting = 0;
 +    }
++    {   /* hw69: the jobs' samples (~1 a ms a worker running one) over the report's 10 s, for the [limits] line */
++        extern volatile float g_f360_lim[16];
++        unsigned tot = 0;
++        for (int im = 1; im < SJ_IMAGES; im++) tot += s_sj_samples[im];
++        g_f360_lim[4] = (float)tot / 10.0f;
++    }
 +    for (int im = 1; im < SJ_IMAGES; im++) {   /* hw48: the SPURS jobs, by image ([jobprof]'s numbers) */
 +        unsigned short* const h = s_sj_hist[im];
 +        if (!h || !s_sj_samples[im]) continue;
@@ -3991,14 +4248,15 @@ index f922b745..f132e9b7 100644
 +        static int s_hw1_ab = -1;
 +        if (s_hw1_ab < 0) {
 +            const char* e = getenv("F360_JC_AB");
-+            /* hw68: mode 2 is the chain's walker back on hardware thread 1 (hw60-hw67), against 3 as built */
++            /* hw68: mode 2 was the chain's walker back on hardware thread 1; hw69: the renderer's draw records off
++             * (rsx_draw_engine.c dr_mode), against on as built */
 +#if defined(F360_XSDK)
 +            s_hw1_ab = !(e && *e == '0');
 +#else
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "the job chain's walker on hardware thread 1, beside the main thread (hw60-hw67)" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the draw records off (hw69)" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
@@ -4096,7 +4354,7 @@ index f922b745..f132e9b7 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2259,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2272,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -4113,18 +4371,21 @@ index f922b745..f132e9b7 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..71b7220a 100644
+index 9beb8932..9d215b86 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
-@@ -38,6 +38,7 @@
+@@ -36,8 +36,10 @@
+  */
+ 
  #include "spu_coherency.h"
++#include "../../include/ps3emu/f360_tl.h"   /* forever360 (hw69) */
  #include "spu_workload.h"
  #include "spu_context.h"
 +#include "spu_dma.h"       /* forever360: mfc_ea_range_committed, below */
  
  #include <stdio.h>
  #include <stdlib.h>
-@@ -122,10 +123,12 @@ enum {
+@@ -122,10 +124,12 @@ enum {
   * resolve a chain handle to it. */
  static uint8_t  s_job_ls[SPU_LS_SIZE];
  static int      s_job_ls_valid;
@@ -4137,7 +4398,7 @@ index 9beb8932..71b7220a 100644
      if (!s_job_ls_valid || !handle || handle != g_spurs_job_ls_handle) return 0;
      return s_job_ls;
  }
-@@ -155,10 +158,17 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -155,10 +159,17 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
@@ -4157,7 +4418,7 @@ index 9beb8932..71b7220a 100644
      if (!entry || !job_ea) return -1;
  
      /* ---- descriptor ---------------------------------------------------- */
-@@ -180,8 +190,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -180,8 +191,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          return -1;
      }
  
@@ -4179,7 +4440,7 @@ index 9beb8932..71b7220a 100644
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
      memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -364,10 +385,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -364,10 +386,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -4191,7 +4452,7 @@ index 9beb8932..71b7220a 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -375,18 +393,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -375,18 +394,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -4215,7 +4476,7 @@ index 9beb8932..71b7220a 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +412,24 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +413,24 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -4241,7 +4502,7 @@ index 9beb8932..71b7220a 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +437,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +438,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -4264,7 +4525,7 @@ index 9beb8932..71b7220a 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +457,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +458,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -4290,7 +4551,7 @@ index 9beb8932..71b7220a 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +478,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +479,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -4299,7 +4560,7 @@ index 9beb8932..71b7220a 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +493,48 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +494,55 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -4321,10 +4582,17 @@ index 9beb8932..71b7220a 100644
 + * katamari grows). hw67's image 8 did the same at 0x14D0 and never set the flag its frame waited on: the freeze. A job
 + * that stops on its assertion is run again from its descriptor, up to three times; its outputs are written over. The
 + * first few dump the descriptor's words. SPURS_JOB_RERUN=0: as before. */
++static SPURS_JOB_TLS int s_tl_runner = -1;   /* forever360 (hw69): this runner's number in the timeline */
++static volatile int s_tl_runners;
 +int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 +                      uint32_t job_ea, uint32_t job_desc_size)
 +{
++    if (g_f360_tl.armed) {
++        if (s_tl_runner < 0) s_tl_runner = __atomic_fetch_add(&s_tl_runners, 1, __ATOMIC_RELAXED);
++        f360_tl(F360_TL_JOB0, (uint32_t)s_tl_runner, (uint32_t)image_id, 0);
++    }
 +    int r = spu_run_spurs_job_once(entry, image_id, job_ea, job_desc_size);
++    if (g_f360_tl.armed && s_tl_runner >= 0) f360_tl(F360_TL_JOB1, (uint32_t)s_tl_runner, (uint32_t)image_id, 0);
 +    { extern void spurs_note_job_end(int image); spurs_note_job_end(image_id); }   /* hw68: cellSpurs.c's clock */
 +    if (!s_job_asserted) return r;
 +    static int on = -1;

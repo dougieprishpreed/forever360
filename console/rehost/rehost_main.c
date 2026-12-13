@@ -331,6 +331,14 @@ static void time_report(void)
             dscc[k] = p->sc[k].calls - scc_prev[i][k]; scc_prev[i][k] += dscc[k];
         }
         if (first || !win || (!dh && !ds)) continue;
+        if (i == 1u) {   /* hw69: t1's shares for cellGcmSys.c's [limits] line */
+            extern volatile float g_f360_lim[16];
+            uint32_t fw = 0;
+            for (unsigned k = 0; k < RH_PROF_NIDS; k++) if (p->nid[k].key == 0x373523D4u) fw += dn[k];
+            g_f360_lim[0] = (float)(1.0 - ((double)dh + ds) / win);
+            g_f360_lim[1] = (float)((double)fw / win);
+            g_f360_lim[2] = (float)((double)ds / win);
+        }
         char line[480];
         size_t n = (size_t)snprintf(line, sizeof line, "[time] t%u: imports %.1f%% (", i, 100.0 * dh / win);
         for (unsigned r = 0; r < 4; r++) {                        /* the four imports that took most */
@@ -365,6 +373,7 @@ static void time_report(void)
         if (!t->taskset) continue;
         const uint32_t dm = t->ms - task_ms_prev[i], dr = t->rounds - task_n_prev[i];
         task_ms_prev[i] += dm; task_n_prev[i] += dr;
+        if (!first && t->taskset == 0x10071900u) { extern volatile float g_f360_lim[16]; g_f360_lim[3] = (float)dm / 10.0f; }   /* hw69 */
         if (!first && dr)
             n += (size_t)snprintf(tl + n, sizeof tl - n, " taskset %08X: %u ms of work in %u rounds;",
                                   (unsigned)t->taskset, (unsigned)dm, (unsigned)dr);

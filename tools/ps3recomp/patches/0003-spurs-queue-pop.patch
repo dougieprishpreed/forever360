@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..b0cbb320 100644
+index b09220e2..846f0a71 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4698 @@
+@@ -1,3774 +1,4772 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -3789,6 +3789,7 @@ index b09220e2..b0cbb320 100644
 + */
 +
 +#include "cellSpurs.h"
++#include "../../include/ps3emu/f360_tl.h"   /* forever360 (hw69) */
 +#include "../../runtime/platform/win32_compat.h"
 +#include "../../runtime/ps3_log.h"
 +#include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
@@ -6113,6 +6114,66 @@ index b09220e2..b0cbb320 100644
 +
 +/* SPURS_EF_STATS=1: per flag, how many PPU waits completed in the last 5 s
 + * and their mean / max duration -- one SPU task round trip each. */
++/* forever360 (hw68): the flag waits, always counted. hw67's main thread spent 40-53% of each 10 s in this import (its
++ * beat lines: cellSpursEventFlagWait from 0x3D66A4), unnamed in the time report; with game code ~45% and the walk
++ * ~86% busy, the frame has two limits of a size. Per flag: calls, the ones that blocked, the time blocked, and the
++ * job image whose finish came last before each wake (another SPU task or PPU thread when none in the wait). */
++volatile int g_spurs_last_job_image;
++volatile long long g_spurs_last_job_end;
++void spurs_note_job_end(int image)
++{
++    LARGE_INTEGER q; QueryPerformanceCounter(&q);
++    g_spurs_last_job_end = q.QuadPart;
++    g_spurs_last_job_image = image;
++}
++enum { EFA_FLAGS = 8, EFA_IMG = 12 };
++static struct { volatile uint32_t ea; volatile unsigned long long n, nb, us, by_img[EFA_IMG]; } s_efa[EFA_FLAGS];
++static volatile long long s_efa_last;
++static void ef_account(uint32_t ea, long long t0, unsigned waits)
++{
++    LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
++    int k = -1;
++    for (int i = 0; i < EFA_FLAGS; i++) {
++        if (s_efa[i].ea == ea) { k = i; break; }
++        if (!s_efa[i].ea && __sync_bool_compare_and_swap(&s_efa[i].ea, 0u, ea)) { k = i; break; }
++        if (s_efa[i].ea == ea) { k = i; break; }
++    }
++    if (k >= 0) {
++        const unsigned long long us = (unsigned long long)((now.QuadPart - t0) * 1000000LL / f.QuadPart);
++        __atomic_add_fetch(&s_efa[k].n, 1ull, __ATOMIC_RELAXED);
++        if (waits || us >= 20u) {
++            __atomic_add_fetch(&s_efa[k].nb, 1ull, __ATOMIC_RELAXED);
++            __atomic_add_fetch(&s_efa[k].us, us, __ATOMIC_RELAXED);
++            const long long je = g_spurs_last_job_end;
++            const int im = g_spurs_last_job_image;
++            const int slot = (je >= t0 && je <= now.QuadPart && im > 0 && im < EFA_IMG - 1) ? im : 0;
++            __atomic_add_fetch(&s_efa[k].by_img[slot], us, __ATOMIC_RELAXED);
++        }
++    }
++    const long long last = s_efa_last;
++    if (!last) { s_efa_last = now.QuadPart; return; }
++    if (now.QuadPart - last < 10 * f.QuadPart || !__sync_bool_compare_and_swap(&s_efa_last, last, now.QuadPart)) return;
++    const double win = (double)(now.QuadPart - last) / (double)f.QuadPart;
++    for (int i = 0; i < EFA_FLAGS && s_efa[i].ea; i++) {
++        const unsigned long long n = __atomic_exchange_n(&s_efa[i].n, 0ull, __ATOMIC_RELAXED);
++        const unsigned long long nb = __atomic_exchange_n(&s_efa[i].nb, 0ull, __ATOMIC_RELAXED);
++        const unsigned long long us = __atomic_exchange_n(&s_efa[i].us, 0ull, __ATOMIC_RELAXED);
++        if (!n) continue;
++        char line[480];
++        size_t q = (size_t)snprintf(line, sizeof line, "[ef] flag 0x%08X these %.0f s (hw68): %llu waits, %llu blocked, "
++                                    "%.0f ms blocked (%.1f%% of the time); ended after a job of image:", s_efa[i].ea,
++                                    win, n, nb, us / 1000.0, us / 10000.0 / win);
++        for (int m = 1; m < EFA_IMG && q < sizeof line; m++) {
++            const unsigned long long t = __atomic_exchange_n(&s_efa[i].by_img[m], 0ull, __ATOMIC_RELAXED);
++            if (t) q += (size_t)snprintf(line + q, sizeof line - q, " %d %.0f ms,", m, t / 1000.0);
++        }
++        const unsigned long long o = __atomic_exchange_n(&s_efa[i].by_img[0], 0ull, __ATOMIC_RELAXED);
++        if (q < sizeof line) snprintf(line + q, sizeof line - q, " none in the wait (a task or a PPU thread) %.0f ms\n",
++                                      o / 1000.0);
++        fputs(line, stderr);
++    }
++}
++
 +static void ef_wait_stats(uint32_t ea, long long t0)
 +{
 +    static int on = -1; if (on < 0) on = getenv("SPURS_EF_STATS") ? 1 : 0;
@@ -6168,6 +6229,7 @@ index b09220e2..b0cbb320 100644
 +    u16 current;
 +    __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
 +    LARGE_INTEGER ef_t0; QueryPerformanceCounter(&ef_t0);
++    f360_tl(F360_TL_EF0, 0, ea, pattern);   /* forever360 (hw69) */
 +    for (;;) {
 +        current = vm_read16(ea + EF_EVENTS);
 +
@@ -6204,6 +6266,8 @@ index b09220e2..b0cbb320 100644
 +
 +    __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
 +    ef_wait_stats(ea, ef_t0.QuadPart);
++    ef_account(ea, ef_t0.QuadPart, waits);   /* hw68 */
++    f360_tl(F360_TL_EF1, 0, ea, (uint32_t)g_spurs_last_job_image);   /* forever360 (hw69) */
 +    /* Hand back the observed bits; consume the received ones on AUTO clear. */
 +    vm_write16(bits_ea, current);
 +    u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
@@ -7596,11 +7660,21 @@ index b09220e2..b0cbb320 100644
 +{
 +    const int i = (int)(intptr_t)p;
 +#if defined(F360_XSDK)
-+    { extern unsigned f360_thread_place_hw(unsigned role); (void)f360_thread_place_hw(10u); }   /* F360_HW_CHAIN, first */
++    extern unsigned f360_thread_place_hw(unsigned role);
++    unsigned at_hw = f360_thread_place_hw(10u);   /* F360_HW_CHAIN, first */
 +#endif
 +    ps3_thread_name("spurs jc walker %d", i);
 +    { extern void spu_stack_track_self(void); spu_stack_track_self(); }
 +    for (;;) {
++#if defined(F360_XSDK)
++        {   /* forever360 (hw68): the A/B's turn: mode 2 on hardware thread 1 (hw60-hw67), else 3 */
++            extern volatile int g_f360_ab_mode;
++            extern unsigned f360_chain_hw(int ab2);
++            extern void f360_thread_move_hw(unsigned hw);
++            const unsigned want = f360_chain_hw(0);   /* hw69: the A/B's mode 2 is the draw records now; walked on 3 */
++            if (want != at_hw) { f360_thread_move_hw(want); at_hw = want; }
++        }
++#endif
 +        if (__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST)) {
 +            while (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) != 0) Sleep(1);   /* a walk here */
 +            const long had = _InterlockedExchange(&s_jc_pending[i], 0);
