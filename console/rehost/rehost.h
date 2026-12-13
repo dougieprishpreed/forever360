@@ -80,7 +80,8 @@ extern rh_trail g_rh_trail[RH_TRAIL_SLOTS];
  * import's guest callbacks count as the import), by import NID and by syscall number (key = number + 1). Wrapping
  * 32-bit counters, written by the thread itself, read racily: the heartbeat prints the differences every 10 s
  * (rehost_main.c), and the rest of the window is the game's own code. */
-enum { RH_PROF_NIDS = 40, RH_PROF_SCS = 64 };   /* hw17: the main thread's 8 syscall slots filled while booting */
+enum { RH_PROF_NIDS = 128, RH_PROF_SCS = 64 };   /* hw17: the main thread's 8 syscall slots filled while booting; hw68: 40
+                                                 * import slots were full by the level, so its flag waits went unnamed */
 /* hw21: a syscall's key is its number + 1 in the low 10 bits and its guest caller (word address, code below 16 MB) above,
  * so a wait or a sleep is told apart by the loop that makes it. */
 #define RH_SC_KEY(sc, caller)  ((((uint32_t)(caller) & 0x00FFFFFCu) << 8) | (((uint32_t)(sc) + 1u) & 0x3FFu))

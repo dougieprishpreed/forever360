@@ -2,6 +2,107 @@
 
 Newest first.
 
+## 2026-12-13: hw68 staged (the performance review; halted jobs run again; the job chain's walker off the main thread's hardware thread)
+
+**hw67's console run (work/hw67/console/f360.log):**
+
+- The freeze at ~460 s: `[spu] HALT-ASSERT heqi pc=0x014D0 img=8`, a job of image 8 (kfjob_0055FA00) stopped on its own
+  DMA-argument check (address not 16-byte aligned, or a tag over 31). Its work never happened, nothing set the event
+  flag 0x11B12500, and the main thread waited on it forever (`EventFlagWait BLOCKED`). The guide button still worked:
+  the system was alive, only the game was waiting.
+- The disappearing objects: image 5 (the object job, ~126 objects a job) stopped on the same kind of check 27 times
+  in hw67, at 0x12E4, 0x134C and 0x15C4. Each stop dropped that job's objects for a frame. By build: hw50-hw59 0,
+  hw61 3, hw62 9, hw63 0, hw64 2, hw65 17, hw67 27. None before hw60, which moved the chain to a thread of its own.
+  More objects on screen, more jobs, more stops: the user's "a ton of them as I got a lot bigger".
+- hw67's mip cap did not change the heart beacon, the Cosmos title or the spiral. The mip-tail idea is refuted.
+
+**The review: every performance round, at the same load**
+
+Runs went to different levels, so builds are compared at the same draws per frame. Each build's 10 s windows with
+500+ draws a frame are fitted as frame time = a + b x draws, read at 800 draws (work/survey2.py):
+
+| Builds | ms a frame at 800 draws | fps |
+|---|---|---|
+| hw44-hw53 | 77.8-80.3 | 12.5-12.9 |
+| hw54-hw56b | 86-115 | 8.7-11.6 (regressions) |
+| hw58 | 66.1 | 15.1 |
+| hw59-hw62 | 62.3-65.0 | 15.4-16.1 |
+| hw65 | 58.3 | 17.1 |
+| hw67 | 60.1 | 16.6 |
+
+- One real step since hw44: hw58, native job code and the SPU DMA engines kept across jobs (-12 ms).
+- hw59-hw67, nine rounds, took about 4-6 ms more. The walk's cost per draw fell from 43 to 36 us in those rounds,
+  but the frame barely moved.
+
+**Why:**
+
+- The frame has two limits of about the same size. Cutting either one alone barely moves it.
+  - The main thread runs the game's own code ~45% of the time (~27 ms a frame since hw58). It waits 40-53% in
+    cellSpursEventFlagWait (its beat lines: the import called from 0x3D66A4) for SPU job results.
+    27 ms + ~24 ms of waits + ~6 ms of sleeps is the ~60 ms frame.
+  - The walk is ~86% busy (~50 ms of work a frame), alongside.
+  - hw64's A/B showed the same from the other side: image 5 at 2.4x the speed gave 1-2 fps.
+- The time report never named those waits: its 40-slot import table was full before the level, so the
+  biggest import got no slot. It's 128 slots now.
+- The PC run with the new account (pc68b): about 6 waits a frame on flag 0x11B12500. Each ends right after an image
+  9 job, and only the chain walker runs image 9 jobs.
+  - The walker has been on hardware thread 1, the main thread's, at a lower priority (hw60).
+  - A frame's jobs could only start once the main thread stopped to wait for them, so game code and the job chain ran
+    one after the other.
+  - hw59's and hw61's A/Bs moved threads within hardware thread 1 (worker out, walker on the main thread or beside
+    it): no difference, as this predicts.
+- Job work in a level window: ~53 ms a frame summed over the runners. Image 1 (skinning, native since hw57) is 25 ms
+  of it, image 5 9 ms, image 8 5.5 ms, image 2 4.8 ms.
+- Total CPU at 16.5 fps: walk ~50 ms, backend ~38 ms (64% busy), jobs ~53 ms, game code ~27 ms, and the sound engine
+  half a hardware thread. That's ~3.5 of the 6 hardware threads. At 30 fps it would need more than the machine has,
+  so moving work around can't get there: the total has to come down.
+
+**The course from here:**
+
+1. **The job chain off the main thread's critical path (hw68, below):** the walker on its own hardware thread, so
+   jobs run while the game code runs. Then, with hw68's flag account in hand, the chain's serial parts.
+2. **Retained draws (next):** 1,480 of 1,633 called blocks are byte-identical frame to frame. A repeated object
+   should cost a lookup and its new constants, not a full translation: no decode of its vertex-setup and draw blocks,
+   no fetch plan, references, pipeline or descriptor work. The heap's write tracking is in place for it (64 KB
+   pages made inaccessible: hw67's self-test passed on the console). Target: the walk's plus the backend's ~95 us a
+   draw down to ~30.
+3. **Hardware thread 3:** idle until now; the walker takes part of it in hw68. A second walk thread for the draw
+   half is the step after the retained draws.
+4. **No more per-part trims of the walk:** they've stopped paying.
+
+**hw68:**
+
+- **A job that stops on its own assertion is run again** (spurs_job.c spu_run_spurs_job): up to three times, from its
+  descriptor, outputs written over.
+  - If the bad arguments came from a timing race, the next run reads settled data and the objects draw (and the flag
+    gets set: no freeze).
+  - "[spurs-job] img=N: a job's assertion (hw68), gone/still there after K more runs" lines count both cases. The
+    first six dump the descriptor's words.
+  - SPURS_JOB_RERUN=0: as before.
+- **The job chain's walker on hardware thread 3** (rehost_xsdk.c f360_chain_hw). The A/B's mode 2 puts it back on 1,
+  as hw60-hw67, in 10 s turns (the walker moves itself at each walk). F360_JC_HW=<n> picks one; F360_JC_AB=0 stops
+  the A/B.
+- **The main thread's flag waits accounted** (cellSpurs.c ef_account). Every 10 s, per flag: waits, how many blocked,
+  the time blocked, and which job image finished last before each wake. Lines: "[ef] flag 0x... these 10 s (hw68)".
+- **The fragment program's constants kept with its shadow** (rsx_draw_engine.c eng_fp_fast):
+  - hw67's console: finding the program and collecting its constants was still 1.43 s a 600 flips (2.6 us a draw).
+    The slot compare and the conversion were the cost, not the guest reads.
+  - While only constant slots changed (the per-draw NV308A patch), only those constants are converted again; the
+    rest is copied.
+  - One use in 64 is checked against the full compare, and any difference is counted.
+  - PC tutorial (pc68a/pc68b): 234,900 and 51,010 uses, 0 different.
+- The import table: 128 slots a thread (rehost.h RH_PROF_NIDS).
+
+Staged: work/hw68/f360.xex, SHA-1 a1c9c11b5ffc00918eb0a38aaf5889a6e1ccf66b.
+
+**For the console log:**
+
+1. The "[ef] flag" lines: the main thread's waits by flag and by the job image that ended them.
+2. The A/B paired line: the chain walker on 3 (as built) against 1.
+3. "[spurs-job] ... a job's assertion (hw68)" lines: whether runs again finish (a race) or not (the code).
+4. The "[time] t1" lines now name the flag-wait import with its share.
+5. Whether objects still disappear, and whether the freeze comes back.
+
 ## 2026-12-11: hw67 staged (how the game submits its draws; fragment program shadows; no packed-tail mips on the console)
 
 The user asked why perf ideas keep needing console runs, and whether testing only the tutorial on PC was part of it.

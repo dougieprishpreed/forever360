@@ -538,6 +538,15 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
 /* hw56b: a fourth on 5, the SPU threads', at -2 below them (SPURS_JOB_WORKERS=4, f360_defaults.h): it takes the
  * hardware thread while the sound engine sleeps, which hw56's 250 ms reverb impulse leaves it doing more. */
 static const uint32_t k_job_hw[4] = { 0, 4, 1, 5 };
+/* hw68: the job chain's walker's hardware thread: F360_JC_HW=<n>, else 3; the A/B's mode 2 (ab2) 1, as hw60-hw67 */
+unsigned f360_chain_hw(int ab2)
+{
+    if (ab2) return 1u;
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("F360_JC_HW"); v = (e && *e >= '0' && *e <= '5') ? *e - '0' : 3; }
+    return (unsigned)v;
+}
+void f360_thread_move_hw(unsigned hw) { (void)xsdk_thread_move(hw); }   /* hw68: the walker's A/B turns */
 unsigned f360_thread_place_hw(unsigned role);
 void f360_thread_place(unsigned role) { (void)f360_thread_place_hw(role); }
 /* hw59: the hardware thread chosen, for the job workers' A/B (cellSpurs.c jc_pool_worker) */
@@ -562,8 +571,10 @@ unsigned f360_thread_place_hw(unsigned role)
     case F360_HW_MOVIE:   hw = 0; break;
     /* hw60: the job chain's walker on 1, below the game's threads there (t10, t11: the render thread's per-frame finish
      * must not wait out a 20 ms turn) and above the job worker (-2). F360_JC_HW=<n> puts it elsewhere. */
-    case F360_HW_CHAIN: { const char* e = getenv("F360_JC_HW");
-                          hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 1u; break; }
+    /* hw68: on 3, the walk's core's other half (idle since hw64 moved the backend's worker to 4). On 1 the walker sat
+     * below the main thread: a frame's jobs started only once the main thread stopped to wait for them (hw67: game
+     * code ~45% of the main thread, its flag waits ~40-50%, one after the other). */
+    case F360_HW_CHAIN:   hw = f360_chain_hw(0); break;
     default:              hw = 5; break;
     }
     const NTSTATUS st = xsdk_thread_move(hw);

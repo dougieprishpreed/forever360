@@ -3446,7 +3446,7 @@ index 00000000..002ffc47
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..ec6acb56 100644
+index f922b745..f132e9b7 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -9,6 +9,7 @@
@@ -3626,7 +3626,7 @@ index f922b745..ec6acb56 100644
              }
          }
      }
-@@ -1467,18 +1592,468 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1592,469 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -3991,13 +3991,14 @@ index f922b745..ec6acb56 100644
 +        static int s_hw1_ab = -1;
 +        if (s_hw1_ab < 0) {
 +            const char* e = getenv("F360_JC_AB");
++            /* hw68: mode 2 is the chain's walker back on hardware thread 1 (hw60-hw67), against 3 as built */
 +#if defined(F360_XSDK)
 +            s_hw1_ab = !(e && *e == '0');
 +#else
 +            s_hw1_ab = e && *e == '1';
 +#endif
 +        }
-+        static const char* const k_ab_name[3] = { "as built", "sound off", "the walk without hw66's and hw67's cuts (program runs, draw bursts, fragment program shadows)" };
++        static const char* const k_ab_name[3] = { "as built", "sound off", "the job chain's walker on hardware thread 1, beside the main thread (hw60-hw67)" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
 +        const unsigned long long now = ps3_ms_now();
 +        const unsigned fr = rsx_draw_engine_frames ? rsx_draw_engine_frames() : 0u;
@@ -4095,7 +4096,7 @@ index f922b745..ec6acb56 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2258,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2259,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;
@@ -4112,7 +4113,7 @@ index f922b745..ec6acb56 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..b0717340 100644
+index 9beb8932..71b7220a 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,6 +38,7 @@
@@ -4136,15 +4137,27 @@ index 9beb8932..b0717340 100644
      if (!s_job_ls_valid || !handle || handle != g_spurs_job_ls_handle) return 0;
      return s_job_ls;
  }
-@@ -155,6 +158,7 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -155,10 +158,17 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
 +uint32_t spurs_job_spu_num_get(void) { return g_spurs_job_spu_num; }   /* forever360: SPU_JOBPROF by runner */
  
- int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
-                       uint32_t job_ea, uint32_t job_desc_size)
-@@ -180,8 +184,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+-int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+-                      uint32_t job_ea, uint32_t job_desc_size)
++/* forever360 (hw68): the job image that finished last and when (QueryPerformanceCounter), for cellSpurs.c's account
++ * of the main thread's flag waits: which job's finish ended each wait */
++/* (defined in cellSpurs.c, with the clock) */
++/* forever360 (hw68): set by a run that stopped on the job's own assertion (a halt short of its return) */
++static SPURS_JOB_TLS int s_job_asserted;
++static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
++                                  uint32_t job_ea, uint32_t job_desc_size)
+ {
++    s_job_asserted = 0;
+     if (!entry || !job_ea) return -1;
+ 
+     /* ---- descriptor ---------------------------------------------------- */
+@@ -180,8 +190,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          return -1;
      }
  
@@ -4166,7 +4179,7 @@ index 9beb8932..b0717340 100644
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
      memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -364,10 +379,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -364,10 +385,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -4178,7 +4191,7 @@ index 9beb8932..b0717340 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -375,18 +387,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -375,18 +393,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -4202,7 +4215,7 @@ index 9beb8932..b0717340 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +406,22 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +412,24 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -4216,7 +4229,9 @@ index 9beb8932..b0717340 100644
 +    ctxp->dma_npend = 0;   /* forever360 (hw51): spu_dma.h's held GETs (DMA mode 2), for the job's run */
 +    ctxp->dma_defer = SPU_DMA_DEFER_ON;
 +    ctxp->tramp_slot = &g_spu_trampoline_fn;   /* hw52: this runner's, for the job's drains */
++    ctxp->status = SPU_STATUS_RUNNING;   /* forever360 (hw68): a halt below is told apart from the job's return */
 +    spu_run_with_halt(entry, ctxp);
++    s_job_asserted = (ctxp->status & SPU_STATUS_STOPPED_BY_HALT) && (ctxp->pc & 0x3FFFFu) != 0x3FF00u;
 +    ctxp->tramp_slot = 0;
 +    { extern void spu_dma_job_end(spu_context* ctx); spu_dma_job_end(ctxp); }
 +#if defined(F360_CONSOLE)
@@ -4226,7 +4241,7 @@ index 9beb8932..b0717340 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +429,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +437,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -4249,7 +4264,7 @@ index 9beb8932..b0717340 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +449,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +457,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -4275,7 +4290,7 @@ index 9beb8932..b0717340 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +470,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +478,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -4284,7 +4299,7 @@ index 9beb8932..b0717340 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +485,10 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +493,48 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -4299,6 +4314,44 @@ index 9beb8932..b0717340 100644
 +    if (__atomic_load_n(&ctxp->coh_listed, __ATOMIC_RELAXED)) spu_coh_unregister(ctxp);   /* stack local: out of the reserver set */
      return 0;
  }
++
++/* forever360 (hw68): hw61-hw67's console logs: image 5's jobs (the per-object job) stopped on their own DMA-argument
++ * assertions (heqi at 0x12E4, 0x134C, 0x15C4: an address not 16-byte aligned or a tag over 31), 3-27 times a run, none
++ * before hw60; each one dropped its ~126 objects for that frame (the objects that flicker away, more of them as the
++ * katamari grows). hw67's image 8 did the same at 0x14D0 and never set the flag its frame waited on: the freeze. A job
++ * that stops on its assertion is run again from its descriptor, up to three times; its outputs are written over. The
++ * first few dump the descriptor's words. SPURS_JOB_RERUN=0: as before. */
++int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
++                      uint32_t job_ea, uint32_t job_desc_size)
++{
++    int r = spu_run_spurs_job_once(entry, image_id, job_ea, job_desc_size);
++    { extern void spurs_note_job_end(int image); spurs_note_job_end(image_id); }   /* hw68: cellSpurs.c's clock */
++    if (!s_job_asserted) return r;
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPURS_JOB_RERUN"); on = !(e && *e == '0'); }
++    static volatile unsigned n_asserted, n_saved, n_lost;
++    const unsigned k = __atomic_add_fetch(&n_asserted, 1u, __ATOMIC_RELAXED);
++    if (k <= 6u) {
++        fprintf(stderr, "[spurs-job] img=%d job 0x%08X (%u bytes) stopped on its assertion; its descriptor:", image_id,
++                job_ea, job_desc_size);
++        for (uint32_t o = 0; o < 128u && o < (job_desc_size ? job_desc_size : 128u); o += 4u) {
++            if (!(o & 31u)) fprintf(stderr, "\n    +%02X:", o);
++            fprintf(stderr, " %08X", g32(job_ea + o));
++        }
++        fprintf(stderr, "\n");
++    }
++    int tries = 0;
++    while (on && s_job_asserted && tries < 3) {
++        tries++;
++        r = spu_run_spurs_job_once(entry, image_id, job_ea, job_desc_size);
++    }
++    if (on && !s_job_asserted) __atomic_add_fetch(&n_saved, 1u, __ATOMIC_RELAXED);
++    else __atomic_add_fetch(&n_lost, 1u, __ATOMIC_RELAXED);
++    fprintf(stderr, "[spurs-job] img=%d: a job's assertion (hw68), %s after %d more run%s; so far %u asserted, %u "
++            "finished on a later run, %u not\n", image_id, s_job_asserted ? "still there" : "gone", tries,
++            tries == 1 ? "" : "s", k, n_saved, n_lost);
++    return r;
++}
 diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
 index 275adfa6..2cc84db3 100644
 --- a/runtime/spu/spurs_policy.c
