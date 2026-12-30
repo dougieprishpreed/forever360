@@ -1,6 +1,10 @@
 @echo off
 rem forever360: glslang for the PC build's Vulkan renderer (HLSL -> SPIR-V), static, clang-cl, /MD, installed to
 rem deps\glslang-install. The Vulkan backend's guest programs need it (deps\ps3recomp\libs\video\rsx_shader_spirv.cpp).
+rem Only deps\glslang-install is needed once it is made. The source, deleted on 2026-12-30 to save space, comes back with:
+rem   git clone https://github.com/KhronosGroup/glslang deps\glslang
+rem   git -C deps\glslang checkout fc9889c
+rem   cd deps\glslang && python update_glslang_sources.py
 setlocal
 set ROOT=%~dp0..
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 >nul || exit /b 1
