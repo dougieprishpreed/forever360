@@ -2,6 +2,51 @@
 
 Newest first.
 
+## 2026-12-30: hw71 staged (the missing previews and the spiral; every shader the game ships is in the pack)
+
+**The missing previews: programs the console didn't have.** The console compiles no shaders: it draws with a pack made on
+the PC, and a program not in it drew nothing. The pack held the 44 programs that PC runs had happened to draw. Every
+console log since hw43 names the same two or three as missing; the notes had them down as refused by xost, which was wrong.
+
+- F6CD63F5 (one light, a texture, alpha test GREATER) draws the picked-up object in the circle at the bottom left. Seen
+  on the PC: the program is first made in the very frames that show a preview (pc80, flips 18609-18612), and the draws
+  inside the preview's own depth clear (117,427 160x160) are the backdrop (75688166, in the pack), the object (65A7BCDA =
+  F6CD63F5) and the label (D261FB5D, in the pack).
+- 326B85E9 is its close relation (first missed late in a run, flip ~10,800 of hw69).
+- 9EBBEF1F reads the pixel's 1/w for a texture projected on the screen; drawn in levels (a mesh of 190 vertices).
+- Which of them draw the planet and the beacon isn't known; both default-material models, so they may well be fixed too.
+
+**Fixed as a class, not program by program:**
+
+- **tools/shader_library**: the game's shaders are Cg binaries lying uncompressed in kdp_ps3_os.DAT, 278 vertex and 278
+  fragment. Each goes through the renderer's own decompiler and Xenos rewrite, fragments with no alpha test and with
+  GREATER, GEQUAL and NOTEQUAL (the function comes from each model's material). 398 distinct texts. It reproduces the
+  known ones exactly: all of the pack's 44 but the renderer's own 3, and all 19 the console ever missed.
+- **1/w for Xenos** (rsx_hlsl_xenos.c): 20 programs read it, all to project tc2. A pipeline with one takes a vertex
+  program that passes the clip w in the fog output's w, which nothing uses; other pipelines keep theirs.
+- **The pack (work/make_pack_hw71.sh): 401 programs, 472 containers, xost refuses none.** The 44 old programs' containers
+  are byte for byte the same (work/besweep/bundle_check.py). vulkan4xenon only hashes a module's words to find its
+  container, so the SPIR-V (5 KB a program, twice) is replaced by six words that hold the key (make_shader_pack.py --stubs).
+- **No more silence:** a draw without a program is counted, and the beat says "N draws LOST for want of a program".
+
+**The spiral's bad pixels: point-sampled sprites.** Not a console fault: the PC draws the same. The game's interface is laid
+out for 1920x1080 (its matrix is 1/960, 1/540), where a sprite's texel is a pixel, and asks for its 2D sprites point sampled.
+At 1280x720 every sprite loses a third of its rows and columns, and one that shrinks breaks up: the 880x880 spiral at under
+a third of its size, then its cluster of ten stars, 112 texels in 42 pixels, a scatter of loose pixels (the "smoke").
+eng_decode_sampler now samples a sprite smoothly. Sprites alone have both filters nearest and clamp all three ways (13,600
+binds of 7 runs: one fragment program, 75688166); models wrap, and the game's own scalable text already asks for linear.
+F360_SPRITE_SMOOTH=0 as before.
+
+**Ruled out on the way:** the Prince's draws scaled to nothing as the spiral closes (degenerate triangles, no pixels);
+xSDK's mips of sizes that aren't powers of two (stored rounded up, right); vulkan4xenon's clear inside a pass (right).
+
+**The draw list** (Back held 1 s on pad 1) also has the clears, each draw's viewport, and NO PROGRAM lines.
+
+**For the console run:** "[shader pack] 401 programs; vulkan4xenon bundle 472 containers"; no "[shader pack] miss", no "draws
+LOST". hw70's performance work is in this build too and hasn't run on the console: its lines are under hw70.
+
+Staged: E:\Apps\forever360\f360.xex (work/hw71/f360.xex, SHA-1 92c4fe2c746decb22a8abc89054b28057dd698b2).
+
 ## 2026-12-30: hw70 staged (the push to 30 fps, round 2: native jobs on the walker, whole objects replayed, splats out of memory)
 
 **Where hw69 stood (work/hw69/console/f360.log):** survey2's fit is 18.4 ms + 55.9 us x draws: 63.1 ms at 800 draws
@@ -2112,7 +2157,8 @@ Not checked: the console (whether the decode alone, ~17 ms by hw13, now keeps up
 
 hw36 (551F72FD). work/hw36 (hashes checked, the log and watch file deleted from the USB). shader_misses.txt grows by
 the same three programs each run (9EBBEF1F, F6CD63F5, 326B85E9: 19 distinct since hw34, none new; xost refuses them,
-see hw32).
+see hw32). [Wrong for two of the three, hw71: xost compiles F6CD63F5 and 326B85E9 as they are; they had only never been
+put in the pack.]
 
 **The first level (flips 3000-3600):** 600 flips in 61.0 s (~9.8 a second; hw35 9.4). The walk busy 89.5%: 863 draws a
 flip at ~65 us, 20.9 s outside the draws.

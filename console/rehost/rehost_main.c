@@ -446,6 +446,12 @@ static void* heartbeat(void* arg)
                        skip ? skip : "?", (unsigned)passes, (unsigned)submits, stack_used_kb(), free_mb,
                        (unsigned)rh_lazy_reserved_mb(), (unsigned)g_f360_demand_commits,
                        (unsigned)g_f360_exc_passed, (unsigned)g_f360_exc_code, (unsigned)g_f360_exc_iar);
+        {   /* hw71: draws dropped because the shader pack lacks their program: what they draw isn't on the screen */
+            extern unsigned rsx_draw_engine_no_program(unsigned* fp);
+            unsigned fp = 0;
+            const unsigned lost = rsx_draw_engine_no_program(&fp);
+            if (lost) xsdk_log_write("[beat] %u s: %u draws LOST for want of a program, the last fp %08X", s, lost, fp);
+        }
         /* Per guest thread: the last import (and its caller) and the last syscall (its site, and the guest LR
          * there), with counts. xsdk_log_write takes 512 bytes a line, so five threads a line. */
         char trail[448];
