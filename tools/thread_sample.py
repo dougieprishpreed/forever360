@@ -117,6 +117,16 @@ def main():
     keys = sorted({rip - base for c in samples.values() for rip in c if base <= rip < base + size})
     sym = r"C:\Program Files\LLVM\bin\llvm-symbolizer.exe"
     names = {}
+    lmap = os.path.splitext(exe)[0] + ".map"   # the plain build's linker map (hw70): no profiling build needed
+    if os.path.exists(lmap) and not os.path.exists(os.path.splitext(exe)[0] + ".pdb"):
+        import bisect, re
+        syms = sorted((int(m[2], 16) - 0x140000000, m[1]) for m in
+                      re.finditer(r"^ 0001:[0-9a-f]{8} +(\S+) +([0-9a-f]{16})", open(lmap, errors="replace").read(), re.M))
+        rvas = [x for x, _ in syms]
+        for x in keys:
+            i = bisect.bisect_right(rvas, x) - 1
+            names[x] = syms[i][1] if i >= 0 else "?"
+        keys = []
     if os.path.exists(sym) and keys:
         q = "\n".join(f"0x{x:x}" for x in keys) + "\n"
         r = subprocess.run([sym, f"--obj={exe}", "--relative-address", "--functions=short", "--no-inlines"],

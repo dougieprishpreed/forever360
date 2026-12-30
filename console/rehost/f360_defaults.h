@@ -36,6 +36,8 @@ static const char* const k_f360_env_defaults[][2] = {
      * binaries) were ~42% of the main thread, and the game reads their work through its event flags. Not the loader's
      * item copies (image 10), which it reads straight after the run. 0 or empty: every job on the walking thread. */
     { "SPURS_JOB_ASYNC", "0x00547200,0x00541900" },
+    /* cellSpurs.c jc_efset (hw70): image 9, the job that only sets an event flag, set without running it. 0: run. */
+    { "SPURS_JOB_EFSET", "0x00561F80" },
     /* spu_channels.c mfc_for: each SPU thread's MFC engine found through its own last hit, not the registry's
      * reader-writer lock, on every MFC channel access (several a DMA). hw24: with the sound engine (~54,000 DMAs a
      * second) and three job workers on three cores, the lock's words moved between cores on each access, and on xsdk

@@ -22,6 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "f360_cull.h"
+#include "f360_skin.h"
+#include "spu_dma.h"
+#undef far    /* windows.h */
+#undef near
 
 static int s_native_mode = -1;
 enum { NF_VECMAT, NF_MATMUL, NF_MATCOPY, NF_VECCOPY, NF_POINT, NF_NOP900, NF_NOP798, NF_DOT4, NF_DOTP, NF_DOTP2,
@@ -104,6 +109,9 @@ static void nf_differ(int f, uint32_t at, const u128* want, const u128* got, uns
 
 static unsigned long long s_l5_vf_n[2], s_l5_vf_bad[2];   /* hw64: sampled verifies by way (parts, one at a time) */
 static unsigned long long s_l5_tk_touch, s_l5_tk_loop[2], s_l5_tm_jobs[2], s_l5_tm_objs[2];   /* hw65 */
+static unsigned long long s_cull_jobs, s_cull_objects, s_cull_late, s_cull_fixed, s_cull_refused;   /* hw70 */
+static unsigned long long s_cull_chk, s_cull_chk_bad, s_cull_chk_far;
+static int cull_mode(void);
 void f360_native_report(void (*out)(const char*))
 {
     /* lines under 400 characters: the console's xsdk_log_write cuts a line at 510 */
@@ -1262,6 +1270,96 @@ static int img5_loop_parts(spu_context* ctx, const img5_k* k, const img4_mat* m0
     return 1;
 #undef L5P
 }
+/* forever360 (hw70): the whole loop by the kernel in f360_cull.h, where the shapes allow (as the parts above need them);
+ * 0 when not taken, nothing written. What the loop leaves in its own frame and double buffers is not: dead after 0x16B0
+ * (which reads r1, r84 and r90), and the next job loads its own. An object the kernel leaves (its matrix not affine: one
+ * not filled in yet reads as zeros, hw64) is read again after the others and taken the SPU code's way.
+ * F360_CULL=0 off; F360_CULL_CHECK=1: the loop run after it, and each record's answers and distance compared. */
+static int cull_mode(void)   /* 0 off, 1 on, 2 checked */
+{
+    static int m = -1;
+    if (m < 0) {
+        const char* e = getenv("F360_CULL");
+        const char* c = getenv("F360_CULL_CHECK");
+        m = e && *e == '0' ? 0 : c && *c == '1' ? 2 : 1;
+    }
+    return m;
+}
+static int img5_loop_kernel(spu_context* ctx, const img5_k* k, const img4_mat* m0, const img5_planes_t* pa,
+                            const img5_planes_t* pb, const u128* masks, u128 half, u128 c1, uint32_t tag)
+{
+#define L5P(n) spu_pref_ld(&ctx->gpr[n])
+    enum { CULL_MAX = 4096 };
+    const uint32_t r82 = L5P(82), r83 = L5P(83), r85 = L5P(85), r86 = L5P(86), r87 = L5P(87), r88 = L5P(88);
+    const uint32_t r91 = L5P(91), r92 = L5P(92), r94 = L5P(94), r96 = L5P(96), r97 = L5P(97), r98 = L5P(98);
+    const uint32_t r99 = L5P(99), r101 = L5P(101), b0 = L5P(9) & 1u, n = r87 - r85;
+    const uint32_t rec = r83 + r82, recn = 16u * n, la = r92 + r86, lb = r91 + r86;
+    const uint32_t mh = r94 + (b0 << 6), bh = r96 + (b0 << 5);
+    __atomic_add_fetch(&s_cull_refused, 1u, __ATOMIC_RELAXED);   /* taken back below: several workers at once */
+    if (tag > 31u || !n || n > CULL_MAX || (rec & 15u) || rec + recn > SPU_LS_SIZE || (la & 3u) || (lb & 3u) ||
+        la + 4u * n > SPU_LS_SIZE || lb + 4u * n > SPU_LS_SIZE || (mh & 15u) || (bh & 15u) || (r99 & 15u) ||
+        r97 + 0xF0u > SPU_LS_SIZE || r98 + 0xF0u > SPU_LS_SIZE || (r97 & 15u) || (r98 & 15u)) return 0;
+    if (l5_overlap(rec, recn, la, 4u * n) || l5_overlap(rec, recn, lb, 4u * n) || l5_overlap(rec, recn, r96, 64u) ||
+        l5_overlap(rec, recn, r94, 128u) || l5_overlap(rec, recn, r99, 16u) || l5_overlap(rec, recn, r101, 16u) ||
+        l5_overlap(rec, recn, r88, 32u)) return 0;
+    uint32_t okp = ~0u;
+    for (uint32_t j = 1; j < n; j++) {   /* every GET a plain copy: aligned, in committed pages */
+        const uint32_t ea1 = f360_cull_rd(ctx->ls + la + 4u * j), ea2 = f360_cull_rd(ctx->ls + lb + 4u * j);
+        if ((ea1 | ea2) & 15u) return 0;
+        if ((ea1 >> 16) != okp || (ea1 & 0xFFFFu) > 0xFFE0u) { if (!l5_pages_ok(ea1, 32u)) return 0; }
+        if ((ea2 >> 16) != okp || (ea2 & 0xFFFFu) > 0xFFC0u) { if (!l5_pages_ok(ea2, 64u)) return 0; okp = ea2 >> 16; }
+    }
+    f360_cull_k ck;
+    if (!f360_cull_setup(&ck, ctx->ls, r98, r97, r99)) return 0;
+    uint16_t late[CULL_MAX];
+    const uint32_t nl = f360_cull_run(&ck, ctx->ls + rec, ctx->ls + mh, ctx->ls + bh, ctx->ls + lb, ctx->ls + la, vm_base, n, late);
+    if (nl) {
+        l5_par p;
+        memset(&p, 0, sizeof p);
+        spu_context* const scr = l5_scratch();
+        if (!scr) return 0;
+        p.ctx = ctx; p.pa = *pa; p.pb = *pb;
+        memcpy(p.masks, masks, sizeof p.masks);
+        p.k = *k; p.m0 = *m0; p.half = half; p.c1 = c1; p.pt = spu_ls_read128(ctx, r99);
+        p.r83 = r83; p.r82 = r82; p.r86 = r86; p.r91 = r91; p.r92 = r92; p.r94 = r94; p.r96 = r96; p.b0 = b0; p.n = n;
+        for (uint32_t i = 0; i < nl; i++) {
+            const uint32_t j = late[i];
+            if (j) {
+                const uint8_t* const m = vm_base + f360_cull_rd(ctx->ls + lb + 4u * j);
+                if (f360_cull_rd(m + 60) == 0x3F800000u && !(f360_cull_rd(m + 12) << 1)) s_cull_fixed++;
+            }
+            l5_object(&p, scr, j);
+        }
+        s_cull_late += nl;
+    }
+    {   /* the MFC's registers as the loop's last GET set them */
+        const uint32_t h1 = b0 ^ ((n - 1u) & 1u);
+        if (n > 1u) {
+            ctx->mfc_lsa = r94 + (h1 << 6); ctx->mfc_eah = 0; ctx->mfc_eal = f360_cull_rd(ctx->ls + lb + 4u * (n - 1u));
+            ctx->mfc_size = 64u; ctx->mfc_tag = tag & 0x1Fu;
+        }
+    }
+    __atomic_sub_fetch(&s_cull_refused, 1u, __ATOMIC_RELAXED);
+    s_cull_jobs++;
+    s_cull_objects += n;
+    return 1;
+#undef L5P
+}
+/* F360_CULL_CHECK=1: the records the kernel wrote (kept) against the loop's own (now in the local store) */
+static void cull_check(spu_context* ctx, uint32_t rec, uint32_t n, const uint8_t* kept)
+{
+    const uint8_t* const q = ctx->ls + rec;
+    for (uint32_t j = 0; j < n; j++) {
+        const float a = f360_cull_rf(kept + 16u * j), b = f360_cull_rf(q + 16u * j);
+        s_cull_chk++;
+        const int far = fabsf(a - b) > 1e-4f * (fabsf(b) + 1e-3f), dif = memcmp(kept + 16u * j + 4u, q + 16u * j + 4u, 12u) != 0;
+        if (far) s_cull_chk_far++;
+        if (dif) s_cull_chk_bad++;
+        if ((far || dif) && s_cull_chk_bad + s_cull_chk_far < 20u)
+            fprintf(stderr, "[cull] object %u of %u: distance %g, loop %g; answers %u %u, loop %u %u\n", j, n, a, b,
+                    kept[16u * j + 4u], kept[16u * j + 5u], q[16u * j + 4u], q[16u * j + 5u]);
+    }
+}
 /* hw65: the timebase (49.875 a us on the console; the PC's a stand-in) */
 static inline uint32_t l5_tb(void)
 {
@@ -1361,6 +1459,20 @@ static void img5_loop_native(spu_context* ctx)
         const int pr = img5_loop_parts(ctx, &k, &m, &pa, &pb, masks, half, c1, tag);
         if (pr > 0) { SPU_DIRECT(ctx, 0x16B0, J5(000016B0)); }
     }
+    uint8_t* chk = NULL;
+    const uint32_t chk_rec = r83 + r82, chk_n = r87 - r85;
+    if (cull_mode() && native_mode() == 1 && !t_l5_force &&
+        img5_loop_kernel(ctx, &k, &m, &pa, &pb, masks, half, c1, tag)) {   /* hw70 */
+        if (cull_mode() == 1) {
+            s_l5_objects += chk_n;
+            s_l5_tk_loop[1] += l5_tb() - l5_t0;
+            s_l5_tm_jobs[1]++;
+            s_l5_tm_objs[1] += chk_n;
+            SPU_DIRECT(ctx, 0x16B0, J5(000016B0));
+        }
+        chk = (uint8_t*)malloc(16u * chk_n);
+        if (chk) memcpy(chk, ctx->ls + chk_rec, 16u * chk_n);
+    }
     for (;;) {
         /* 0x14D8 */
         r85++;
@@ -1404,6 +1516,7 @@ static void img5_loop_native(spu_context* ctx)
         if (r87 == r85) break;
         b = nb;
     }
+    if (chk) { cull_check(ctx, chk_rec, chk_n, chk); free(chk); }
     s_l5_objects += r85 - n0;   /* racy across the runners: a count for the report only */
     {   /* hw65: the loop's time, by the A/B's mode (racy counts: the report's only) */
         extern volatile int g_f360_ab_mode;
@@ -1669,4 +1782,214 @@ void J1(000007B0)(spu_context* ctx)
     if (m == 0) { J1(000007B0_lifted)(ctx); return; }
     if (m == 2) { nf_verify_whole(ctx, NF_SKIN1, img1_skin_native, J1(000007B0_lifted)); return; }
     img1_skin_native(ctx);
+}
+
+/* ---- image 1, the whole job (hw70) ------------------------------------------------------------------------------------
+ * Its main (0x06B0), past the descriptor's header (48 bytes), input list and cache list: the output's address, the
+ * vertices' stride, their count, and the counts', matrix indices' and weights' places in the input. The cache list's
+ * one entry is the matrices. The result is one PUT of stride * count bytes. Run on guest memory itself (f360_skin.h) by
+ * the thread that walks the chain (cellSpurs.c jc_run_list). F360_SKIN=0: the lifted job. F360_SKIN_CHECK=1: both, the
+ * lifted job's result kept, the two compared. */
+extern int (*g_spurs_job_native)(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc);
+extern void (*g_spurs_job_native_report)(void);
+extern uint32_t g_spurs_job_native_bin;
+extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);
+extern int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size, uint32_t job_ea, uint32_t desc_size);
+enum { SKIN_IN_MAX = 49152, SKIN_LISTS = 16 };
+static unsigned long long s_sk_jobs, s_sk_verts, s_sk_ticks, s_sk_timed, s_sk_gather, s_sk_odd, s_sk_no[8];
+static unsigned long long s_sk_chk, s_sk_bad, s_sk_gap;
+static float s_sk_worst;
+static int s_sk_check;
+static inline uint32_t sk_w(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static inline unsigned long long sk_ticks(void)
+{
+#if defined(__powerpc64__) || defined(__powerpc__)
+    return __builtin_ppc_get_timebase();
+#else
+    return 0;
+#endif
+}
+static int sk_no(int why) { s_sk_no[why]++; return 0; }
+static int sk_apart(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a + an <= b || b + bn <= a; }
+
+/* the input's pieces side by side, as the SPU has them, where they are not so in memory */
+static __attribute__((noinline)) void sk_gathered(f360_skin_t* s, const uint8_t* d, uint32_t nl, const uint32_t* off,
+                                                  uint32_t* odd)
+{
+    uint8_t buf[SKIN_IN_MAX + 16] __attribute__((aligned(16)));
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < nl; i++) {
+        const uint32_t sz = sk_w(d + 0x30u + 8u * i) & 0x7FFFu;
+        memcpy(buf + at, vm_base + sk_w(d + 0x34u + 8u * i), sz);
+        at += (sz + 15u) & ~15u;
+    }
+    s->in = buf; s->cnt = buf + off[0]; s->idx = buf + off[1]; s->wt = buf + off[2];
+    *odd = f360_skin_run(s);
+}
+/* where the input's bytes from o on lie in memory, and how many of them there: the piece o falls in */
+static inline const uint8_t* sk_at(const uint8_t* d, uint32_t nl, uint32_t o, uint32_t* room)
+{
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < nl; i++) {
+        const uint32_t sz = sk_w(d + 0x30u + 8u * i) & 0x7FFFu;
+        if (o - at < sz) { *room = sz - (o - at); return vm_base + sk_w(d + 0x34u + 8u * i) + (o - at); }
+        at += (sz + 15u) & ~15u;
+    }
+    *room = 0;
+    return NULL;
+}
+/* out: where the result goes (NULL: its own place). 1: done; 0: left to the lifted job */
+static int sk_job(const uint8_t* d, uint32_t dsz, uint8_t* out, uint32_t* oea, uint32_t* obytes, uint32_t* ostride)
+{
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], cdl = sk_w(d + 36), nl = dl / 8u;
+    const uint32_t at = 0x30u + dl + cdl;
+    if ((dl & 7u) || !nl || nl > SKIN_LISTS || cdl < 8u || cdl > 32u || at + 24u > dsz) return sk_no(0);
+    const uint32_t ea = sk_w(d + at), stride = sk_w(d + at + 4u), n = sk_w(d + at + 8u);
+    const uint32_t off[3] = { sk_w(d + at + 12u), sk_w(d + at + 16u), sk_w(d + at + 20u) };
+    *oea = ea; *obytes = n * stride; *ostride = stride;
+    if (!n) return 1;
+    if (stride < 24u || (stride & 3u) || n > 16384u / stride || (ea & 15u)) return sk_no(1);
+    const uint32_t mats = sk_w(d + 0x30u + dl + 4u), msz = sk_w(d + 0x30u + dl);
+    if ((mats & 15u) || msz < 64u || msz > 65536u || !mfc_ea_range_committed(mats, msz)) return sk_no(2);
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < nl; i++) {
+        const uint32_t sz = sk_w(d + 0x30u + 8u * i) & 0x7FFFu, p = sk_w(d + 0x34u + 8u * i);
+        if (!sz || !p || !mfc_ea_range_committed(p, sz)) return sk_no(3);
+        if (!out && !sk_apart(p, sz, ea, n * stride)) return sk_no(4);
+        total += (sz + 15u) & ~15u;
+    }
+    if (total > SKIN_IN_MAX || n * stride > total || ((off[0] | off[1] | off[2]) & 3u) || off[0] > total ||
+        4u * n > total - off[0] || off[1] >= total || off[2] >= total) return sk_no(5);
+    if (!out && (!sk_apart(mats, msz, ea, n * stride) || !mfc_ea_range_committed(ea, n * stride))) return sk_no(6);
+    f360_skin_t s;
+    s.mats = vm_base + mats; s.nmat = msz / 64u; s.n = n; s.stride = stride;
+    s.out = out ? out : vm_base + ea;
+    /* hw56: tracked pages opened first, and the frame noted for who keeps copies of this memory */
+    if (!out && g_spu_put_pre_hook) g_spu_put_pre_hook(ea, (n * stride + 15u) & ~15u);
+    /* the game gives the four as pieces of their own, read where they lie; an influence past its piece: all gathered */
+    uint32_t odd = 0, rv, rc, ri, rw;
+    s.in = sk_at(d, nl, 0, &rv); s.cnt = sk_at(d, nl, off[0], &rc);
+    s.idx = sk_at(d, nl, off[1], &ri); s.wt = sk_at(d, nl, off[2], &rw);
+    int whole = s.in && s.cnt && s.idx && s.wt && rv >= n * stride - (stride - 24u) && rc >= 4u * n;
+    if (whole) {
+        s.ninf = (ri < rw ? ri : rw) / 4u;
+        __builtin_prefetch(s.in); __builtin_prefetch(s.cnt); __builtin_prefetch(s.idx); __builtin_prefetch(s.wt);
+        __builtin_prefetch(s.mats); __builtin_prefetch(s.out, 1); __builtin_prefetch(s.in + 128); __builtin_prefetch(s.mats + 128);
+        odd = f360_skin_run(&s);
+        if (odd & 1u) whole = 0;
+    }
+    if (!whole) {
+        ri = (total - off[1]) / 4u; rw = (total - off[2]) / 4u;
+        s.ninf = ri < rw ? ri : rw;
+        s_sk_gather++;
+        sk_gathered(&s, d, nl, off, &odd);
+    }
+    if (odd) s_sk_odd++;
+    s_sk_jobs++; s_sk_verts += n;
+    return 1;
+}
+static __attribute__((noinline)) int sk_check(uint32_t job_ea, const uint8_t* d, uint32_t dsz)
+{
+    uint8_t mine[16384 + 16] __attribute__((aligned(16)));
+    uint32_t ea, bytes, stride;
+    memset(mine, 0, sizeof mine);
+    if (!sk_job(d, dsz, mine, &ea, &bytes, &stride)) return 0;
+    spu_workload_dispatch_job(vm_base + (sk_w(d + 4) & ~7u), ((uint32_t)d[8] << 8 | d[9]) << 4, job_ea, dsz);
+    float big = 1e-6f, far = 0.0f;
+    uint32_t worst = 0;
+    for (uint32_t o = 0; o < bytes; o += 4u) {
+        const uint32_t a = sk_w(mine + o), b = sk_w(vm_base + ea + o);
+        if (o % stride >= 24u) { if (b) s_sk_gap++; continue; }
+        float x, y;
+        memcpy(&x, &a, 4); memcpy(&y, &b, 4);
+        if (fabsf(y) > big) big = fabsf(y);
+        const float e = fabsf(x - y);
+        if (!(e <= far)) { far = e; worst = o; }
+    }
+    s_sk_chk++;
+    if (!(far <= s_sk_worst * big)) s_sk_worst = far / big;
+    if (!(far <= 1e-4f * big)) {
+        if (s_sk_bad++ < 12u)
+            fprintf(stderr, "[skin] job %08X: %u bytes at %08X, stride %u: float %u of vertex %u: mine %08X, the job's "
+                    "%08X; the largest %g\n", job_ea, bytes, ea, stride, worst % stride / 4u, worst / stride,
+                    sk_w(mine + worst), sk_w(vm_base + ea + worst), big);
+    }
+    return 1;
+}
+/* F360_SKIN_DUMP=<file>: one job in 7, 400 of them, its descriptor, input, matrices and result, for skin_test.c */
+static void sk_dump(const uint8_t* d, uint32_t dsz)
+{
+    static FILE* f; static int st; static unsigned seen, kept;
+    if (!st) { const char* e = getenv("F360_SKIN_DUMP"); st = 1; if (e && *e) f = fopen(e, "wb"); }
+    if (!f || seen++ % 7u || kept >= 400u) return;
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], at = 0x30u + dl + sk_w(d + 36), cb = 0x30u + dl;
+    if (at + 24u > dsz) return;
+    const uint32_t ea = sk_w(d + at), bytes = sk_w(d + at + 4u) * sk_w(d + at + 8u), dn = dsz;
+    if (!bytes || bytes > 16384u) return;
+    fwrite(&dn, 4, 1, f); fwrite(d, 1, dn, f);
+    for (uint32_t i = 0; i < dl / 8u; i++) fwrite(vm_base + sk_w(d + 0x34u + 8u * i), 1, sk_w(d + 0x30u + 8u * i) & 0x7FFFu, f);
+    fwrite(vm_base + sk_w(d + cb + 4u), 1, sk_w(d + cb), f);
+    fwrite(vm_base + ea, 1, bytes, f);
+    if (++kept == 400u) { fclose(f); f = NULL; fprintf(stderr, "[skin] 400 jobs written\n"); }
+}
+static int f360_skin_job(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {   /* here, once */
+        const char* e = getenv("F360_SKIN");
+        const char* c = getenv("F360_SKIN_CHECK");
+        s_sk_check = c && *c == '1';
+        on = !(e && *e == '0');
+    }
+    if (!on || size_desc < 0x30u) return 0;
+    if (__builtin_expect(s_sk_check, 0)) {
+        static __thread int in_check;   /* the check's own run of the lifted job does not come back here */
+        if (in_check) return 0;
+        uint8_t d[512] __attribute__((aligned(16)));
+        const uint32_t dsz = size_desc < sizeof d ? size_desc : (uint32_t)sizeof d;
+        memcpy(d, desc, dsz);
+        in_check = 1;
+        const int r = sk_check(job_ea, d, size_desc);
+        in_check = 0;
+        if (r) sk_dump(d, dsz);
+        return r;
+    }
+    uint32_t a, b, c;
+    const int timed = !(s_sk_jobs & 15u);
+    const unsigned long long t0 = timed ? sk_ticks() : 0;
+    const int r = sk_job(desc, size_desc, NULL, &a, &b, &c);
+    if (timed && r) { s_sk_ticks += sk_ticks() - t0; s_sk_timed++; }
+    return r;
+}
+static void f360_jobs_brief(void)
+{
+    static unsigned long long j0, v0;
+    fprintf(stderr, "[jobprof] image 1 by the kernel (hw70, F360_SKIN): %llu jobs since the last, %.1f vertices a job, %.2f us "
+            "a job by one in 16; since the start: %llu with their input gathered, %llu with an odd influence, left to the "
+            "lifted job %llu %llu %llu %llu %llu %llu %llu\n", s_sk_jobs - j0,
+            s_sk_jobs > j0 ? (double)(s_sk_verts - v0) / (double)(s_sk_jobs - j0) : 0.0,
+            s_sk_timed ? (double)s_sk_ticks / 49.875 / (double)s_sk_timed : 0.0, s_sk_gather, s_sk_odd, s_sk_no[0],
+            s_sk_no[1], s_sk_no[2], s_sk_no[3], s_sk_no[4], s_sk_no[5], s_sk_no[6]);
+    j0 = s_sk_jobs; v0 = s_sk_verts; s_sk_ticks = s_sk_timed = 0;
+    if (s_sk_check)
+        fprintf(stderr, "[jobprof] image 1 checked against the lifted job: %llu jobs, %llu differ, the worst %.2g of the "
+                "job's largest; words past a vertex's six floats the job left not zero: %llu\n", s_sk_chk, s_sk_bad,
+                (double)s_sk_worst, s_sk_gap);
+#if defined(F360_XSDK)
+    {   extern unsigned int g_f360_box_through_n, g_f360_box_planes_n;
+        static unsigned int t0, p0;
+        fprintf(stderr, "[jobprof] the game's own box test (hw70, F360_BOX): %u boxes through a matrix, %u against the planes "
+                "since the last\n", g_f360_box_through_n - t0, g_f360_box_planes_n - p0);
+        t0 = g_f360_box_through_n; p0 = g_f360_box_planes_n; }
+#endif
+    fprintf(stderr, "[jobprof] image 5's objects by the kernel (hw70, F360_CULL %d), since the start: %llu jobs, %llu objects, "
+            "%llu left to the old way (%llu of them written by then), %llu jobs not taken; checked %llu, answers differ "
+            "%llu, distances %llu\n", cull_mode(), s_cull_jobs, s_cull_objects, s_cull_late, s_cull_fixed, s_cull_refused,
+            s_cull_chk, s_cull_chk_bad, s_cull_chk_far);
+}
+void f360_spurs_native_init(void)   /* cellSpurs.c, before the first list */
+{
+    g_spurs_job_native_report = f360_jobs_brief;
+    g_spurs_job_native_bin = 0x00538D80u;
+    g_spurs_job_native = f360_skin_job;
 }

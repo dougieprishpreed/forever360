@@ -204,6 +204,9 @@ static void be_idle_poll(void)
 }
 #endif
 
+#if defined(F360_XSDK)
+static uint32_t rh_tb_u32(void) { return rh_tb(); }   /* hw70 */
+#endif
 static void* frame_clock(void* arg)
 {
     (void)arg;
@@ -228,6 +231,14 @@ static void* frame_clock(void* arg)
     s_phase = "idle";
     s_ready = rsx_ok ? 1 : 2;
     uint64_t next = now_ms(), shown = next;
+#if defined(F360_XSDK)
+    {   /* hw70: vblanks by the timebase (cellGcmSys.c), 16 ms as `next` below; F360_VBL_CLOCK=0: from this loop */
+        extern uint32_t (*g_gcm_vbl_clock)(void);
+        extern uint32_t g_gcm_vbl_period;
+        const char* e = getenv("F360_VBL_CLOCK");
+        if (!(e && *e == '0')) { g_gcm_vbl_period = 798000u; g_gcm_vbl_clock = rh_tb_u32; }
+    }
+#endif
     extern int cellGcm_fifo_more_after_flip(void);
     extern int cellGcm_fifo_put_moved(void);
     /* hw41: F360_IDLE_SLEEP=1: the plain millisecond's sleep as before */

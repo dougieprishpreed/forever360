@@ -109,6 +109,8 @@ uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
 
 /* The GCM half of the frame clock. */
 void     cellGcmTickVBlank(void);
+extern uint32_t (*g_gcm_vbl_clock)(void);
+extern uint32_t g_gcm_vbl_period;
 void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
@@ -231,6 +233,14 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
+    if (const char* e = getenv("F360_VBL_CLOCK")) if (*e == '1') {   /* hw70: the console's way (cellGcmSys.c) */
+        g_gcm_vbl_period = 16000u;
+        g_gcm_vbl_clock = [](void) -> uint32_t {
+            LARGE_INTEGER f, c;
+            QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+            return (uint32_t)((unsigned long long)c.QuadPart * 1000000ull / (unsigned long long)f.QuadPart);
+        };
+    }
 
     for (;;) {
         Sleep(4);

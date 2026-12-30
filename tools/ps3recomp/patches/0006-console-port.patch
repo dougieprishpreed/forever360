@@ -31,10 +31,10 @@ index e7973aa8..e50e8a6c 100644
      r.lo = ps3_bswap64(v.hi);
 diff --git a/include/ps3emu/f360_tl.h b/include/ps3emu/f360_tl.h
 new file mode 100644
-index 00000000..7cf94daa
+index 00000000..62837454
 --- /dev/null
 +++ b/include/ps3emu/f360_tl.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,70 @@
 +/*
 + * forever360 (hw69): one frame's timeline, on the console.
 + *
@@ -96,6 +96,13 @@ index 00000000..7cf94daa
 +
 +#ifdef __cplusplus
 +}
++#endif
++/* forever360 (hw70): something a guest thread polls for was written (console/platform/short_sleep.c) */
++#if defined(F360_XSDK)
++extern void f360_short_wake(void);
++#define F360_SHORT_WAKE() f360_short_wake()
++#else
++#define F360_SHORT_WAKE() ((void)0)
 +#endif
 +#endif
 diff --git a/include/ps3emu/ps3types.h b/include/ps3emu/ps3types.h
@@ -284,7 +291,7 @@ index f231ea26..18343ef9 100644
          if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
              usleep(5000);
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 5f8a2fa2..6fd87706 100644
+index 5f8a2fa2..5064e86d 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -26,6 +26,9 @@
@@ -337,7 +344,7 @@ index 5f8a2fa2..6fd87706 100644
  #endif
  
  static void pad_poll_keyboard(void)
-@@ -745,6 +765,93 @@ static void pad_shutdown_backend(void)
+@@ -745,6 +765,101 @@ static void pad_shutdown_backend(void)
  
  #endif /* PAD_BACKEND_SDL2 */
  
@@ -384,6 +391,14 @@ index 5f8a2fa2..6fd87706 100644
 +        const uint16_t b = gp->buttons;
 +        u16 btns = 0;
 +        if (b & 0x0020) btns |= CELL_PAD_CTRL_SELECT;     /* Back */
++        if (i == 0) {   /* forever360 (hw70): Back held for a second: the next frames' draws listed, with their pictures */
++            extern volatile unsigned g_rsx_dl_ask;
++            static unsigned long long since;
++            static int asked;
++            if (!(b & 0x0020)) { since = 0; asked = 0; }
++            else if (!since) since = now;
++            else if (!asked && now - since >= 1000ull) { asked = 1; g_rsx_dl_ask = 4u; }
++        }
 +        if (b & 0x0040) btns |= CELL_PAD_CTRL_L3;
 +        if (b & 0x0080) btns |= CELL_PAD_CTRL_R3;
 +        if (b & 0x0010) btns |= CELL_PAD_CTRL_START;
@@ -431,7 +446,7 @@ index 5f8a2fa2..6fd87706 100644
  /* ---------------------------------------------------------------------------
   * Poll dispatcher
   * -----------------------------------------------------------------------*/
-@@ -790,6 +897,8 @@ static void pad_poll_backend(void)
+@@ -790,6 +905,8 @@ static void pad_poll_backend(void)
  
  #if PAD_BACKEND_XINPUT
      pad_poll_xinput();
@@ -440,7 +455,7 @@ index 5f8a2fa2..6fd87706 100644
  #elif PAD_BACKEND_SDL2
      pad_poll_sdl2();
  #endif
-@@ -1058,14 +1167,24 @@ skip_inject: ;
+@@ -1058,14 +1175,24 @@ skip_inject: ;
                FILE* f = fopen(pf_path, "rb");
                if (f) {
                    char buf[64]; buf[0] = 0;
@@ -467,7 +482,7 @@ index 5f8a2fa2..6fd87706 100644
                    if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
                }
            }
-@@ -1123,6 +1242,11 @@ skip_inject: ;
+@@ -1123,6 +1250,11 @@ skip_inject: ;
                  fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
                          steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
          } } }
@@ -479,7 +494,7 @@ index 5f8a2fa2..6fd87706 100644
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
-@@ -1207,6 +1331,25 @@ emit:
+@@ -1207,6 +1339,25 @@ emit:
          for (int _i = 0; _i < CELL_PAD_MAX_CODES; _i++)                    /* button[] u16 */
              vm_write16((unsigned long long)ea + 4 + (unsigned int)_i * 2, data->button[_i]);
      }
@@ -505,7 +520,7 @@ index 5f8a2fa2..6fd87706 100644
      return CELL_OK;
  }
  
-@@ -1493,6 +1636,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1493,6 +1644,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
          vib.wRightMotorSpeed = (WORD)hi;
          if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
      }
@@ -550,7 +565,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..84a63708 100644
+index f073f327..987db511 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -19,6 +19,7 @@
@@ -561,15 +576,40 @@ index f073f327..84a63708 100644
  
  /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
   * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
-@@ -100,6 +101,7 @@ static volatile int s_flip_lock;
+@@ -100,6 +101,32 @@ static volatile int s_flip_lock;
   * while it's blocked in the FIFO-wrap recycle callback -- would show a
   * clear+few-draws frame as a visible flicker). */
  static volatile u32 s_flip_request_count = 0;
 +static u32 s_ft_flips;   /* forever360 (hw66): flip words the walk reached (F360_FIFO_TRACE) */
++/* forever360 (hw70, PC study): F360_FIFO_DUMP=<file>: while <file>.go exists (its number: how many flips), every word the
++ * walk reads from the next flip on goes to <file>: records of 'H' off header count, then the data words (host order). */
++static FILE* s_fd_f; static u32 s_fd_left; static int s_fd_on = -1; static int s_fd_active;
++static void fd_flip(void)
++{
++    static const char* path;
++    if (s_fd_on < 0) { path = getenv("F360_FIFO_DUMP"); s_fd_on = path && *path; }
++    if (!s_fd_on) return;
++    if (s_fd_active) {
++        const u32 r[4] = { 0x464C4950u, s_ft_flips, 0, 0 };
++        fwrite(r, 4, 4, s_fd_f);
++        if (!--s_fd_left) { fclose(s_fd_f); s_fd_f = NULL; s_fd_active = 0; fprintf(stderr, "[fifo dump] done\n"); }
++        return;
++    }
++    char go[600];
++    snprintf(go, sizeof go, "%s.go", path);
++    FILE* g = fopen(go, "rb");
++    if (!g) return;
++    unsigned n = 0;
++    if (fscanf(g, "%u", &n) != 1 || !n) n = 2;
++    fclose(g);
++    remove(go);
++    s_fd_f = fopen(path, "wb");
++    if (s_fd_f) { s_fd_left = n; s_fd_active = 1; fprintf(stderr, "[fifo dump] from flip %u, %u flips\n", s_ft_flips, n); }
++}
  
  u32 cellGcm_flip_request_count(void)
  {
-@@ -165,6 +167,158 @@ static void gcm_set_current_display_buffer(u32 bufferId)
+@@ -165,6 +192,174 @@ static void gcm_set_current_display_buffer(u32 bufferId)
          rsx_draw_engine_note_flip(bufferId);
  }
  
@@ -710,6 +750,22 @@ index f073f327..84a63708 100644
 +    fprintf(stderr, "[frames] these %.1f s (hw69): %u flips, %.2f a s, %.0f draws a frame; vblanks from one flip to the "
 +            "next: 1 or less %.0f%%, 2 %.0f%% (30 a s), 3 %.0f%% (20), 4 %.0f%% (15), 5 or more %.0f%%\n", secs, s_fh_flips,
 +            fps, dpf, s_fh_hist[0] * q, s_fh_hist[1] * q, s_fh_hist[2] * q, s_fh_hist[3] * q, s_fh_hist[4] * q);
++    {   /* forever360 (hw70) */
++        extern unsigned long long g_gcm_vbl_ticks, g_gcm_vbl_calls, g_gcm_vbl_late;   /* below, with the clock */
++        static unsigned long long t0, c0, l0;
++        fprintf(stderr, "[frames] vblanks these %.1f s (hw70, F360_VBL_CLOCK): %.2f a s handed to the game in %llu calls, %llu of "
++                "them late (two or more at once)\n", secs, (double)(g_gcm_vbl_ticks - t0) / secs, g_gcm_vbl_calls - c0,
++                g_gcm_vbl_late - l0);
++        t0 = g_gcm_vbl_ticks; c0 = g_gcm_vbl_calls; l0 = g_gcm_vbl_late;
++#if defined(F360_XSDK)
++        extern unsigned long long g_f360_ss_n, g_f360_ss_woken, g_f360_ss_at_once;   /* console/platform/short_sleep.c */
++        static unsigned long long n0, w0, a0;
++        fprintf(stderr, "[frames] guest sleeps of 1 ms or less (hw70, F360_SHORT_SLEEP): %.1f a frame, %llu ended early by a "
++                "label or a flip, %llu not slept at all\n", s_fh_flips ? (double)(g_f360_ss_n - n0) / s_fh_flips : 0.0,
++                g_f360_ss_woken - w0, g_f360_ss_at_once - a0);
++        n0 = g_f360_ss_n; w0 = g_f360_ss_woken; a0 = g_f360_ss_at_once;
++#endif
++    }
 +    if (fps > 0.5) {
 +        const double fm = 1000.0 / fps;   /* ms a frame */
 +        fprintf(stderr, "[limits] ms of each frame (hw69; as each report last gave them): the walk's thread busy %.1f "
@@ -728,7 +784,7 @@ index f073f327..84a63708 100644
  
  /* The two JUMP encodings of the RSX FIFO: the old 0x20000000 | offset, and the new offset | 1 (the low two bits are 01
   * and the top three are 000, so the offset is the whole word with those bits cleared). Returns 1 and the target for
-@@ -217,7 +371,11 @@ static CellGcmControl s_control;
+@@ -217,7 +412,11 @@ static CellGcmControl s_control;
   * 0xFFFF means "not mapped", as it does in the host tables. */
  /* Default home for the HLE-visible GCM window; a port overrides it before
   * running guest code when its title claims this address range. */
@@ -740,7 +796,7 @@ index f073f327..84a63708 100644
  
  static u16 s_io_address_table[65536];
  static u16 s_ea_address_table[65536];
-@@ -416,6 +574,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
+@@ -416,6 +615,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
   * routes back into cellGcm_fifo_recycle(). Lives in the injected control page,
   * never real guest code. MUST match GCM_FIFO_CALLBACK_SENTINEL_EA there. */
  #define GCM_FIFO_CALLBACK_SENTINEL_EA (VM_HLE_INJECT_BASE + 0x2F00u)
@@ -753,7 +809,23 @@ index f073f327..84a63708 100644
  
  /* EA the ticker's RSX drain has consumed up to. Exposed so the wrap callback can
   * wait for the RSX to catch up before recycling the ring (else the frame's
-@@ -572,7 +736,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+@@ -471,6 +676,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
+     u32 pages = (size + 0xFFFFFu) >> 20;  /* number of 1MB pages, rounded up */
+     u32 ea_page = ea >> 20;
+     u32 io_page = io >> 20;
++    g_rsx_orec_flush = 1;   /* forever360 (hw70) */
+ 
+     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
+         s_io_address_table[ea_page + i] = (u16)(io_page + i);
+@@ -485,6 +691,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
+     u32 pages = size >> 20;
+     u32 ea_page = ea >> 20;
+     u32 io_page = io >> 20;
++    g_rsx_orec_flush = 1;   /* forever360 (hw70) */
+ 
+     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
+         s_io_address_table[ea_page + i] = 0xFFFF;
+@@ -572,7 +779,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       * Populate a plausible configuration.
       * In a real implementation these would reflect actual allocated memory.
       */
@@ -762,7 +834,7 @@ index f073f327..84a63708 100644
      s_config.localSize       = 0x0F900000u;  /* 249 MB: retail PS3 value; 256 MB overflows 28-bit heap size field */
      s_config.ioAddress       = ioAddress;
      s_config.ioSize          = ioSize;
-@@ -693,7 +857,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
+@@ -693,7 +900,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
           * ring never recycles and the FIFO wedges once `current` reaches `end`. */
          u32 opd = galloc ? galloc(8, 8) : 0;
          if (opd) {
@@ -772,7 +844,105 @@ index f073f327..84a63708 100644
              gwrite32(opd + 0x4, 0);                              /* toc (unused) */
              gwrite32(cdata + 0xC, opd);                          /* callback OPD */
          } else {
-@@ -1050,6 +1215,39 @@ static u32 gcm_io2ea(u32 io)
+@@ -838,13 +1046,52 @@ static volatile LONG s_gcm_pumping = 0;
+ #else
+ #include <stdatomic.h>
+ static atomic_int s_gcm_pending = 0;
+-#define GCM_PENDING_SET(bits)  atomic_fetch_or(&s_gcm_pending, (bits))
++#define GCM_PENDING_SET(bits)  do { atomic_fetch_or(&s_gcm_pending, (bits)); F360_SHORT_WAKE(); } while (0)
+ #define GCM_PENDING_TAKE()     atomic_exchange(&s_gcm_pending, 0)
+ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
+ #define GCM_PUMP_TRY_ENTER() (!atomic_flag_test_and_set_explicit(&s_gcm_pumping, memory_order_acquire))
+ #define GCM_PUMP_LEAVE()     atomic_flag_clear_explicit(&s_gcm_pumping, memory_order_release)
+ #endif
+ 
++/* forever360 (hw70): vblanks by the clock. The console's ticks came from the thread that walks the FIFO, between two
++ * walks: a 60 ms walk held them all back, and what was pending then went to the handler as one. The game ends each frame
++ * once its handler has counted two (0x36B690), so a slow frame waited for vblanks that had long passed (hw69: 6 to 16%
++ * of the main thread). With a clock set (g_gcm_vbl_clock: a free-running count; g_gcm_vbl_period in it) any pump and
++ * the ticker take the vblanks now due, and the handler is called once for each, as the PS3's interrupt does. */
++u32 (*g_gcm_vbl_clock)(void);
++u32 g_gcm_vbl_period;
++static volatile u32 s_vbl_next, s_vbl_on, s_vbl_owed;
++unsigned long long g_gcm_vbl_ticks, g_gcm_vbl_calls, g_gcm_vbl_late;   /* late: handed over two or more at once */
++enum { GCM_VBL_MAX = 8 };
++#ifdef _WIN32
++#define GCM_VBL_ADD(p, n)  ((void)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(n)))
++#define GCM_VBL_TAKE(p)    ((u32)InterlockedExchange((volatile LONG*)(p), 0))
++#define GCM_VBL_CAS(p, was, now) (InterlockedCompareExchange((volatile LONG*)(p), (LONG)(now), (LONG)(was)) == (LONG)(was))
++#else
++#define GCM_VBL_ADD(p, n)  ((void)__atomic_add_fetch((p), (n), __ATOMIC_SEQ_CST))
++#define GCM_VBL_TAKE(p)    __atomic_exchange_n((p), 0u, __ATOMIC_SEQ_CST)
++#define GCM_VBL_CAS(p, was, now) __sync_bool_compare_and_swap((p), (was), (now))
++#endif
++static void gcm_vblank_poll(void)
++{
++    if (!g_gcm_vbl_clock) return;
++    const u32 now = g_gcm_vbl_clock();
++    if (!s_vbl_on) {   /* two threads here at once: the same next, near enough */
++        s_vbl_next = now + g_gcm_vbl_period;
++        GCM_VBL_ADD(&s_vbl_on, 1u);
++        return;
++    }
++    const u32 was = s_vbl_next;
++    u32 next = was, n = 0;
++    while ((int32_t)(now - next) >= 0 && n < GCM_VBL_MAX) { next += g_gcm_vbl_period; n++; }
++    if (!n) return;
++    if ((int32_t)(now - next) >= 0) next = now + g_gcm_vbl_period;   /* far behind: from here */
++    if (!GCM_VBL_CAS(&s_vbl_next, was, next)) return;                /* another thread has these */
++    GCM_VBL_ADD(&s_vblank_count, n);
++    GCM_VBL_ADD(&s_vbl_owed, n);
++    GCM_PENDING_SET(1);
++}
++
+ /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
+  * and mark a vblank+flip tick pending for the main thread to deliver. */
+ static u32 s_fifo_getoff;   /* tentative: defined below */
+@@ -955,6 +1202,7 @@ void ppu_gcm_pump(void)
+      * lines the ticker thread writes. A notification posted just after this
+      * read is delivered by the next pump, as one posted while another thread
+      * holds the pump is. */
++    gcm_vblank_poll();   /* forever360 (hw70) */
+     if (!s_gcm_pending && !s_user_pending) return;
+     if (gcm_handler_thread_on() && (unsigned long)GetCurrentThreadId() != s_gcm_intr_tid) {
+         static volatile long started = 0;
+@@ -976,10 +1224,19 @@ void ppu_gcm_pump(void)
+                if ((calls % 20000) == 0)
+                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
+                            calls, nv, nf, s_vblank_count, 10); } }
++    u32 owed = 1;   /* forever360 (hw70): the handler once a vblank */
++    if ((p & 1) && g_gcm_vbl_clock) {
++        owed = GCM_VBL_TAKE(&s_vbl_owed);
++        if (owed > GCM_VBL_MAX) owed = GCM_VBL_MAX;
++        g_gcm_vbl_ticks += owed; g_gcm_vbl_calls++; g_gcm_vbl_late += owed > 1u;
++    }
+     if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
+         ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
+-        g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
+-                           0, 0, 0, 0, 0, 0, 0);
++        while (owed) {
++            owed--;
++            g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)(s_vblank_count - owed),
++                               0, 0, 0, 0, 0, 0, 0);
++        }
+     }
+     if (p & 2) {
+         /* Delivery waits for a guest thread to reach an HLE call or a timer
+@@ -1008,7 +1265,12 @@ void ppu_gcm_pump(void)
+ 
+ /* Back-compat: the old direct entry points now just mark a tick pending (so any
+  * caller other than the ticker still works) -- delivery stays on the main thread. */
+-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
++void cellGcmTickVBlank(void)
++{
++    if (g_gcm_vbl_clock) { gcm_vblank_poll(); return; }   /* forever360 (hw70) */
++    s_vblank_count++;
++    GCM_PENDING_SET(1);
++}
+ /* Only deliver a flip completion when a flip is actually outstanding.
+  *
+  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
+@@ -1050,6 +1312,39 @@ static u32 gcm_io2ea(u32 io)
      return ((u32)ea_page << 20) | (io & 0xFFFFFu);
  }
  
@@ -812,7 +982,7 @@ index f073f327..84a63708 100644
  /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
  u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
  
-@@ -1238,6 +1436,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
+@@ -1238,6 +1533,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
      const u32 l0 = d & ~127u, l1 = (d + n - 1) & ~127u;
      int reserved = 0;
      for (u32 a = l0; a <= l1 && !reserved; a += 128) reserved = spu_coh_is_reserved(a);
@@ -820,7 +990,7 @@ index f073f327..84a63708 100644
      if (!reserved) { memmove(vm_base + d, src, n); return; }
      spu_lockline_lock();
      memmove(vm_base + d, src, n);
-@@ -1617,6 +1816,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1617,6 +1913,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                  return;
              }
              vm_write32(base + py * dst_pitch + px * 4, data);
@@ -829,7 +999,7 @@ index f073f327..84a63708 100644
              return;
          }
          return;
-@@ -1662,6 +1863,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1662,6 +1960,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                 subch, method);
  }
  
@@ -856,7 +1026,7 @@ index f073f327..84a63708 100644
  /* Present gate for the ticker: a flip is ready once the drain has consumed
   * everything up to put. The guest blocks in its own WaitFlip right after
   * flipping, so the FIFO holds EXACTLY the completed frame -- no guest-side
-@@ -2179,7 +2400,12 @@ void cellGcm_rsx_process_fifo(void)
+@@ -2179,7 +2497,12 @@ void cellGcm_rsx_process_fifo(void)
      g_gcm_drain_tid = GetCurrentThreadId();
      const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
      AcquireSRWLockExclusive(&s_gcm_fifo_lock);
@@ -870,7 +1040,7 @@ index f073f327..84a63708 100644
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
          const uint64_t t1 = ps3_ft_now();
-@@ -2225,6 +2451,55 @@ static int gcm_word_diag(void)
+@@ -2225,6 +2548,55 @@ static int gcm_word_diag(void)
      return on;
  }
  
@@ -926,7 +1096,7 @@ index f073f327..84a63708 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,9 +2585,70 @@ static int gcm_report_hold(void)
+@@ -2310,9 +2682,70 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -997,7 +1167,7 @@ index f073f327..84a63708 100644
  static void gcm_rsx_process_fifo_unlocked(void)
  {
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
-@@ -2359,6 +2695,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2359,6 +2792,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * own command ring, so everything after the jump (including the reference
       * writes its waits spin on) silently never executed. */
      u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
@@ -1005,7 +1175,7 @@ index f073f327..84a63708 100644
      /* The words behind `put` were stored by another thread (the title, or the
       * recycle below) before it stored `put`. On x86 the hardware keeps loads
       * in order; on arm64 it does not, so without an acquire here the ring
-@@ -2389,6 +2726,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2389,6 +2823,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -1013,7 +1183,7 @@ index f073f327..84a63708 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2450,7 +2788,55 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2450,7 +2885,74 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -1032,8 +1202,27 @@ index f073f327..84a63708 100644
 +    extern unsigned rsx_hw35_off(void);
 +    const int fifo_pf = !(rsx_hw35_off() & 128u);
 +    s_drain_stopped_at_flip = 0;   /* forever360 (hw40) */
++    /* forever360 (hw70): whole objects taken at once, after a draw's END (rsx_orec.inc.h); not while something here wants
++     * each word */
++    const int orec = wdiag && gcm_word_diag_engine_only() && !legacy_state_live && !s_fd_active && !s_fm_on;
      while (s_fifo_getoff != put && budget-- > 0) {
 +        RSX_WHERE(RW_LOOP);   /* forever360 (hw40) */
++        if (g_rsx_orec_end && orec) {
++            rsx_orec_walk ow = { .io = s_ea_address_table, .getoff = s_fifo_getoff, .calloff = s_fifo_calloff, .put = put,
++                                 .last_ring = 0, .budget = budget, .nv309e_sub = s_nv309e.active ? s_nv309e.subch : -1,
++                                 .x2d = { s_gcm2d.dst_dma, s_gcm2d.color_fmt, s_gcm2d.pitch, s_gcm2d.dst_offset,
++                                          s_gcm2d.point, s_gcm2d.size_out } };
++            if (rsx_draw_engine_orec_step(&ow)) {
++                s_fifo_getoff = ow.getoff;
++                s_fifo_calloff = ow.calloff;
++                budget = ow.budget;
++                s_gcm2d.dst_dma = ow.x2d[0]; s_gcm2d.color_fmt = ow.x2d[1]; s_gcm2d.pitch = ow.x2d[2];
++                s_gcm2d.dst_offset = ow.x2d[3]; s_gcm2d.point = ow.x2d[4]; s_gcm2d.size_out = ow.x2d[5];
++                if (ow.last_ring < put) s_last_ring_off = ow.last_ring;
++                park_off = 0;
++                continue;
++            }
++        }
 +        if (wprof) {
 +            u32 t = 0;
 +            int have_t = 0;
@@ -1069,7 +1258,7 @@ index f073f327..84a63708 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +2863,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +2979,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -1086,7 +1275,7 @@ index f073f327..84a63708 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,16 +2918,28 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,16 +3034,36 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -1107,6 +1296,14 @@ index f073f327..84a63708 100644
          }
 +        RSX_WHERE(RW_LOOP_DEC);   /* forever360 (hw43b) */
          u32 type = w >> 29;
++        if (s_fd_active) {   /* forever360 (hw70): F360_FIFO_DUMP */
++            const int meth = type == 0 || type == 2;
++            const u32 n = (meth && (w & 3u) == 0u && (w & 0xFFFF0000u) != 0xFEAD0000u && w != 0x00020000u) ? (w >> 18) & 0x7FFu : 0u;
++            const u32 r[4] = { 0x48445220u, s_fifo_getoff, w, n };
++            fwrite(r, 4, 4, s_fd_f);
++            for (u32 i = 0; i < n; i++) { const u32 a = gcm_io2ea(s_fifo_getoff + 4u + i * 4u); const u32 v = a ? gcm_rd(a) : 0u;
++                                          fwrite(&v, 4, 1, s_fd_f); }
++        }
 +        {   /* forever360 (hw66, PC study): F360_FIFO_TRACE=<flip>: every header the loop reads in that flip and the next */
 +            static int ft = -2; static u32 ft_from;
 +            if (ft == -2) { const char* e = getenv("F360_FIFO_TRACE"); ft = e ? 1 : 0; ft_from = e ? (u32)strtoul(e, 0, 0) : 0; }
@@ -1117,7 +1314,7 @@ index f073f327..84a63708 100644
          /* The walker is reading something other than the park it waited on:
           * it has left it, by the patched word (a JUMP elsewhere, or commands
           * written over the park) or by a resync. Forget the park here. Kept,
-@@ -2555,6 +2961,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2555,6 +3085,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * on would mix the next frame's head into the batch (wave: every
               * frame split across 4 presents, layout flashing/zooming). */
              extern s32 cellGcmSetFlipCommand(u32 bufferId);
@@ -1125,10 +1322,11 @@ index f073f327..84a63708 100644
 +            gcm_frames_note();   /* forever360 (hw69) */
 +            fm_flip(s_fifo_getoff);   /* forever360 (hw62) */
 +            s_ft_flips++;   /* hw66: F360_FIFO_TRACE's count */
++            fd_flip();      /* hw70: F360_FIFO_DUMP */
              s_fifo_getoff += 4;
              gcm_fifo_flip_resets_state(&s_state);
              /* Count the flip WORDS the title actually writes into the FIFO,
-@@ -2597,11 +3007,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2597,11 +3132,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * then crawled ~1 KB a tick while the title wrote over the
               * commands ahead of it. */
              if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
@@ -1142,7 +1340,7 @@ index f073f327..84a63708 100644
              { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
-@@ -2655,6 +3066,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2655,6 +3191,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
@@ -1150,7 +1348,7 @@ index f073f327..84a63708 100644
                s_fifo_getoff = tgt;
                /* get is the RSX's fetch pointer: a title polling it sees the
                 * GPU leave a segment as soon as the JUMP out of it is taken.
-@@ -2667,19 +3079,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2667,19 +3204,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
                if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
@@ -1177,7 +1375,7 @@ index f073f327..84a63708 100644
              /* TCONST_FIFO=1: how the title actually streams vertex constants.
               * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
               * arrives NON-INCREMENTING then every dword carries the same method
-@@ -2716,6 +3135,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2716,6 +3260,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -1185,7 +1383,7 @@ index f073f327..84a63708 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2746,6 +3166,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2746,6 +3291,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
                          atomic_thread_fence(memory_order_release);
                          vm_write32(la, v);
@@ -1193,7 +1391,7 @@ index f073f327..84a63708 100644
                          { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                              fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                      }
-@@ -2791,6 +3212,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +3337,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -1242,7 +1440,7 @@ index f073f327..84a63708 100644
 +                            /* forever360 (hw46): the plain runs right after it, in one call, in the IO page the walk
 +                             * is now in and short of put where put lies ahead in it (rsx_dispatch_plain_follow); the
 +                             * first header it doesn't take comes back to this loop */
-+                            if (budget > 0 && s_fifo_getoff != put) {
++                            if (budget > 0 && s_fifo_getoff != put && !s_fd_active) {
 +                                extern u32 rsx_draw_engine_plain_follow(const u8* page, u32 off, u32 lim, u32 max,
 +                                                                        int sub1, u32* headers, u32* last_hdr);
 +                                extern u8* vm_base;
@@ -1302,7 +1500,7 @@ index f073f327..84a63708 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3329,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3454,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -1310,7 +1508,7 @@ index f073f327..84a63708 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3448,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3573,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -1320,7 +1518,7 @@ index f073f327..84a63708 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3491,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3616,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -1335,7 +1533,7 @@ index f073f327..84a63708 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +4047,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +4172,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);
@@ -2792,10 +2990,10 @@ index 9691a152..7a57431d 100644
  #endif /* SPU_HELPERS_H */
 diff --git a/runtime/spu/spu_helpers_vmx.h b/runtime/spu/spu_helpers_vmx.h
 new file mode 100644
-index 00000000..002ffc47
+index 00000000..16d76047
 --- /dev/null
 +++ b/runtime/spu/spu_helpers_vmx.h
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,901 @@
 +/*
 + * forever360: VMX forms of the SPU helpers on big-endian AltiVec hosts -- the Xbox 360 (xsdk, -mcpu=cell) and the
 + * ppc64 test host under qemu (built with -mcpu=cell too). Included at the end of spu_helpers.h.
@@ -2849,12 +3047,19 @@ index 00000000..002ffc47
 +#define SPU_V8(x)  ((spu_vu8){ (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x), (x) })
 +#define SPU_VIOTA  ((spu_vu8){ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 })
 +#define SPU_VZERO  SPU_V32(0u)
++/* forever360 (hw70): one lane in all. Not vec_splat: GCC 15 folds that into a scalar taken out and a vector made of it,
++ * and a machine without direct moves between the register files (the Cell, the Xenon) gets both through memory: stvx,
++ * lwz, stw, lvewx, vspltw, two loads of what was just stored, ~40 cycles each on the Xenon. ~1,000 of them stood in
++ * Katamari Forever's lifted jobs. A shuffle by a constant stays the one instruction. */
++#define SPU_VSPLTB(v, k) __builtin_shuffle((spu_vu8)(v), SPU_V8(k))
++#define SPU_VSPLTH(v, k) __builtin_shuffle((spu_vu16)(v), SPU_V16(k))
++#define SPU_VSPLTW(v, k) __builtin_shuffle((spu_vu32)(v), SPU_V32(k))
 +
 +SPU_VI u128 spu__vr(spu_vu32 v) { u128 r; r._v = v; return r; }
 +SPU_VI spu_vu8 spu__v8(u128 a) { return (spu_vu8)a._v; }
 +SPU_VI spu_vu16 spu__v16(u128 a) { return (spu_vu16)a._v; }
 +/* the low byte of the preferred word (SPU byte 3) in every byte, without leaving the vector registers */
-+SPU_VI spu_vu8 spu__vpb(u128 b) { return vec_splat((spu_vu8)b._v, 3); }
++SPU_VI spu_vu8 spu__vpb(u128 b) { return SPU_VSPLTB(b._v, 3); }
 +
 +/* vsldoi with a shift known only after inlining: the switch folds to one instruction for a constant n. */
 +SPU_VI spu_vu8 spu__sld(spu_vu8 a, spu_vu8 b, int n)
@@ -3164,7 +3369,7 @@ index 00000000..002ffc47
 +SPU_VI u128 spu_vmx_fsm(u128 a)
 +{
 +    const spu_vu32 m = (spu_vu32){ 8u, 4u, 2u, 1u };
-+    return spu__vr((spu_vu32)vec_cmpeq(vec_and(vec_splat(a._v, 0), m), m));
++    return spu__vr((spu_vu32)vec_cmpeq(vec_and(SPU_VSPLTW(a._v, 0), m), m));
 +}
 +SPU_VI u128 spu_vmx_gb(u128 a)
 +{
@@ -3201,12 +3406,12 @@ index 00000000..002ffc47
 +#define SPU__CTL_BASE ((spu_vu32){ 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu })
 +SPU_VI u128 spu__vcbd(spu_vu32 p)                         /* p: the address in every word */
 +{
-+    const spu_vu8 pos = vec_and(vec_splat((spu_vu8)p, 3), SPU_V8(15u));
++    const spu_vu8 pos = vec_and(SPU_VSPLTB(p, 3), SPU_V8(15u));
 +    return spu__vr((spu_vu32)vec_sel((spu_vu8)SPU__CTL_BASE, SPU_V8(0x03u), (spu_vu8)vec_cmpeq(pos, SPU_VIOTA)));
 +}
 +SPU_VI u128 spu__vchd(spu_vu32 p)
 +{
-+    const spu_vu16 h = vec_splat((spu_vu16)vec_and(vec_sr(p, SPU_V32(1u)), SPU_V32(7u)), 1);
++    const spu_vu16 h = SPU_VSPLTH(vec_and(vec_sr(p, SPU_V32(1u)), SPU_V32(7u)), 1);
 +    const spu_vu16 m = (spu_vu16)vec_cmpeq(h, ((spu_vu16){ 0, 1, 2, 3, 4, 5, 6, 7 }));
 +    return spu__vr((spu_vu32)vec_sel((spu_vu16)SPU__CTL_BASE, SPU_V16(0x0203u), m));
 +}
@@ -3221,8 +3426,8 @@ index 00000000..002ffc47
 +    return spu__vr(vec_sel(SPU__CTL_BASE, ((spu_vu32){ 0x00010203u, 0x04050607u, 0x00010203u, 0x04050607u }),
 +                           (spu_vu32)vec_cmpeq(d, ((spu_vu32){ 0u, 0u, 1u, 1u }))));
 +}
-+SPU_VI spu_vu32 spu__vaddr(u128 a, int i7) { return vec_add(vec_splat(a._v, 0), SPU_V32((uint32_t)i7)); }
-+SPU_VI spu_vu32 spu__vaddrx(u128 a, u128 b) { return vec_splat(vec_add(a._v, b._v), 0); }
++SPU_VI spu_vu32 spu__vaddr(u128 a, int i7) { return vec_add(SPU_VSPLTW(a._v, 0), SPU_V32((uint32_t)i7)); }
++SPU_VI spu_vu32 spu__vaddrx(u128 a, u128 b) { return SPU_VSPLTW(vec_add(a._v, b._v), 0); }
 +SPU_VI u128 spu_vmx_cbd(u128 a, int i7)  { return spu__vcbd(spu__vaddr(a, i7)); }
 +SPU_VI u128 spu_vmx_chd(u128 a, int i7)  { return spu__vchd(spu__vaddr(a, i7)); }
 +SPU_VI u128 spu_vmx_cwd(u128 a, int i7)  { return spu__vcwd(spu__vaddr(a, i7)); }
@@ -4371,7 +4576,7 @@ index f922b745..d3a3686c 100644
      pthread_attr_destroy(&attr);
      /* A host that will not reserve that much still gets the thread, on the
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9beb8932..9d215b86 100644
+index 9beb8932..a69135de 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -36,8 +36,10 @@
@@ -4398,7 +4603,7 @@ index 9beb8932..9d215b86 100644
      if (!s_job_ls_valid || !handle || handle != g_spurs_job_ls_handle) return 0;
      return s_job_ls;
  }
-@@ -155,10 +159,17 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -155,22 +159,39 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
@@ -4411,6 +4616,11 @@ index 9beb8932..9d215b86 100644
 +/* (defined in cellSpurs.c, with the clock) */
 +/* forever360 (hw68): set by a run that stopped on the job's own assertion (a halt short of its return) */
 +static SPURS_JOB_TLS int s_job_asserted;
++/* forever360 (hw70): the descriptor as it stood when the chain's walk reached the job (cellSpurs.c, a job sent to the
++ * workers), or NULL: the guest's. On the PS3 an SPU has a job's descriptor in its local store before any later job of
++ * the chain starts, and Katamari Forever fills a chain buffer's descriptors again as soon as the first job of the next
++ * buffer has run. */
++SPURS_JOB_TLS const uint8_t* g_spurs_job_desc;
 +static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
 +                                  uint32_t job_ea, uint32_t job_desc_size)
  {
@@ -4418,7 +4628,33 @@ index 9beb8932..9d215b86 100644
      if (!entry || !job_ea) return -1;
  
      /* ---- descriptor ---------------------------------------------------- */
-@@ -180,8 +191,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+-    uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
+-    uint32_t size_bin = (uint32_t)g16(job_ea + JH_SIZE_BINARY) << 4;
+-    uint32_t n_dma    = (uint32_t)g16(job_ea + JH_SIZE_DMA_LIST) / 8u;
+-    uint32_t use_io   = g32(job_ea + JH_USE_INOUT_BUFFER);
+-    uint32_t size_io  = g32(job_ea + JH_SIZE_IN_OR_INOUT);
+-    uint32_t size_out = g32(job_ea + JH_SIZE_OUT);
+-    uint32_t size_stk = (uint32_t)g16(job_ea + JH_SIZE_STACK) << 4;
+-    uint32_t size_scr = (uint32_t)g16(job_ea + JH_SIZE_SCRATCH) << 4;
+-    uint32_t n_cache  = g32(job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
++    const uint32_t job_ea_guest = job_ea;
++    const uint8_t* const dsc = g_spurs_job_desc ? g_spurs_job_desc : vm_base + job_ea;   /* forever360 (hw70) */
++#define D16(o) ((uint32_t)dsc[o] << 8 | dsc[(o) + 1u])
++#define D32(o) ((uint32_t)dsc[o] << 24 | (uint32_t)dsc[(o) + 1u] << 16 | (uint32_t)dsc[(o) + 2u] << 8 | dsc[(o) + 3u])
++#define D64(o) ((uint64_t)D32(o) << 32 | D32((o) + 4u))
++    uint32_t ea_bin   = (uint32_t)(D64(JH_EA_BINARY) & ~1ull);
++    uint32_t size_bin = D16(JH_SIZE_BINARY) << 4;
++    uint32_t n_dma    = D16(JH_SIZE_DMA_LIST) / 8u;
++    uint32_t use_io   = D32(JH_USE_INOUT_BUFFER);
++    uint32_t size_io  = D32(JH_SIZE_IN_OR_INOUT);
++    uint32_t size_out = D32(JH_SIZE_OUT);
++    uint32_t size_stk = D16(JH_SIZE_STACK) << 4;
++    uint32_t size_scr = D16(JH_SIZE_SCRATCH) << 4;
++    uint32_t n_cache  = D32(JH_SIZE_CACHE_DMA_LIST) / 8u;
+ 
+     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
+     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
+@@ -180,8 +201,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          return -1;
      }
  
@@ -4440,7 +4676,40 @@ index 9beb8932..9d215b86 100644
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
      memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -364,10 +386,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -210,11 +242,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     p += ss_size;
+ 
+     /* ---- cache-hinted read-only inputs ---------------------------------- */
+-    uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
++    uint32_t dma_base   = JH_SIZE;                   /* input list (an offset in the descriptor) ... */
+     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
+     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
+     for (uint32_t i = 0; i < n_cache; i++) {
+-        uint64_t e   = g64(cache_base + i * 8u);
++        uint64_t e   = D64(cache_base + i * 8u);
+         uint32_t sz  = (uint32_t)(e >> 32);
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+@@ -227,7 +259,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
+     uint32_t io_cur = io_ls, io_used = 0;
+     for (uint32_t i = 0; i < n_dma; i++) {
+-        uint64_t e   = g64(dma_base + i * 8u);
++        uint64_t e   = D64(dma_base + i * 8u);
+         uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+@@ -247,7 +279,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     if (p > ctx_ls)
+         fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
+                         "past the context at 0x%X\n", job_ea, p, ctx_ls);
+-    memcpy(ls + desc_ls, vm_base + job_ea, dsz);
++    memcpy(ls + desc_ls, dsc, dsz);
++    (void)job_ea_guest;
+ 
+     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
+     for (int i = 0; i < 4; i++)
+@@ -364,10 +397,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -4452,7 +4721,7 @@ index 9beb8932..9d215b86 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -375,18 +394,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -375,18 +405,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -4476,7 +4745,7 @@ index 9beb8932..9d215b86 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -394,7 +413,24 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -394,7 +424,24 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -4502,7 +4771,7 @@ index 9beb8932..9d215b86 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -402,18 +438,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -402,18 +449,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -4525,7 +4794,7 @@ index 9beb8932..9d215b86 100644
                if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                    fprintf(stderr, " 0x%05X", o);
            }
-@@ -421,13 +458,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -421,13 +469,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
        } }
      s_job_ls_valid = 1;
  
@@ -4551,7 +4820,7 @@ index 9beb8932..9d215b86 100644
      { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
        static int n = 0;
        if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
-@@ -436,7 +479,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -436,7 +490,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  
      if (ps3_env_once("SPURS_JOB_DUMP")) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -4560,7 +4829,7 @@ index 9beb8932..9d215b86 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -451,9 +494,55 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -451,9 +505,56 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -4604,7 +4873,8 @@ index 9beb8932..9d215b86 100644
 +                job_ea, job_desc_size);
 +        for (uint32_t o = 0; o < 128u && o < (job_desc_size ? job_desc_size : 128u); o += 4u) {
 +            if (!(o & 31u)) fprintf(stderr, "\n    +%02X:", o);
-+            fprintf(stderr, " %08X", g32(job_ea + o));
++            const uint8_t* const b = (g_spurs_job_desc ? g_spurs_job_desc : vm_base + job_ea) + o;
++            fprintf(stderr, " %02X%02X%02X%02X", b[0], b[1], b[2], b[3]);
 +        }
 +        fprintf(stderr, "\n");
 +    }
@@ -6247,10 +6517,25 @@ index 1e17c72f..27b39af6 100644
 +    lv2_syscall_register(tbl, SYS_SEMAPHORE_GET_VALUE, sys_semaphore_get_value);
 +}
 diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
-index 3a022815..857aff65 100644
+index 3a022815..eeeaab4c 100644
 --- a/runtime/syscalls/sys_timer.c
 +++ b/runtime/syscalls/sys_timer.c
-@@ -344,7 +344,13 @@ int64_t sys_time_get_timezone(ppu_context* ctx)
+@@ -276,6 +276,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+         } while (qpc_now.QuadPart < qpc_deadline);
+     }
+ #else
++#if defined(F360_XSDK)
++    {   /* forever360 (hw70): a millisecond or less: until a label, vblank or flip is written (platform/short_sleep.c) */
++        extern int f360_short_sleep(uint32_t us);
++        static int s_ev = -1;
++        if (s_ev < 0) { const char* e = getenv("F360_SHORT_SLEEP"); s_ev = !(e && *e == '0'); }
++        if (s_ev && usec <= 1000 && f360_short_sleep((uint32_t)usec)) return CELL_OK;
++    }
++#endif
+     if (usec > 0) {
+         struct timespec ts;
+         ts.tv_sec  = (time_t)(usec / 1000000);
+@@ -344,7 +352,13 @@ int64_t sys_time_get_timezone(ppu_context* ctx)
          if (standard_epoch == (time_t)-1) return (int32_t)CELL_EAGAIN;
          daylight_minutes = (int32_t)(difftime(standard_epoch, now) / 60);
      }

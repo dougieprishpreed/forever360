@@ -2,6 +2,50 @@
 
 Newest first.
 
+## 2026-12-30: hw70 staged (the push to 30 fps, round 2: native jobs on the walker, whole objects replayed, splats out of memory)
+
+**Where hw69 stood (work/hw69/console/f360.log):** survey2's fit is 18.4 ms + 55.9 us x draws: 63.1 ms at 800 draws
+(15.8 fps), 85.5 ms at 1,200 (11.7 fps). Level frames of 400 draws and more, by vblanks from flip to flip: 1 or less
+0.1%, 2: 7.0%, 3: 31.5%, 4: 38.1%, 5 or more 23.5%. At 1,000-1,200 draws, ms a frame: walk 58-76; t1's game code 20-33,
+its flag waits 20-41, its syscalls 14-27; jobs summed 21-31; the backend's worker 19-26; the GPU 28-30. Draw records
+were worth +0.72 fps.
+
+**vec_splat went through memory (the round's surprise).** The console's GCC 15 folds `vec_splat` into "take the lane as
+a scalar, make a vector of it". Without direct moves between the register files that is stvx, lwz, stw, lvewx, vspltw:
+two loads of what was just stored, ~40 cycles each on the Xenon. The program had 1,977 of them, in the sound engine's
+hottest loops, images 2, 4, 5 and 8, and this round's own kernels. `__builtin_shuffle` by a constant stays one vspltw:
+runtime/spu/spu_helpers_vmx.h (SPU_VSPLTB/H/W) and console/native/f360_vmx.h (F360_SPLATW). 135 are left, scalars that
+really go to a vector register. work/vmx/splat_scan.py counts them in a disassembly; run it on every new VMX kernel.
+
+**What t1 waited for** (work/waits.py on the [timeline] lines): in frames of 60 ms and more, 13.5 ms a frame on image
+1's list, in one wait; 4.0 on image 4 (12 waits), 3.0 on image 5, 2.4 on image 9 (51 waits). Images 2 and 8: nothing.
+
+**Built:**
+
+- **Image 1, the skinning, as a whole native job** (console/native/f360_skin.h, f360_skin_job): runs on the thread that
+  walks the chain, on guest memory in place: no local store, no copies, no worker woken. ~310 jobs a frame at ~90 us
+  each before. F360_SKIN=0 off, F360_SKIN_CHECK=1 compares each job with the lifted one. PC, in a level: 259,358 jobs
+  compared, 0 differ (worst 4.2e-7 of a job's largest value).
+- **Image 5's object loop as one VMX kernel** (f360_cull.h, F360_CULL, F360_CULL_CHECK). PC: 7.6 million objects
+  compared, 0 differ.
+- **The game's own box test** (0x36A668, a box through a matrix; 0x36A4A0, that box against six planes), found by
+  sampling t1 on the PC (tools/thread_sample.py reads the plain build's link map now): a third of t1's game code there,
+  and nearly all store-then-load on the Xenon. rehost.c puts jumps to f360_box.h's kernels at both (F360_BOX=0 off).
+  400,000 random boxes against the game's own machine code under qemu: 0 differ.
+- **Whole objects replayed by the walk** (rsx_orec.inc.h, F360_OREC): an object whose commands are the last frame's is
+  drawn from its record. Replays of 25,497 and 24,804 recorded draws: the same draws as the ordinary way.
+- **Image 9 (the event-flag setter) done by the dispatcher itself** (SPURS_JOB_EFSET), ~51 waits a frame.
+- **Job descriptors copied at dispatch**, and a chain's place kept, so a job never reads a descriptor the game has
+  already refilled (images 5 and 8's HALT-ASSERTs). 0 halts in the PC level runs.
+- **Short sleeps** (console/platform/short_sleep.c, F360_SHORT_SLEEP) and **vblanks by the clock** (F360_VBL_CLOCK).
+- **On request, hold Back 1 s on pad 1:** four frames' draw lists and a picture (f360_draws_<flip>.txt,
+  f360_cap_<flip>_surface.bmp) beside the XEX.
+
+**For the console run:** `[limits]`, `[frames]`, "[jobprof] image 1 by the kernel" (us a job), "[jobprof] the game's own
+box test" (boxes a 10 s), "[rehost] the game's box test: 2 of 2".
+
+Staged: E:\Apps\forever360\f360.xex (work/hw70/f360.xex, SHA-1 c998977661bc681abcf5370590075f5dcd814c07).
+
 ## 2026-12-13: hw69 staged (the push to 30 fps, round 1: draw records; the frames' pace, the limits, one frame's timeline)
 
 **No hw68 console log:** E:\Apps\forever360\f360.log is still hw67's (same SHA-1 as work/hw67/console/f360.log). hw68

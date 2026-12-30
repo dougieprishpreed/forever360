@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..846f0a71 100644
+index b09220e2..6b23a260 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,4772 @@
+@@ -1,3774 +1,4922 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6485,6 +6485,7 @@ index b09220e2..846f0a71 100644
 +}
 +
 +/* Register (or re-register) a job chain handle. Shared by both Create forms. */
++static void jc_place_forget(int i);
 +static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
 +                       const char* who)
 +{
@@ -6495,6 +6496,7 @@ index b09220e2..846f0a71 100644
 +            s_jobchains[i].size_desc = size_desc;
 +            s_jobchains[i].max_grab  = max_grab;
 +            s_jobchains[i].run_count = 0;
++            jc_place_forget(i);   /* forever360 (hw70) */
 +            return CELL_OK;
 +        }
 +    }
@@ -6600,7 +6602,13 @@ index b09220e2..846f0a71 100644
 +static volatile struct { u32 ea, bin; unsigned long long t0; } s_jcw_run[JC_WATCH_RUNNERS];
 +static volatile struct { unsigned long tid; u32 jc, pc, op, ext; unsigned long long t0, cmd_t0; } s_jcw_walk[JC_WATCH_WALKS];
 +static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc);
++#ifdef _MSC_VER
++#define SPURS_JC_TLS __declspec(thread)
++#else
++#define SPURS_JC_TLS __thread
++#endif
 +static void jc_watch_state(const char* why);
++enum { JC_EF_DESC = 1024 };   /* as JC_DESC_MAX below */
 +static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
 +{
 +    extern unsigned long long ps3_ms_now(void);
@@ -6612,12 +6620,51 @@ index b09220e2..846f0a71 100644
 +    jc_run_one_job_body(job_ea, idx, size_desc);
 +    s_jcw_run[rn].t0 = 0;
 +}
++/* forever360 (hw70): SPURS_JOB_EFSET=<binary EA>: a job that is only cellSpursEventFlagSet(user data's first word, 1),
++ * Katamari Forever's image 9 (its main at 0x648: the EA from the descriptor past its two DMA lists, the bit the constant
++ * 1). The chain ends each round of jobs with one or two of them, ~60 rounds a frame, and the main thread waits for the
++ * flag: 50 us each on the console, a local store set up to write two bytes (hw69). Set here, by the same protocol
++ * (spurs_ef_set_locked), and the waiters woken. Not taken: a flag the SPU's Set refuses (its direction PPU to SPU). */
++static unsigned s_jc_efset, s_jc_efset_not;
++static int jc_efset(u32 ea_bin, const u8* hd, u32 size_desc)
++{
++    static u32 s_bin = 1;
++    if (s_bin == 1) { const char* e = getenv("SPURS_JOB_EFSET"); s_bin = e ? (u32)strtoul(e, NULL, 0) & ~7u : 0; }
++    if (!s_bin || ea_bin != s_bin) return 0;
++    const u32 dl = (u32)hd[10] << 8 | hd[11];
++    const u32 cdl = (u32)hd[36] << 24 | (u32)hd[37] << 16 | (u32)hd[38] << 8 | hd[39];
++    const u32 at = 0x30u + dl + cdl;
++    if (cdl < JC_EF_DESC && at + 4u <= size_desc && at + 4u <= JC_EF_DESC) {
++        const u32 flag = (u32)hd[at] << 24 | (u32)hd[at + 1] << 16 | (u32)hd[at + 2] << 8 | hd[at + 3];
++        const u8 dir = flag && !(flag & 127u) ? vm_read8(flag + EF_DIRECTION) : 2u;
++        if (dir <= 3u && dir != 2u) {
++            spurs_ef_set_from_spu(flag, 1);
++            s_jc_efset++;
++            return 1;
++        }
++    }
++    s_jc_efset_not++;
++    return 0;
++}
++/* forever360 (hw70): a title's own code for a whole job of the binary g_spurs_job_native_bin (console/native/
++ * f360_native_jobs.c): 1 when it ran the job, 0 when it leaves it to the job's binary. Katamari Forever's image 1, the
++ * skinning of one mesh part: ~310 jobs a frame at ~90 us each on the console, most of it setting the local store up,
++ * copying in and out and handing the job to a worker (hw69). */
++int (*g_spurs_job_native)(u32 job_ea, const u8* desc, u32 size_desc) = 0;
++void (*g_spurs_job_native_report)(void) = 0;
++u32 g_spurs_job_native_bin = 0;
++extern void f360_spurs_native_init(void) __attribute__((weak));   /* sets them */
++static int jc_native(u32 ea_bin, u32 job_ea, const u8* hd, u32 size_desc)
++{
++    return ea_bin == g_spurs_job_native_bin && g_spurs_job_native && g_spurs_job_native(job_ea, hd, size_desc);
++}
 +static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc)
 +{
-+    u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
-+    u32 ea_bin     = (u32)(ea_bin_raw & ~7ull);          /* low 3 bits = flags */
-+    u32 size_bin   = ((vm_read32(job_ea + JH_SIZE_BINARY) >> 16) & 0xFFFFu) << 4;
-+    u8  job_type   = *(vm_base + job_ea + JH_JOB_TYPE);
++    extern SPURS_JC_TLS const uint8_t* g_spurs_job_desc;   /* forever360 (hw70): spurs_job.c */
++    const u8* const hd = g_spurs_job_desc ? g_spurs_job_desc : vm_base + job_ea;
++    u32 ea_bin     = ((u32)hd[4] << 24 | (u32)hd[5] << 16 | (u32)hd[6] << 8 | hd[7]) & ~7u;   /* low 3 bits = flags */
++    u32 size_bin   = ((u32)hd[JH_SIZE_BINARY] << 8 | hd[JH_SIZE_BINARY + 1]) << 4;
++    u8  job_type   = hd[JH_JOB_TYPE];
 +
 +    { static int _n = 0;
 +      if (_n < 8) {
@@ -6638,6 +6685,8 @@ index b09220e2..846f0a71 100644
 +                   idx, ea_bin, size_bin);
 +        return;
 +    }
++    if (jc_efset(ea_bin, hd, size_desc)) return;   /* forever360 (hw70) */
++    if (jc_native(ea_bin, job_ea, hd, size_desc)) return;
 +    /* A jobchain job is NOT a SPURS task: Sony's jm2 stages the whole working
 +     * set in local store and enters the job's CRT with r3 = CellSpursJobContext2*
 +     * and r4 = the job descriptor, both LS pointers. Dispatching it on the task
@@ -6663,15 +6712,32 @@ index b09220e2..846f0a71 100644
 + * these jobs' work through their own writes (event flags, which cellSpursEventFlagWait polls), not the run's return.
 + * hw22: images 5 and 4 (binaries 0x00547200 and 0x00541900), single JOB commands only the main thread ran, were ~42%
 + * of it. A list's jobs go first on the workers; the queue's are taken when no list is open. */
-+enum { JC_ASYNC_MAX = 64, JC_ASYNC_BINS = 8 };
++enum { JC_ASYNC_MAX = 64, JC_ASYNC_BINS = 8, JC_DESC_MAX = 1024 };
 +static struct {
 +    SRWLOCK lock;
 +    CONDITION_VARIABLE work, done, adone;
 +    u32 base, stride, count, next, finished, first_idx;
-+    struct { u32 ea, idx, stride; } aq[JC_ASYNC_MAX];
++    struct { u32 ea, idx, stride; u8 desc[JC_DESC_MAX]; } aq[JC_ASYNC_MAX];   /* desc: forever360 (hw70) */
 +    u32 a_head, a_tail, a_out;            /* queued at a_tail, taken at a_head; a_out queued or running */
 +} s_jcp = { SRWLOCK_INIT };
 +static volatile long s_jcp_busy;
++/* forever360 (hw70): a job sent to the workers runs from its descriptor as it stood when the walk reached it. hw69's
++ * console: five of image 5's (culling) jobs in a run stopped on an assertion with another job's descriptor in their
++ * place; one whose place was filled again before a worker took it ran that other job instead, unseen: a frame's ~126
++ * objects never culled. Counted: jobs whose guest descriptor had changed by the time they ran. */
++static unsigned s_jcq_changed, s_jcq_other;
++static void jc_run_queued(u32 ea, u32 idx, u32 stride, const u8* desc)
++{
++    extern SPURS_JC_TLS const uint8_t* g_spurs_job_desc;
++    const u32 n = stride < JC_DESC_MAX ? stride : (u32)JC_DESC_MAX;
++    if (memcmp(desc, vm_base + ea, n)) {
++        __atomic_add_fetch(&s_jcq_changed, 1u, __ATOMIC_RELAXED);
++        if (memcmp(desc + 4, vm_base + ea + 4, 4)) __atomic_add_fetch(&s_jcq_other, 1u, __ATOMIC_RELAXED);
++    }
++    g_spurs_job_desc = desc;
++    jc_run_one_job(ea, (int)idx, stride);
++    g_spurs_job_desc = NULL;
++}
 +/* forever360 (hw62): one job's work in parts that the pool's idle workers share (spurs_parallel_for, below), under
 + * s_jcp.lock. hw61's console: image 5 (one job at a time, ~0.4-0.8 ms each, ~30 a frame) the main thread waited on
 + * (~19 ms a frame) while the other workers slept. */
@@ -6796,8 +6862,10 @@ index b09220e2..846f0a71 100644
 +        }
 +        const u32 slot = s_jcp.a_head++ % JC_ASYNC_MAX;
 +        const u32 ea = s_jcp.aq[slot].ea, idx = s_jcp.aq[slot].idx, stride = s_jcp.aq[slot].stride;
++        u8 desc[JC_DESC_MAX] __attribute__((aligned(16)));   /* forever360 (hw70) */
++        memcpy(desc, s_jcp.aq[slot].desc, stride < JC_DESC_MAX ? stride : (u32)JC_DESC_MAX);
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
-+        jc_run_one_job(ea, (int)idx, stride);
++        jc_run_queued(ea, idx, stride, desc);
 +        AcquireSRWLockExclusive(&s_jcp.lock);
 +        if (--s_jcp.a_out == 0) { s_jw_done[0] = jc_now(); WakeAllConditionVariable(&s_jcp.adone); }   /* hw41 */
 +    }
@@ -6862,9 +6930,10 @@ index b09220e2..846f0a71 100644
 +static int jc_async_submit(u32 ea, u32 idx, u32 stride)
 +{
 +    AcquireSRWLockExclusive(&s_jcp.lock);
-+    if (s_jcp.a_tail - s_jcp.a_head >= JC_ASYNC_MAX) { ReleaseSRWLockExclusive(&s_jcp.lock); return 0; }
++    if (stride > JC_DESC_MAX || s_jcp.a_tail - s_jcp.a_head >= JC_ASYNC_MAX) { ReleaseSRWLockExclusive(&s_jcp.lock); return 0; }
 +    const u32 slot = s_jcp.a_tail++ % JC_ASYNC_MAX;
 +    s_jcp.aq[slot].ea = ea; s_jcp.aq[slot].idx = idx; s_jcp.aq[slot].stride = stride;
++    memcpy(s_jcp.aq[slot].desc, vm_base + ea, stride);   /* forever360 (hw70) */
 +    s_jcp.a_out++;
 +    /* forever360 (hw27): every idle worker, not one. The one woken can be the worker on the game's threads' hardware
 +     * thread (priority -2 under them): hw26's stop had a job queued (head 235, tail 236) and no runner in a job while
@@ -6915,9 +6984,11 @@ index b09220e2..846f0a71 100644
 +        if (s_take && s_jcp.a_head != s_jcp.a_tail) {   /* hw58: one not taken yet */
 +            const u32 slot = s_jcp.a_head++ % JC_ASYNC_MAX;
 +            const u32 ea = s_jcp.aq[slot].ea, idx = s_jcp.aq[slot].idx, stride = s_jcp.aq[slot].stride;
++            u8 desc[JC_DESC_MAX] __attribute__((aligned(16)));   /* forever360 (hw70) */
++            memcpy(desc, s_jcp.aq[slot].desc, stride < JC_DESC_MAX ? stride : (u32)JC_DESC_MAX);
 +            ReleaseSRWLockExclusive(&s_jcp.lock);
 +            const double j0 = jc_now();
-+            jc_run_one_job(ea, (int)idx, stride);
++            jc_run_queued(ea, idx, stride, desc);
 +            took += jc_now() - j0;
 +            s_jw_take_n++;
 +            AcquireSRWLockExclusive(&s_jcp.lock);
@@ -6976,6 +7047,22 @@ index b09220e2..846f0a71 100644
 +    /* forever360 (hw23): the game sends images 5 and 4 as lists of one job: SPURS_JOB_ASYNC's binaries go off
 +     * beside the walk there too. */
 +    if (n == 1 && jc_async_eligible(arr) && jc_async_submit(arr, first_idx, stride)) return;
++    { static volatile long once;
++      if (!once && _InterlockedCompareExchange(&once, 1, 0) == 0 && f360_spurs_native_init) f360_spurs_native_init(); }
++    { static int told = -1;   /* PC tests, F360_LIST_TELL=1: which jobs the lists hold */
++      if (told < 0) { const char* e = getenv("F360_LIST_TELL"); told = e && *e == '1' ? 0 : 1 << 30; }
++      if (told < 4000 && (vm_read32(arr + 4u) & ~7u) != 0x541900u && !(told++ % 10)) {
++          char b[400]; int l = 0;
++          for (u32 k = 0; k < n && l < 340; k++) l += snprintf(b + l, sizeof b - l, " %X", vm_read32(arr + k * stride + 4u) & ~7u);
++          fprintf(stderr, "[list] %u jobs of %u bytes:%s\n", n, stride, b);
++      } }
++    /* forever360 (hw70): the jobs a title runs itself, here and now, up to the first that is another's: each takes less
++     * time than handing it over does */
++    while (n && g_spurs_job_native && (vm_read32(arr + 4u) & ~7u) == g_spurs_job_native_bin &&
++           g_spurs_job_native(arr, vm_base + arr, stride)) {
++        arr += stride; first_idx++; n--;
++    }
++    if (!n) return;
 +    if (n < 2 || jc_pool_workers() <= 0 || _InterlockedCompareExchange(&s_jcp_busy, 1, 0) != 0) {
 +        for (u32 k = 0; k < n; k++) jc_run_one_job(arr + k * stride, (int)(first_idx + k), stride);
 +        return;
@@ -7249,7 +7336,7 @@ index b09220e2..846f0a71 100644
 + * last walk ended are exactly what that walk ran (each command word, a JOB's descriptor, a JOBLIST's header and
 + * descriptors, hashed as they stood when it ended) and the END there has been overwritten, it carries on from there.
 + * Anything else (a rebuilt chain, nothing appended, CALL/RET/GUARD/ABORT on the way) walks from the entry as before. */
-+typedef struct { int valid; u32 steps, end_pc; u64 hash; int coalesce; unsigned end_kicks; int skipped; } jc_resume_t;   /* hw60: coalesce; hw61: end_kicks, skipped */
++typedef struct { int valid; u32 steps, end_pc; u64 hash; int coalesce; unsigned end_kicks; int skipped, afresh; } jc_resume_t;   /* hw60: coalesce; hw61: end_kicks, skipped */
 +static jc_resume_t s_jc_resume[MAX_JOBCHAINS];
 +/* forever360 (hw61): runs kicked to the walker, counted after the run's commands are written (jc_async_kick) */
 +static volatile unsigned s_jc_kicks_seq[MAX_JOBCHAINS];
@@ -7326,6 +7413,38 @@ index b09220e2..846f0a71 100644
 +    jc_execute_body(entry_ea, jc_ea, size_desc, rs);
 +    if (slot >= 0) s_jcw_walk[slot].t0 = 0;
 +}
++/* forever360 (hw70): the chain's place is kept, as the PS3's is: a walk goes on from the END the last one stopped at,
++ * once something stands there instead. Katamari Forever has two command buffers and never starts one over while the
++ * chain may be in it (0x3C35D0): it waits for the flag the current buffer's first job sets (the walk has left the other
++ * one), empties that other, writes END there and turns the current END into a NEXT to it. hw12's rule (jc_resume_pc: go
++ * on only while everything from the entry is as the last walk left it) failed in two ways at such a change of buffers:
++ *  - what was appended to the second buffer just before the change to the first was never walked: the first one had
++ *    been emptied, so the walk began there (counted: tails, tail_jobs);
++ *  - a run counted after its commands had already been walked, the walker being quick, found nothing new and a count
++ *    that had moved, and every job since the entry ran again, the event flag setters too (counted: again).
++ * Nothing at the END: nothing to do. SPURS_JC_PC=0: hw12's rule, with the two counted. */
++static unsigned s_jcp_tails, s_jcp_tail_jobs, s_jcp_again, s_jcp_again_jobs, s_jcp_on, s_jcp_idle;
++static void jc_place_forget(int i) { s_jc_resume[i].valid = 0; s_jc_resume[i].skipped = 0; }
++static int jc_pc_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPURS_JC_PC"); on = !(e && *e == '0'); }
++    return on;
++}
++/* the jobs from pc to an END, or to the entry (a NEXT to it) */
++static u32 jc_jobs_from(u32 pc, u32 entry_ea)
++{
++    u32 n = 0;
++    for (u32 k = 0; k < 256u; k++) {
++        const u64 cmd = vm_read64(pc);
++        const u32 op = (u32)(cmd & 7);
++        if (op == 7) break;
++        if (cmd != 0 && op == 0) n++;
++        if (op == 6) n += vm_read32((u32)(cmd & ~7ull));
++        if (op == 1 || op == 3) { pc = (u32)(cmd & ~7ull); if (pc == entry_ea) break; } else pc += 8;
++    }
++    return n;
++}
 +static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t* rs)
 +{
 +    u32 pc = entry_ea, ret_pc = 0;
@@ -7334,7 +7453,28 @@ index b09220e2..846f0a71 100644
 +    u64 h = 0xCBF29CE484222325ull;
 +    int plain = 1;                                        /* no CALL/RET/GUARD seen: a resume point is safe */
 +    int same = 0;
-+    u32 from = rs ? jc_resume_pc(entry_ea, size_desc, rs, &steps, &h, &same) : 0;
++    u32 from = 0;
++    /* The hash is hw12's rule's alone. It read every command and every descriptor of every list from the chain's start
++     * before each walk, and each list again after it ran: hw69's console sat 1.2 to 3 ms between two lists of image 1
++     * late in a frame, no job running and the main thread waiting (2.4 ms a frame in all). */
++    const int hashing = rs && !jc_pc_on();
++    if (rs && rs->valid && jc_pc_on() && !rs->afresh) {   /* forever360 (hw70): above */
++        if ((vm_read64(rs->end_pc) & 127) == JC_END_EXT) { s_jcp_idle++; rs->skipped = 1; return; }
++        from = rs->end_pc;
++        s_jcp_on++;
++    } else if (rs && jc_pc_on()) {
++        /* walked again for a flag waiter: on from the END if something stands there now, else from the entry */
++        if (rs->valid && (vm_read64(rs->end_pc) & 127) != JC_END_EXT) from = rs->end_pc;
++        rs->afresh = 0;
++    } else if (rs) {
++        from = jc_resume_pc(entry_ea, size_desc, rs, &steps, &h, &same);
++        if (rs->valid && !from && !same) {   /* counted: what the walk from the entry passes by */
++            const u32 n = jc_jobs_from(rs->end_pc, entry_ea);
++            if (n) { s_jcp_tails++; s_jcp_tail_jobs += n; }
++        }
++        if (same && !rs->coalesce) { s_jcp_again++; s_jcp_again_jobs += jc_jobs_from(entry_ea, 0); }
++        rs->afresh = 0;
++    }
 +    /* forever360 (hw60): a run asked for while the walker walked, whose walk took everything there was (the PS3's
 +     * running chain takes a kick as nothing more to do; a walk from the entry would run every job again) */
 +    if (same && rs->coalesce) { extern unsigned g_jc_coalesced; g_jc_coalesced++; rs->skipped = 1; return; }
@@ -7361,6 +7501,8 @@ index b09220e2..846f0a71 100644
 +    for (;; idle++) {
 +        if (idle > 4096) break;
 +        u64 cmd = vm_read64(pc);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* forever360 (hw70): what it points to, and the command after it, as
++                                                    * written before it (the game's lwsync before it replaces an END) */
 +        u32 op  = (u32)(cmd & 7);
 +        u32 ext = (u32)(cmd & 127);
 +        { const int ws = jc_watch_walk_slot();   /* hw26: where this walk is (jc_watch_state) */
@@ -7394,10 +7536,10 @@ index b09220e2..846f0a71 100644
 +             * completion into one event per pass leaves it waiting for
 +             * completions that, from its point of view, never arrive. */
 +            jc_signal_done(jc_ea, idx);
-+            if (rs) { h = jc_hash_step(h, cmd, size_desc); steps++; }
++            if (hashing) { h = jc_hash_step(h, cmd, size_desc); steps++; }
 +            pc += 8; continue;
 +        }
-+        if (rs && op != 7 && op != 6) { h = jc_hash_step(h, cmd, size_desc); steps++; }   /* JOBLIST: after it ran */
++        if (hashing && op != 7 && op != 6) { h = jc_hash_step(h, cmd, size_desc); steps++; }   /* JOBLIST: after it ran */
 +        if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
 +        if (op == 3) { pc = (u32)(cmd & ~7ull); continue; }   /* NEXT     */
 +        if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
@@ -7456,7 +7598,7 @@ index b09220e2..846f0a71 100644
 +                jc_run_list(arr, cnt, sz, (u32)first);   /* SPURS_JOB_WORKERS: in parallel, all done on return */
 +                for (u32 k = 0; k < cnt; k++) jc_signal_done(jc_ea, jobs++);
 +            }
-+            if (rs) { h = jc_hash_step(h, cmd, size_desc); steps++; }
++            if (hashing) { h = jc_hash_step(h, cmd, size_desc); steps++; }
 +            idle = 0;
 +            pc += 8; continue;
 +        }
@@ -7650,6 +7792,13 @@ index b09220e2..846f0a71 100644
 +                "walked after all for a flag waiter (hw61) %u\n",
 +                s_jca_kicks, s_jca_walks, s_jca_walk_t, g_jc_coalesced, s_jca_sync_bins, s_jca_sync_ab, s_jca_scans,
 +                s_jca_scans ? (double)s_jca_steps / s_jca_scans : 0.0, s_jca_scan_t, s_jca_wakes, s_jca_rewalks);
++    fprintf(stderr, "[jobprof] event flags set without a job (hw70), since the start: %u (%u jobs run after all)\n",
++            s_jc_efset, s_jc_efset_not);
++    fprintf(stderr, "[jobprof] the chain's place (hw70), since the start: %u walks went on from where the last stopped, %u "
++            "runs had nothing new; by the old rule: %u tails passed by (%u jobs), %u whole chains again (%u jobs); jobs "
++            "sent off whose descriptor was filled again before they ran: %u, %u of them with another job\n", s_jcp_on,
++            s_jcp_idle, s_jcp_tails, s_jcp_tail_jobs, s_jcp_again, s_jcp_again_jobs, s_jcq_changed, s_jcq_other);
++    if (g_spurs_job_native_report) g_spurs_job_native_report();
 +    s_jca_kicks = s_jca_walks = g_jc_coalesced = s_jca_sync_bins = s_jca_sync_ab = s_jca_scans = s_jca_wakes = 0;
 +    s_jca_rewalks = 0;
 +    s_jca_steps = 0;
@@ -7709,6 +7858,7 @@ index b09220e2..846f0a71 100644
 +            const int again = s_jc_resume[i].skipped && !__atomic_load_n(&s_jc_pending[i], __ATOMIC_SEQ_CST);
 +            if (again) {
 +                s_jc_resume[i].coalesce = 0;
++                s_jc_resume[i].afresh = 1;   /* hw70: from the entry */
 +                jc_execute(s_jobchains[i].entry_ea, s_jobchains[i].jc_ea, s_jobchains[i].size_desc, &s_jc_resume[i]);
 +                s_jca_rewalks++;
 +                s_jca_walks++;

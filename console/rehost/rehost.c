@@ -331,6 +331,28 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
             }
         }
     }
+#if defined(F360_XSDK)
+    /* hw70: the game's own box test, 0x36A668 (a box through a matrix, corner by corner) and 0x36A4A0 (that box against
+     * the six planes), called on its frame thread for every object it may draw: vector kernels in their place
+     * (console/native/f360_box.h). Leaf functions called with bl: a jump over keeps LR, and only r12 and CTR go. */
+    {   extern void f360_guest_box_through(float*, const float*, const float*);
+        extern unsigned int f360_guest_box_planes(const float*, const float*);
+        const struct { uint32_t at, w0, w1, to; } k[2] = {
+            { 0x0036A668u, 0x3921FF70u, 0xC1A40014u, (uint32_t)(uintptr_t)f360_guest_box_through },
+            { 0x0036A4A0u, 0x38000006u, 0xC162946Cu, (uint32_t)(uintptr_t)f360_guest_box_planes } };
+        const char* e = getenv("F360_BOX");
+        int done = 0;
+        for (int i = 0; i < 2 && !(e && *e == '0'); i++) {
+            uint8_t* p = img->pool + (k[i].at - img->code_va);
+            if (k[i].at < img->code_va || k[i].at + 16u > img->code_va + img->code_size || be32(p) != k[i].w0 ||
+                be32(p + 4) != k[i].w1) { fprintf(stderr, "[rehost] 0x%08X is not the box test's\n", (unsigned)k[i].at); continue; }
+            put32(p, lis(12, k[i].to)); put32(p + 4, ori(12, k[i].to));
+            put32(p + 8, 0x7D8903A6u /* mtctr r12 */); put32(p + 12, 0x4E800420u /* bctr */);
+            done++;
+        }
+        fprintf(stderr, "[rehost] the game's box test: %d of 2 functions by the vector kernels (hw70, F360_BOX)\n", done);
+    }
+#endif
     rh_code_flush(img->pool, img->pool_size);
 
     /* The entry descriptor (now patched) and the TOC it names. */
