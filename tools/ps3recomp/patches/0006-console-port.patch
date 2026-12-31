@@ -3896,7 +3896,7 @@ index 00000000..16d76047
 +
 +#endif /* SPU_HELPERS_VMX_H */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index f922b745..d3a3686c 100644
+index f922b745..75c9b799 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -9,6 +9,7 @@
@@ -3997,8 +3997,8 @@ index f922b745..d3a3686c 100644
 +    return NULL;
 +}
 +#endif
- #endif
- 
++#endif
++
 +/* forever360: the calling thread's stack measured at the end as the SPU job threads' are (cellSpurs.c's JOBLIST
 + * workers, SPURS_JOB_WORKERS), on the big-endian test host; nothing elsewhere. */
 +#if defined(F360_CONSOLE) && defined(__linux__)
@@ -4019,8 +4019,8 @@ index f922b745..d3a3686c 100644
 +}
 +#else
 +void spu_stack_track_self(void) {}
-+#endif
-+
+ #endif
+ 
 +static void jobprof_line(const char* l) { fprintf(stderr, "%s\n", l); }   /* forever360 (hw56b) */
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
@@ -4076,7 +4076,7 @@ index f922b745..d3a3686c 100644
              }
          }
      }
-@@ -1467,18 +1592,482 @@ void spu_taskset_line_committed(uint32_t line)
+@@ -1467,18 +1592,479 @@ void spu_taskset_line_committed(uint32_t line)
      }
  }
  
@@ -4449,17 +4449,14 @@ index f922b745..d3a3686c 100644
 +        if (s_sound_ab < 0) { const char* e = getenv("F360_SOUND_AB"); s_sound_ab = e && *e == '1'; }
 +        /* hw59: mode 2 in turns with 0: the job worker on hardware thread 1 out (no difference). hw60: mode 2 walks the
 +         * job chain on the main thread, as hw59 did (cellSpurs.c jc_async_kick), against the walker's thread of its own.
-+         * F360_JC_AB=0 turns it off; the console's default is on, the PC's off. */
++         * F360_JC_AB=1 turns it on. */
 +        static int s_hw1_ab = -1;
 +        if (s_hw1_ab < 0) {
 +            const char* e = getenv("F360_JC_AB");
 +            /* hw68: mode 2 was the chain's walker back on hardware thread 1; hw69: the renderer's draw records off
 +             * (rsx_draw_engine.c dr_mode), against on as built */
-+#if defined(F360_XSDK)
-+            s_hw1_ab = !(e && *e == '0');
-+#else
++            /* hw74: off on the console too: it has answered (hw73: 26.9 frames a second as built, 23.8 with it) */
 +            s_hw1_ab = e && *e == '1';
-+#endif
 +        }
 +        static const char* const k_ab_name[3] = { "as built", "sound off", "the draw records off (hw69)" };
 +        const int m = (unsigned)g_f360_ab_mode < 3u ? g_f360_ab_mode : 0;
@@ -4559,7 +4556,7 @@ index f922b745..d3a3686c 100644
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
          fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums\n",
                  _n, taskId, taskset_ea,
-@@ -1683,7 +2272,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+@@ -1683,7 +2269,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      pthread_attr_t attr;
      pthread_attr_init(&attr);
      int prc = EINVAL;

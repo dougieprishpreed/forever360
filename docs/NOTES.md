@@ -2,6 +2,108 @@
 
 Newest first.
 
+## 2026-12-31: hw74 staged (the slowdown that never ended, texture churn, new letters, the flower; 360convert)
+
+**The user's runs of hw73:** two. The first, the baseline (the crowded indoor RoboKing level). The second, a large outdoor
+level and then the baseline again. The outdoor level was nearly perfect until its doors opened at the first target size, then
+slow to its end whatever was in view; the baseline after it was slow from the start, with the music breaking up and at times
+playing slower. From here on **these two RoboKing levels are the test levels**; the rest of the game comes when both are right.
+The corner triangles are gone. Left: corrupt pixels for a moment as the blue flower opens and closes; pieces of the rotating
+previews and planets flicker.
+
+**hw73's numbers** (work/hw73/console: f360.prev.log is the first run, f360.log the second).
+
+| | windows | draws | fit | at 800 draws | at 1,000 | at 1,200 |
+|---|---|---|---|---|---|---|
+| baseline, first run | 13 | 435-1,168 | 30.9 ms + 12.7 us x draws | 41.1 ms (24.3 fps) | 43.7 (22.9) | 46.1 (21.7), just past the windows |
+| second run, both levels | 18 | 406-1,022 | 15.9 + 52.9 | 58.2 (17.2) | 68.8 (14.5) | not measured |
+
+- hw72 in the same level: 44.3 ms at 800 draws, 45.5 at 1,000.
+- Frames of 400+ draws in the first run, by vblanks: 2 or fewer 56%, 3 38%, 4 or more 6% (hw72: 47.8, 39.4, 12.9). In the
+  second run after the doors: 30, 42, 28; in the baseline after it 21, 30, 49.
+- Limits in the first run, ms a frame, 31 windows of 853 draws on average: the walk 26.0 (hw72 38.9); t1's game code 25.0, flag
+  waits 11.2, syscalls 4.5; jobs summed 6.5; backend worker 12.4 (21.9); sound 17.5; the GPU 27-30 in most windows.
+
+**Why it stayed slow: the replay's geometry heap leaked (rsx_orec.inc.h).** Arrays given back wait in a list until the GPU is done
+with them. When the list was full, or the tables were emptied at a level's change, their places were dropped and never came back.
+With enough of the heap gone, every new array searched the whole map, failed and emptied the tables again, each time losing
+more. The outdoor level's second area starts it, and nothing but a restart ended it. A full list now frees what the GPU is done
+with, or waits; emptying the tables gives every place back. "geometry heap (hw74)" reports the KB lost, which must stay 0.
+
+**The second cause: textures made and given back all the time.** The doors took about 17 MB of the platform's memory at once, and
+from then on textures were given back for want of memory and made again, 300-470 in 600 flips. Each creation, upload and
+release drained the backend's thread, and each one took whole 64 KB pages (383 textures: 19.3 MB as drawn, 28.4 as allocated).
+
+- Creation, upload, release and the depth-as-colour copy go through the queue, in order with the draws (rsx_be_thread.c).
+  Rows are decoded straight into it. F360_TEX_QUEUE=0: as before.
+- A texture given back is freed when the GPU is done with its batch; nothing is flushed for it.
+- Textures share 256 KB blocks in 4 KB pages (vk_tp_*, F360_TEX_POOL=0: off).
+- F360_TEX_HOLD is 12 (16), and the blocks' free room counts as free while the platform keeps 6 MB.
+
+**The font's texture: new letters came late, and each one cost a wait.** 1024x1024, 1 MB. The write tracker leaves a page alone
+once it has been written eight times, and thirteen of the font's were by the first menus; then only the samples (64 bytes in
+2 KB) or its turn to be read whole, every eighth frame, showed a new letter. In PC runs with the replay on "Load this data?" was
+drawn as "oad t s data"; with everything drawn the ordinary way it was whole. This is very likely the titles' and the level name's
+one blink as they first load.
+
+- A page written often is tracked again after 128 frames (eng_wt_cool).
+- A texture whose pages are known to be written is read whole at once.
+- It is made anew, not rewritten in place, with 6 MB or more free: vulkan4xenon rewrites an image only once the GPU has
+  finished with it. hw73's level: 20-35 changed textures in 600 flips at 15-31 ms each, about one hitch a second.
+
+**Image 4's job natively (console/native/f360_ray.h):** the 36-45 small collision jobs of a crowded frame, the largest part of what
+the main thread waits for (~9.6 ms). Four triangles at a time in VMX. 40,000 jobs under qemu and 53,813 in a PC level against
+the lifted job: none different. F360_RAY=0: the lifted job; F360_RAY_CHECK=1: both, compared. Expected 8-10 ms a crowded frame
+off the main thread's waits, not measured on the console.
+
+**Quick jobs (cellSpurs.c):** a run of one or a few cheap jobs is walked by the thread that adds it.
+
+**The flower.** hw73's test for it never matched in a level: it compared the hash of the whole vertex program memory, which holds
+what earlier programs left. The interface's program is now known by its own words (ENG_SPRITE_VP BE059D79, found with
+F360_SPRITE_LOG=1; the only program that draws 2D sprites from the boot into a level). A sprite shrunk to 2.5 texels a pixel or
+more reads a copy of its texture halved 1 to 5 times, alpha-weighted, by the ordinary program; hw72's averaging program is gone.
+F360_SPRITE_SMALL=0: off.
+
+**The previews' missing pieces: cause not found.** In the screenshot the broccoli loses 22-33 pixels a frame on two triangles of its
+stem. Ruled out: its texture, vertices and programs, the vertex cache, the replay, NaN, culling, and the coarse depth left by the
+frame before (simulated, and by the driver's code). Two changes for it:
+
+- **A real fault fixed, maybe not this one:** the preview clears only its own square of the depth; the backend had no such call, so
+  the whole screen's depth was cleared. It now clears the square (vk_eng_clear_depth_stencil_rect; F360_ZCLEAR_PART=0: as before).
+- What tests and writes depth in that square is drawn twice; the second time can only fill what the first one lost.
+  F360_PREVIEW_TWICE=0: once.
+- **A screenshot's four frames now differ there:** 1 as in play, 2 drawn once, 3 the mask without its depth write, 4 the object with
+  the depth test always passing. The draw list names the variant. A screenshot of a preview with pieces missing tells which step
+  loses them.
+
+**360convert (tools/convert360).** The same scheme as the other xSDK ports: 360convert.cmd, python.org's signed Python, ffmpeg and
+our .py files, no program of ours. It asks for EBOOT.BIN, then for English only (OPENING and 15 movies) or all languages (OPENING
+and 60), and fills the forever360 folder: EBOOT.elf, rehost.bin, disc\PS3_GAME. f360.xex is the only file the build makes.
+
+- It holds no keys. EBOOT.elf comes from the forever360 folder or from beside EBOOT.BIN; without one, the player's RPCS3 decrypts a
+  copy (--decrypt). The result is checked by a hash of the program's loaded segments.
+- A second run goes on where the first stopped.
+- Tested with the game's own files and its animated icon in the movies' place: English with RPCS3's decryption, then all
+  languages on top (45 more). EBOOT.elf and rehost.bin are byte for byte the staged ones. No window took the focus. The real
+  movies were not converted again (the originals are gone); the ffmpeg command is the one that made the staged ones.
+
+**Checked on the PC:**
+
+- pc74a: F360_OREC=2 with textures forced out after two frames idle, 12,000 flips: 320,498 stretches compared, none different; no
+  texture failed; 0 KB of the heap lost.
+- pc74b, pc74c: into the level, no halt; the sprites' smaller copies made and drawn, previews drawn twice.
+- pc74d (the staged code): "Load this data?" whole a moment after the dialog opens; five of the six runs before it, the ones with
+  the replay on, had lost letters there.
+- **Not known until the console runs it:** every speed above, the flower, the previews, memory after the outdoor level's doors.
+
+Staged: E:\Apps\forever360\f360.xex (work/hw74/f360.xex, SHA-1 8014acb5c72fe55b17c6f5777de60811d54bb600).
+
+**For the console run:** "geometry heap (hw74)": 0 KB lost. "texture memory (hw74)" and "textures through the queue (hw74)":
+could not be made 0. "[limits]": flag waits down from ~11, the walk level through the doors. "texture uploads: contents
+changed": its seconds down from 0.5-0.8.
+
+**Next limit:** the main thread's own code, ~25-28 ms in crowded frames; then images 7 (4.3 ms) and 5 (1.5) of its waits.
+
 ## 2026-12-30: hw73 staged (the black corners and the rainbow slowdown; the replay finds a draw by where it starts)
 
 **The user's run of hw72:** the flower is right when small. New: a tiny black triangle in a corner of the flower, the NAMCO

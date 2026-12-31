@@ -24,6 +24,7 @@
 #include <math.h>
 #include "f360_cull.h"
 #include "f360_skin.h"
+#include "f360_ray.h"
 #include "spu_dma.h"
 #undef far    /* windows.h */
 #undef near
@@ -1961,8 +1962,116 @@ static int f360_skin_job(uint32_t job_ea, const uint8_t* desc, uint32_t size_des
     if (timed && r) { s_sk_ticks += sk_ticks() - t0; s_sk_timed++; }
     return r;
 }
+/* ---- image 4, its whole job (hw74): f360_ray.h -------------------------------------------------------------------
+ * The descriptor past its header: the input list (the triangles), the cache list (the matrices, the line's ends, the box),
+ * then the first vertex's number, the vertices, and the output's address and size. Run at once by whoever walks the chain
+ * (cellSpurs.c jc_quick): less than handing it over takes. F360_RAY=0: the lifted job; F360_RAY_CHECK=1: both, the lifted
+ * job's result kept, the two compared. */
+extern int (*g_spurs_job_quick)(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc);
+extern uint32_t g_spurs_job_quick_bin;
+static unsigned long long s_ry_jobs, s_ry_tris, s_ry_hits, s_ry_ticks, s_ry_timed, s_ry_no[4], s_ry_chk, s_ry_chk_hits, s_ry_bad;
+static float s_ry_worst;
+static int ry_no(int why) { s_ry_no[why]++; return -1; }
+static int ry_job(const uint8_t* d, uint32_t dsz, uint8_t* ring, uint32_t* oea)   /* the hits, or -1: left to the lifted job */
+{
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], cdl = sk_w(d + 36), nl = dl / 8u, cl = 0x30u + dl, at = cl + cdl;
+    if ((dl & 7u) || !nl || cdl != 24u || at + 16u > dsz) return ry_no(0);
+    f360_ray_t r;
+    const uint32_t v = sk_w(d + 0x34u), m = sk_w(d + cl + 4u), e = sk_w(d + cl + 12u), b = sk_w(d + cl + 20u);
+    uint32_t bytes = 0;
+    for (uint32_t i = 0; i < nl; i++) {   /* a long list's pieces: only one after another in memory */
+        if (sk_w(d + 0x34u + 8u * i) != v + bytes) return ry_no(1);
+        bytes += sk_w(d + 0x30u + 8u * i) & 0x7FFFu;
+    }
+    r.first = sk_w(d + at); r.n = sk_w(d + at + 4u); *oea = sk_w(d + at + 8u);
+    if (((v | m | e | b | *oea) & 15u) || sk_w(d + cl) < 256u || sk_w(d + cl + 8u) < 32u || sk_w(d + cl + 16u) < 32u ||
+        r.n % 3u || r.n > bytes / 16u || sk_w(d + at + 12u) < F360_RAY_RING * F360_RAY_REC) return ry_no(2);
+    if (!mfc_ea_range_committed(m, 256u) || !mfc_ea_range_committed(e, 32u) || !mfc_ea_range_committed(b, 32u) ||
+        (bytes && !mfc_ea_range_committed(v, bytes))) return ry_no(3);
+    r.mats = vm_base + m; r.ends = vm_base + e; r.box = vm_base + b; r.v = vm_base + v;
+    __builtin_prefetch(r.v); __builtin_prefetch(r.v + 128); __builtin_prefetch(r.box);
+    uint32_t tris;
+    const uint32_t hits = f360_ray_run(&r, ring, &tris);
+    s_ry_jobs++; s_ry_tris += tris; s_ry_hits += hits;
+    return (int)hits;
+}
+static __attribute__((noinline)) int ry_check(uint32_t job_ea, const uint8_t* d, uint32_t dsz)
+{
+    enum { ALL = F360_RAY_RING * F360_RAY_REC };
+    uint8_t mine[ALL] __attribute__((aligned(16))), was[ALL];
+    uint32_t ea = 0;
+    memset(mine, 0, sizeof mine);
+    const int h = ry_job(d, dsz, mine, &ea);
+    if (h < 0) return 0;
+    const int seen = mfc_ea_range_committed(ea, ALL);
+    if (seen) { memcpy(was, vm_base + ea, ALL); for (uint32_t k = 0; k < F360_RAY_RING; k++) vm_base[ea + k * F360_RAY_REC + 92u] = 0; }
+    spu_workload_dispatch_job(vm_base + (sk_w(d + 4) & ~7u), ((uint32_t)d[8] << 8 | d[9]) << 4, job_ea, dsz);
+    if (!seen) return 1;
+    uint32_t theirs = 0, bad = 0, wf = 0;
+    float far = 0.0f;
+    for (uint32_t k = 0; k < F360_RAY_RING; k++) {
+        uint8_t* const o = vm_base + ea + k * F360_RAY_REC;
+        const uint8_t* const p = mine + k * F360_RAY_REC;
+        if (o[92] != 1u) { o[92] = was[k * F360_RAY_REC + 92u]; continue; }
+        theirs++;
+        if (sk_w(o + 88) != sk_w(p + 88)) { bad |= 2u; continue; }
+        for (uint32_t w = 0; w < 22u; w++) {
+            float x, y;
+            const uint32_t a = sk_w(p + 4u * w), b = sk_w(o + 4u * w);
+            memcpy(&x, &a, 4); memcpy(&y, &b, 4);
+            const float g = fabsf(x - y) / (1.0f + fabsf(y));
+            if (!(g <= far)) { far = g; wf = k * 100u + w; }
+        }
+    }
+    if (theirs != (uint32_t)(h < 16 ? h : 16)) bad |= 1u;
+    if (!(far <= 1e-3f)) bad |= 4u;
+    s_ry_chk++; s_ry_chk_hits += theirs;
+    if (!(far <= s_ry_worst)) s_ry_worst = far;
+    if (bad && s_ry_bad++ < 12u)
+        fprintf(stderr, "[ray] job %08X: %d hits here, %u there; %s; the furthest float %g (record and word %u)\n", job_ea, h,
+                theirs, bad & 2u ? "other triangles" : "the same triangles", (double)far, wf);
+    return 1;
+}
+static int f360_ray_job(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("F360_RAY");
+        const char* c = getenv("F360_RAY_CHECK");
+        on = e && *e == '0' ? 0 : c && *c == '1' ? 2 : 1;
+    }
+    if (!on || size_desc < 0x30u) return 0;
+    if (on == 2) return ry_check(job_ea, desc, size_desc);
+    uint8_t ring[F360_RAY_RING * F360_RAY_REC] __attribute__((aligned(16)));
+    uint32_t ea = 0;
+    const int timed = !(s_ry_jobs & 15u);
+    const unsigned long long t0 = timed ? sk_ticks() : 0;
+    const int h = ry_job(desc, size_desc, ring, &ea);
+    if (h < 0) return 0;
+    if (h) {
+        const uint32_t n = (uint32_t)(h < F360_RAY_RING ? h : F360_RAY_RING) * F360_RAY_REC;
+        if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, n);
+        memcpy(vm_base + ea, ring, n);
+    }
+    if (timed) { s_ry_ticks += sk_ticks() - t0; s_ry_timed++; }
+    return 1;
+}
+static void f360_ray_brief(void)
+{
+    static unsigned long long j0, t0, h0;
+    const unsigned long long j = s_ry_jobs - j0;
+    fprintf(stderr, "[jobprof] image 4 by the kernel (hw74, F360_RAY): %llu jobs since the last, %.1f triangles a job, %llu hits, "
+            "%.2f us a job by one in 16; since the start left to the lifted job: %llu %llu %llu %llu\n", j,
+            j ? (double)(s_ry_tris - t0) / (double)j : 0.0, s_ry_hits - h0,
+            s_ry_timed ? (double)s_ry_ticks / 49.875 / (double)s_ry_timed : 0.0, s_ry_no[0], s_ry_no[1], s_ry_no[2], s_ry_no[3]);
+    j0 = s_ry_jobs; t0 = s_ry_tris; h0 = s_ry_hits; s_ry_ticks = s_ry_timed = 0;
+    if (s_ry_chk)
+        fprintf(stderr, "[jobprof] image 4 checked against the lifted job: %llu jobs, %llu records, %llu jobs differ, the furthest "
+                "float %.2g\n", s_ry_chk, s_ry_chk_hits, s_ry_bad, (double)s_ry_worst);
+}
 static void f360_jobs_brief(void)
 {
+    f360_ray_brief();
     static unsigned long long j0, v0;
     fprintf(stderr, "[jobprof] image 1 by the kernel (hw70, F360_SKIN): %llu jobs since the last, %.1f vertices a job, %.2f us "
             "a job by one in 16; since the start: %llu with their input gathered, %llu with an odd influence, left to the "
@@ -1992,4 +2101,6 @@ void f360_spurs_native_init(void)   /* cellSpurs.c, before the first list */
     g_spurs_job_native_report = f360_jobs_brief;
     g_spurs_job_native_bin = 0x00538D80u;
     g_spurs_job_native = f360_skin_job;
+    g_spurs_job_quick_bin = 0x00541900u;
+    g_spurs_job_quick = f360_ray_job;
 }

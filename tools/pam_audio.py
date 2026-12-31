@@ -10,53 +10,61 @@ MPEG-PS demuxer doesn't take PAMF's private stream, but its OMA demuxer decodes 
 import struct
 import sys
 
-src, dst = sys.argv[1], sys.argv[2]
-data = open(src, "rb").read()
-hdr_sectors = struct.unpack_from(">I", data, 8)[0]
-i = max(hdr_sectors, 1) * 2048
-payload = bytearray()
-while i + 6 <= len(data):
-    if data[i:i + 3] != b"\x00\x00\x01":
-        i += 1
-        continue
-    sid = data[i + 3]
-    if sid == 0xBA:   # pack header
-        i += 14 + (data[i + 13] & 7)
-        continue
-    if sid == 0xB9:   # program end
-        break
-    length = struct.unpack_from(">H", data, i + 4)[0]
-    if sid == 0xBD:
-        hl = data[i + 8]
-        payload += data[i + 9 + hl + 4:i + 6 + length]   # minus the 4-byte private header
-    i += 6 + length
 
-# The access units, one after another from the first sync word.
-p = payload.find(b"\x0f\xd0")
-if p < 0:
-    sys.exit("no ATRAC3plus access units")
-params = struct.unpack_from(">H", payload, p + 2)[0]
-frame = ((params & 0x3FF) + 1) * 8
-frames = bytearray()
-n = 0
-while p + 8 + frame <= len(payload):
-    if payload[p:p + 2] != b"\x0f\xd0":
-        q = payload.find(b"\x0f\xd0", p + 1)   # resync
-        if q < 0:
+def to_oma(src, dst):
+    """The movie src's audio as the OMA file dst; returns a line about it."""
+    with open(src, "rb") as f:
+        data = f.read()
+    hdr_sectors = struct.unpack_from(">I", data, 8)[0]
+    i = max(hdr_sectors, 1) * 2048
+    payload = bytearray()
+    while i + 6 <= len(data):
+        if data[i:i + 3] != b"\x00\x00\x01":
+            i += 1
+            continue
+        sid = data[i + 3]
+        if sid == 0xBA:   # pack header
+            i += 14 + (data[i + 13] & 7)
+            continue
+        if sid == 0xB9:   # program end
             break
-        p = q
-        continue
-    frames += payload[p + 8:p + 8 + frame]
-    p += 8 + frame
-    n += 1
+        length = struct.unpack_from(">H", data, i + 4)[0]
+        if sid == 0xBD:
+            hl = data[i + 8]
+            payload += data[i + 9 + hl + 4:i + 6 + length]   # minus the 4-byte private header
+        i += 6 + length
 
-oma = bytearray(96)
-oma[0:3] = b"EA3"
-oma[3] = 1
-oma[5] = 96
-oma[6:8] = b"\xff\xff"            # not encrypted
-oma[32] = 1                       # ATRAC3plus
-oma[33:36] = struct.pack(">I", params)[1:]
-open(dst, "wb").write(bytes(oma) + bytes(frames))
-rate = [32000, 44100, 48000, 88200, 96000][(params >> 13) & 7]
-print(f"{src}: {n} frames of {frame} bytes, channel id {(params >> 10) & 7}, {rate} Hz -> {dst}")
+    # The access units, one after another from the first sync word.
+    p = payload.find(b"\x0f\xd0")
+    if p < 0:
+        raise RuntimeError("%s: no ATRAC3plus access units" % src)
+    params = struct.unpack_from(">H", payload, p + 2)[0]
+    frame = ((params & 0x3FF) + 1) * 8
+    frames = bytearray()
+    n = 0
+    while p + 8 + frame <= len(payload):
+        if payload[p:p + 2] != b"\x0f\xd0":
+            q = payload.find(b"\x0f\xd0", p + 1)   # resync
+            if q < 0:
+                break
+            p = q
+            continue
+        frames += payload[p + 8:p + 8 + frame]
+        p += 8 + frame
+        n += 1
+
+    oma = bytearray(96)
+    oma[0:3] = b"EA3"
+    oma[3] = 1
+    oma[5] = 96
+    oma[6:8] = b"\xff\xff"            # not encrypted
+    oma[32] = 1                       # ATRAC3plus
+    oma[33:36] = struct.pack(">I", params)[1:]
+    with open(dst, "wb") as f:
+        f.write(bytes(oma) + bytes(frames))
+    rate = [32000, 44100, 48000, 88200, 96000][(params >> 13) & 7]
+    return (f"{src}: {n} frames of {frame} bytes, channel id {(params >> 10) & 7}, {rate} Hz -> {dst}")
+
+
+if __name__ == "__main__":
+    print(to_oma(sys.argv[1], sys.argv[2]))

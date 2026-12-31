@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..8faf2aae 100644
+index b09220e2..308a24af 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,5113 @@
+@@ -1,3774 +1,5181 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6670,6 +6670,15 @@ index b09220e2..8faf2aae 100644
 +void (*g_spurs_job_native_report)(void) = 0;
 +u32 g_spurs_job_native_bin = 0;
 +extern void f360_spurs_native_init(void) __attribute__((weak));   /* sets them */
++/* forever360 (hw74): and one so short that whoever walks the chain runs it at once, a list of one or a JOB command, before it
++ * is weighed for the workers: image 4, a line against a mesh's ~17 triangles, ~45 a frame, each one waited for. */
++int (*g_spurs_job_quick)(u32 job_ea, const u8* desc, u32 size_desc) = 0;
++u32 g_spurs_job_quick_bin = 0;
++static int jc_quick(u32 job_ea, u32 size_desc)
++{
++    return g_spurs_job_quick && (vm_read32(job_ea + 4u) & ~7u) == g_spurs_job_quick_bin &&
++           g_spurs_job_quick(job_ea, vm_base + job_ea, size_desc);
++}
 +static int jc_native(u32 ea_bin, u32 job_ea, const u8* hd, u32 size_desc)
 +{
 +    return ea_bin == g_spurs_job_native_bin && g_spurs_job_native && g_spurs_job_native(job_ea, hd, size_desc);
@@ -7095,6 +7104,8 @@ index b09220e2..8faf2aae 100644
 +/* A JOBLIST's n jobs, stride bytes apart from arr, numbered from first_idx. */
 +static void jc_run_list(u32 arr, u32 n, u32 stride, u32 first_idx, int last)
 +{
++    while (n && jc_quick(arr, stride)) { arr += stride; first_idx++; n--; }   /* forever360 (hw74) */
++    if (!n) return;
 +    /* forever360 (hw23): the game sends images 5 and 4 as lists of one job: SPURS_JOB_ASYNC's binaries go off
 +     * beside the walk there too. hw72: not the last one before a SYNC (last), which the walk would wait for at once. */
 +    if (n == 1 && !last && jc_async_eligible(arr) && jc_async_submit(arr, first_idx, stride)) return;
@@ -7604,7 +7615,8 @@ index b09220e2..8faf2aae 100644
 +            int idx = jobs++;
 +            {   /* forever360 (hw23): SPURS_JOB_ASYNC's binaries run beside the walk */
 +                const u32 desc = (u32)(cmd & ~7ull);
-+                if (!(jc_async_eligible(desc) && !jc_sync_next(pc + 8u) && jc_async_submit(desc, (u32)idx, size_desc)))
++                if (!jc_quick(desc, size_desc) &&   /* hw74 */
++                    !(jc_async_eligible(desc) && !jc_sync_next(pc + 8u) && jc_async_submit(desc, (u32)idx, size_desc)))
 +                    jc_run_one_job(desc, idx, size_desc);
 +            }
 +            idle = 0;                    /* real work: the chain is healthy */
@@ -7863,6 +7875,8 @@ index b09220e2..8faf2aae 100644
 +}
 +static unsigned long long s_jct_n, s_jct_lazy, s_jct_late;   /* hw72: jc_take_walk */
 +static double s_jct_t;
++static unsigned long long s_jq_runs, s_jq_busy;   /* hw74: jc_quick_walk */
++static double s_jq_t;
 +static void jc_async_report(void)
 +{
 +    const double now = jc_now();
@@ -7884,6 +7898,9 @@ index b09220e2..8faf2aae 100644
 +            "left without waking the walker, %llu waited for late; %llu single jobs run by the walk, a SYNC next; the "
 +            "title's own jobs in parts: %llu of %llu lists\n", s_jct_n, s_jct_t, s_jct_lazy, s_jct_late, s_jc_inline, s_jn_jobs,
 +            s_jn_lists);
++    fprintf(stderr, "[jobprof] runs of quick jobs alone, walked where they were made (hw74), these 10 s: %llu, %.3f s; the walker "
++            "at the chain already %llu times\n", s_jq_runs, s_jq_t, s_jq_busy);
++    s_jq_runs = s_jq_busy = 0; s_jq_t = 0.0;
 +    s_jct_n = s_jct_lazy = s_jct_late = s_jc_inline = s_jn_jobs = s_jn_lists = 0;
 +    s_jct_t = 0.0;
 +    if (g_spurs_job_native_report) g_spurs_job_native_report();
@@ -7987,6 +8004,34 @@ index b09220e2..8faf2aae 100644
 +    if (v < 0) { const char* e = getenv("SPURS_JC_TAKE"); v = !(e && *e == '0'); }
 +    return v;
 +}
++/* hw74: whether all of it is the title's quick jobs (jc_quick) and flags to set: run where the run is made. At most 16. */
++static int jc_quick_job(u32 d)
++{
++    const u32 bin = vm_read32(d + 4u) & ~7u;
++    return bin && (bin == g_spurs_job_quick_bin || bin == jc_efset_bin());
++}
++static int jc_quick_only(int i)
++{
++    const jc_resume_t* const rs = &s_jc_resume[i];
++    if (!g_spurs_job_quick || !rs->valid || !jc_pc_on()) return 0;
++    u32 pc = rs->end_pc, jobs = 0;
++    for (u32 k = 0; k < 64u; k++) {
++        const u64 cmd = vm_read64(pc);
++        const u32 op = (u32)(cmd & 7);
++        if (op == 7) return jobs && (u32)(cmd & 127) == JC_END_EXT;
++        if (op == 1 || op == 3) { pc = (u32)(cmd & ~7ull); continue; }
++        if (op == 4) return 0;
++        if (op == 2 && __atomic_load_n(&s_jcp.a_out, __ATOMIC_ACQUIRE)) return 0;   /* it would wait for the workers here */
++        if (cmd != 0 && op == 0 && (!jc_quick_job((u32)(cmd & ~7ull)) || ++jobs > 16u)) return 0;
++        if (op == 6) {
++            const u32 jl = (u32)(cmd & ~7ull), n = vm_read32(jl), sz = vm_read32(jl + 4u), arr = (u32)vm_read64(jl + 8);
++            if ((jobs += n) > 16u) return 0;
++            for (u32 j = 0; j < n; j++) if (!jc_quick_job(arr + j * sz)) return 0;
++        }
++        pc += 8;
++    }
++    return 0;
++}
 +static int jc_short(int i)
 +{
 +    const jc_resume_t* const rs = &s_jc_resume[i];
@@ -8000,13 +8045,14 @@ index b09220e2..8faf2aae 100644
 +        if (op == 4) return 0;
 +        if (cmd != 0 && op == 0) {
 +            const u32 d = (u32)(cmd & ~7ull);
-+            if (jc_async_eligible(d)) { if (++jobs > JC_SHORT) return 0; }
++            if (jc_quick_job(d)) ;   /* hw74 */
++            else if (jc_async_eligible(d)) { if (++jobs > JC_SHORT) return 0; }
 +            else if (!jc_efset_bin() || (vm_read32(d + 4u) & ~7u) != jc_efset_bin()) return 0;
 +        }
 +        if (op == 6) {
 +            const u32 jl = (u32)(cmd & ~7ull), n = vm_read32(jl), arr = (u32)vm_read64(jl + 8);
 +            if (n > 1u) return 0;
-+            if (n && (vm_read32(arr + 4u) & ~7u) != jc_efset_bin() && (!jc_async_eligible(arr) || ++jobs > JC_SHORT)) return 0;
++            if (n && !jc_quick_job(arr) && (!jc_async_eligible(arr) || ++jobs > JC_SHORT)) return 0;
 +        }
 +        pc += 8;
 +    }
@@ -8068,6 +8114,27 @@ index b09220e2..8faf2aae 100644
 +    s_jct_lazy++;
 +    return 1;
 +}
++/* hw74: the run just made, walked here and now when all of it is quick jobs and the walker is not at the chain: 1 */
++static int jc_quick_walk(int i)
++{
++    if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) != 0) { s_jq_busy++; return 0; }
++    long had = 0;
++    const double t0 = jc_now();
++    if (jc_quick_only(i)) had = _InterlockedExchange(&s_jc_pending[i], 0);
++    if (had) {   /* as the walker does (jc_walker) */
++        const unsigned k = __atomic_load_n(&s_jc_kicks_seq[i], __ATOMIC_ACQUIRE);
++        s_jc_resume[i].coalesce = s_jc_resume[i].valid && k == s_jc_resume[i].end_kicks;
++        jc_execute(s_jobchains[i].entry_ea, s_jobchains[i].jc_ea, s_jobchains[i].size_desc, &s_jc_resume[i]);
++        s_jc_resume[i].coalesce = 0;
++        if (s_jc_resume[i].skipped) s_jc_skip_t[i] = t0;
++        s_jq_runs++;
++        s_jq_t += jc_now() - t0;
++    }
++    __atomic_store_n(&s_jobchains[i].running, 0, __ATOMIC_SEQ_CST);
++    if (!had) return 0;
++    jc_signal_done(s_jobchains[i].jc_ea, -1);
++    return 1;
++}
 +/* Run's half: 1 when the walker takes this run, 0 when it is walked here (above). */
 +static int jc_async_kick(int i)
 +{
@@ -8093,6 +8160,7 @@ index b09220e2..8faf2aae 100644
 +    s_jca_kicks++;
 +    __atomic_add_fetch(&s_jc_kicks_seq[i], 1u, __ATOMIC_SEQ_CST);   /* hw61: after the run's commands, before pending */
 +    const int was_pending = (int)_InterlockedExchange(&s_jc_pending[i], 1);
++    if (jc_take_on() && jc_quick_walk(i)) return 1;   /* hw74 */
 +    if (jc_leave_run(i, was_pending)) return 1;   /* hw72 */
 +    if (__atomic_load_n(&s_jcw[i].asleep, __ATOMIC_SEQ_CST)) {
 +        AcquireSRWLockExclusive(&s_jcw[i].lock);
