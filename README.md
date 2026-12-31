@@ -2,15 +2,13 @@
 
 `forever360` lets you play **Katamari Forever**, the PlayStation 3 game, on an **Xbox 360** as homebrew. It isn't an emulator or a remake. The game's own PowerPC program runs on the Xbox 360's CPU.
 
-As far as we know, this is a world first: the first commercial PS3 game recompiled to run on the Xbox 360.
+As far as we know, this is a world first: a retail PS3 game recompiled to run on the Xbox 360.
 
 Nothing from the game is included here. You build the console files from your own copy of the game.
 
 ## Status
 
-**Playable, but slow.** The opening, the save, the menus, the tutorial, the map screens and the levels all work on the console. Levels run at about 8 to 11 frames a second, where the PS3 holds a steady 30.
-
-Most of the work now is speed. The bottleneck is the renderer, which turns the PS3 GPU's command stream into Vulkan. In the first level it spent about 80 ms a frame on the CPU, and the game's main thread spent most of its time waiting for it. The current builds split the renderer across two hardware threads and hand vertex data to the GPU as the game stored it; the next console runs will show how much that gains.
+**Playable.** Levels run at about 20 frames a second, where the PS3 holds a steady 30.
 
 ## What makes it different
 
@@ -43,7 +41,3 @@ There is no installer or release yet, and building is still a developer's job. T
 5. Make the shader pack. Run the PC build in Xenos mode to collect the game's programs, then use `tools/make_shader_pack.py` and vulkan4xenon's `build_shaders.py`.
 6. `tools/xsdk/build_console.sh xsdk` builds `f360.xex` in WSL. It applies the patches in `tools/xsdk/patches` and `tools/xsdk/patches-v4x` to the xsdk and vulkan4xenon checkouts.
 7. Copy everything to the console, for example as `E:\Apps\forever360`: `f360.xex`, `EBOOT.elf`, `rehost.bin`, and the game's `PS3_GAME` folder (with the converted movies) under `disc\`. Then start `f360.xex`.
-
-`docs/PLAN.md` describes the design. `docs/NOTES.md` records every console run and what changed after it, newest first.
-
-Never share your `f360.xex`, `EBOOT.elf`, `rehost.bin` or `disc` folder: they are made from your copy of the game.
