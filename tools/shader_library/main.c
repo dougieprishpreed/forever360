@@ -87,13 +87,21 @@ int main(int argc, char** argv)
             const u32 ctrl = 0x400u | (q[19] ? 0u : 0x40u) | (q[20] ? 0xEu : 0u) | (q[21] ? 0x80u : 0u) | (u32)q[18] << 24;
             static const struct { u32 f; const char* n; } al[] = { { 0, "plain" }, { 0x204, "alpha>" }, { 0x206, "alpha>=" }, { 0x205, "alpha!=" } };
             const u8 none[16] = { 0 };
-            for (int a = 0; a < 4; a++) {
+            for (int a = 0; a < 8; a++) {   /* the last four: hw72's sprites, unit 0 averaged over the pixel */
                 u32 nc = 0;
                 int r = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(b + uc, usz, ctrl, 0, 0, NULL, none, NULL, ps,
                                                                               sizeof ps, &nc);
-                if (r > 0 && al[a].f && rsx_fp_apply_alpha_test_buffered(ps, sizeof ps, al[a].f) < 0) r = -1;
-                if (r <= 0) { nfail++; fprintf(idx, "FAILED y %s %llX | %s\n", al[a].n, at[i], params); break; }
-                put(ps, 1, 0, al[a].n, at[i], params);
+                if (r > 0 && a >= 4) {
+                    const char* s1 = strstr(ps, "rsx_samp[0]");
+                    const char* any = strstr(ps, "rsx_samp[1]");
+                    for (int u = 2; u < 16 && !any; u++) { char t[24]; snprintf(t, sizeof t, "rsx_samp[%d]", u); any = strstr(ps, t); }
+                    if (!s1 || any || (strstr(s1 + 1, "rsx_samp[0]") && strstr(strstr(s1 + 1, "rsx_samp[0]") + 1, "rsx_samp[0]"))) break;
+                    if (rsx_fp_apply_sprite_average(ps, sizeof ps, 1u) <= 0) break;   /* not a plain sample of it */
+                }
+                if (r > 0 && al[a & 3].f && rsx_fp_apply_alpha_test_buffered(ps, sizeof ps, al[a & 3].f) < 0) r = -1;
+                if (r <= 0) { nfail++; fprintf(idx, "FAILED y %s %llX | %s\n", al[a & 3].n, at[i], params); break; }
+                char vn[24]; snprintf(vn, sizeof vn, "%s%s", a >= 4 ? "sprite-" : "", al[a & 3].n);
+                put(ps, 1, 0, vn, at[i], params);
             }
         } else {
             /* the engine keeps the program as registers, words in the PC's order */

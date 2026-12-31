@@ -2,6 +2,70 @@
 
 Newest first.
 
+## 2026-12-30: hw72 staged (crowded views: the replay's tables, the game thread's job waits, a pass kept whole; the blue flower)
+
+**The user's run of hw71:** previews, planets, beacons and the sparkle are right. Left: corrupt pixels as the large blue flower
+opens and closes, "just like the sparkles used to", and very minor, transient thin black flecks near previews and the
+results' planets (not worth work now, the user says). Faster; very slow with many objects in view; near 30 fps facing walls.
+
+**hw71's numbers** (work/hw71/console/f360.log, survey2, 11 windows of 626-1,058 draws): 28.0 ms + 24.7 us x draws.
+
+| draws | hw69 | hw71 |
+|---|---|---|
+| 800 | 63.1 ms (15.8 fps) | 47.7 ms (21.0) |
+| 1,000 | 74.3 (13.5) | 52.6 (19.0) |
+| 1,200 | 85.5 (11.7) | 57.6 (17.4), past the windows measured |
+
+Frames of 400+ draws by vblanks, hw71 (hw69): 1 0% (0.1), 2 30.2% (7.0), 3 47.0% (31.5), 4 14.5% (38.1), 5+ 8.3% (23.5).
+Limits, ms a frame over 30 level windows: the walk 45.9; t1's game code 23.6, flag waits 14.9, syscalls 11.0; jobs summed
+9.5; backend worker 16.5; sound 21.6; GPU 28.9 at 1,007 draws.
+
+**Why crowded views were slow: the replay's tables were full.** In the 600 flips to 8,400: 604,094 stretches, 263,310 replayed
+at 27 us, 170,549 refused for want of a block, an ordinary one ~62 us. Records, blocks and arrays were all at their limit.
+
+- **Tables (rsx_orec.inc.h):** 6,144 records (3,072), 6,144 blocks (2,048), 8,192 arrays (4,096), a 10 MB heap (6). Views,
+  layouts and samplers are shared, and register deltas are kept inline with an overflow pool.
+- **Fewer memory misses:** a record is 512 bytes on 128-byte lines, a block 128 with its words inline when short. The next
+  record's dependents are prefetched; a lookup tries the entry that followed last time; an unchanged block is read one line a
+  frame, not whole (whole when new, idle or marked volatile).
+- **Draws that aren't indexed are kept too:** the interface's quads, ~30 a frame.
+
+**The game thread's job waits (cellSpurs.c).** One 65.9 ms frame spent ~12 ms in ~25 rounds of one job each: t1 adds a job,
+wakes the walker on another hardware thread, sleeps, is woken.
+
+- A thread that waits on an event flag walks a short pending chain itself (SPURS_JC_TAKE=0: off); the walker isn't woken for
+  runs that are waited for at once.
+- A single job before a SYNC runs in the walk; native skinning lists run in parts of 6 (SPURS_NATIVE_PARTS=0: off).
+- The worker beside the sound engine leaves a list's last 4 jobs to the others (SPURS_JOB_SLOW_LEAVES).
+
+**A pass kept whole (rsx_vulkan_backend.c).** A new texture's first barrier and upload ended the open render pass, and the next
+draw began it again, eDRAM stored and loaded back: 370-983 times in 600 flips in levels, about once a frame. They now go into a
+command buffer of their own, submitted ahead of the batch: nothing recorded so far can name an image that didn't exist.
+Freeing a texture submits the batch first, so its memory can't be one still in use. F360_VK_PRE=0: as before.
+
+**The blue flower: a sprite shrunk far more than the star cluster.** 880 texels drawn from 25 pixels up as it opens and down to
+42 as it closes, so a pixel covers up to ~1,200 texels and hw71's linear filter read 4 of them. A sprite's fragment program
+now reads sixteen places over the pixel's own area, texel by texel, each colour weighted by its alpha
+(rsx_fp_apply_sprite_average). A program whose averaged form isn't in the pack is drawn with its plain form.
+F360_SPRITE_AVG=0: hw71's. The pack has the averaged forms: 529 programs, 600 containers.
+
+**Checked:**
+
+- Replay compared with the ordinary walk (F360_OREC=2, PC): pc86 366,499 stretches, pc88 1,318,683, no field different. **Both
+  only in the Village Square, not in a level.** pc88 stopped short when the user chose to go straight to the console.
+- pc87 (PC, in a level, replay and job changes on): 68,204 of 73,068 stretches met, 55,651 replayed, none refused for room;
+  252 of 7,502 flag waits blocked (nearly all in hw71); no hang.
+- **Compiled but never run anywhere: the pass change.** The flower's look waits for the console too.
+
+**For the console run:** "[shader pack] 529 programs"; "[orec] tables:" with records under 6,144 and none refused for room; "the
+chain walked by its waiter (hw72"; "new images made ahead of the open pass (hw72)" above 0, and L3969 near 0 in "passes begun
+again". If textures come up wrong or late: F360_VK_PRE. If it hangs: SPURS_JC_TAKE.
+
+**Next limits if the walk falls as hoped:** the GPU (28.9 ms at 1,007 draws; three passes of a single draw at 1280x672 cost
+~5 ms of it) and t1's own code (~24 ms).
+
+Staged: E:\Apps\forever360\f360.xex (work/hw72/f360.xex, SHA-1 69d3bcacf6eb227239c2bae33f1dc8e3fd46aaf6).
+
 ## 2026-12-30: hw71 staged (the missing previews and the spiral; every shader the game ships is in the pack)
 
 **The missing previews: programs the console didn't have.** The console compiles no shaders: it draws with a pack made on
