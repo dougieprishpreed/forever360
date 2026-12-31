@@ -413,6 +413,8 @@ static unsigned rh_title_free_mb(void)
     return NT_SUCCESS(MmQueryStatistics(&mm)) ? mm.title.available_pages / 256u : ~0u;
 }
 
+static unsigned rh_demand_commits(void) { return (unsigned)g_f360_demand_commits; }   /* hw73: 64 KB each */
+
 /* Once a second for two minutes, then every ten: where the renderer is, what it has done, and what each guest
  * thread last asked of the firmware (rehost_glue.c g_rh_trail; slot = guest thread id). It runs on hardware
  * thread 5, apart from the game and the renderer, and writes straight to the log, taking no stdio lock. */
@@ -614,6 +616,7 @@ int main(int argc, char** argv)
     pthread_t th;
 #if defined(F360_XSDK)
     { extern unsigned (*g_rsx_free_mb_fn)(void); g_rsx_free_mb_fn = rh_title_free_mb; }   /* hw31: rsx_draw_engine.c */
+    { extern unsigned (*g_rsx_commits_fn)(void); g_rsx_commits_fn = rh_demand_commits; }   /* hw73 */
     pthread_create(&th, NULL, heartbeat, NULL);
     {   /* the renderer runs on this thread: a stack of its own size */
         pthread_attr_t at;

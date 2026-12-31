@@ -2,6 +2,81 @@
 
 Newest first.
 
+## 2026-12-30: hw73 staged (the black corners and the rainbow slowdown; the replay finds a draw by where it starts)
+
+**The user's run of hw72:** the flower is right when small. New: a tiny black triangle in a corner of the flower, the NAMCO
+logo and the menus' textures; and a heavy slowdown while the King's rainbow is large. Faster again in play; crowded areas still
+too slow. The user tests the same heavy level each time. The Cosmos titles no longer flicker (they and the level's name blink
+out once as they first load, very minor); the storybook map walks perfectly, and has for many builds.
+
+**hw72's numbers** (work/hw72/console/f360.log, survey2, 13 windows of 416-1,043 draws): 39.5 ms + 6.1 us x draws.
+
+| draws | hw69 | hw71 | hw72 |
+|---|---|---|---|
+| 800 | 63.1 ms (15.8 fps) | 47.7 ms (21.0) | 44.3 ms (22.6) |
+| 1,000 | 74.3 (13.5) | 52.6 (19.0) | 45.5 (22.0) |
+| 1,200 | 85.5 (11.7) | 57.6 (17.4) | 46.8 (21.4), past the windows measured |
+
+Frames of 400+ draws by vblanks, hw72 (hw71): 1 0.1% (0), 2 47.7% (30.2), 3 39.4% (47.0), 4 6.7% (14.5), 5+ 6.2% (8.3).
+Limits, ms a frame over 32 level windows: the walk 38.9 (45.9); t1's game code 25.6, flag waits 11.8, syscalls 11.5; jobs
+summed 7.1; backend worker 21.9; sound 20.2. GPU 36.3 a present at 979 draws (28.9 at 1,007 in hw71).
+
+**hw72's averaged sprites caused both new faults.** Every sprite read its texture sixteen times: the interface pass went from
+2.2 to about 10 ms, and the rainbow's pass took 87 ms.
+
+- A sprite is averaged only when it is shrunk to 2.5 texels a pixel or more (eng_sprite_pick), with eight reads instead of
+  sixteen. Any other sprite has its plain program and one linear read, as in hw71.
+- The triangles: the last pixel groups of an averaged draw go wrong when the next draw changes the pixel program. Why isn't
+  known; the fix avoids those programs for the interface, and doesn't cure it for a sprite that is still averaged.
+- Pack: 529 programs, 600 containers.
+
+**The replay's key held what the object before had left (rsx_dispatch.c, rsx_orec.inc.h).** A record was looked up by all the
+registers, so an object drawn after a different neighbour was a new record. A stretch of commands is now found by where it
+starts, then by the registers after it.
+
+- PC, in the level's opening: 111,592 of 149,748 stretches met before, 105,426 of those by their start alone; none lost for
+  room. The tables take about the memory of hw72's.
+- The last sixteen fragment programs' places are kept, from one (s_fpls).
+
+**Stale draws, found by the comparison. hw72 has them too.** An unchanged block is checked one line a frame, and the line
+was picked by the frame's number, so data drawn every other frame never had half its lines looked at. Three fixes:
+
+- or_turn picks the line, no longer the frame's number alone;
+- a block's lines with texture units' words are looked at every frame;
+- a block that draws without indices (the titles' strings) is read whole every frame; index and vertex runs up to 256 bytes are
+  compared whole.
+
+Old textures were drawn for up to 7 frames at the level's choice. That may be the text's single blink; not proven.
+
+**Smaller:**
+
+- Textures are given back oldest first and only down to a margin (F360_TEX_HOLD), not all at once. ~1 to 1.5 ms a frame.
+- The job worker beside the sound engine leaves the last 12 jobs of a list to the others, from 4: its jobs took 0.4-0.8 ms
+  in crowded views against ~0.18. Expected 1-2 ms a frame off t1's waits.
+
+**Checked:**
+
+- Replay against the ordinary walk (F360_OREC=2, PC, the staged code, from the title through the village, Cosmos and the
+  level's choice into play): pc94v 653,591 stretches and pc95v 564,645, none different. The build before the last fixes had 71
+  by the level's choice. pc95v also checks which record the start leads to (the way most draws take on the console; not
+  compared before it): 502,087, all the right one.
+- The replay in use (F360_OREC=1, PC): pc91r into play, right picture, no hang; pc93r as far as the level's opening. Both are
+  from builds before the last changes.
+- **Not run anywhere: the slower worker's 12 jobs as a speed change, the texture margin under real pressure, and the look of
+  the corners and the rainbow.** The console decides all of them.
+
+**For the console run:** "[orec] ... hw73: of those met", most by the start; "not taken" and "could not be kept" small; "the
+least memory free" above ~10 MB; "[limits]" the walk, expected ~20-22 ms; the GPU, expected ~29. Off switches: F360_OREC=0,
+F360_SPRITE_AVG=0, F360_TEX_HOLD, SPURS_JOB_SLOW_LEAVES=4.
+
+**Next limit if those hold: the main thread, ~31-36 ms in crowded frames.** Game code ~24; image 4's 36-45 small jobs ~5; the
+last chain (images 5, 8, 2, 7) ~4-7. Then three GPU passes of one draw at 1280x672, ~8 ms together, of which merging may save ~5.
+
+**Line endings:** the deps' video files are LF; cellSpurs.c and these notes are CRLF. An edit script that wrote CRLF made two
+patches 17,000 lines longer until they were put back.
+
+Staged: E:\Apps\forever360\f360.xex (work/hw73/f360.xex, SHA-1 e987d19a4ea8019c73f1561273ed3312f45abe8e).
+
 ## 2026-12-30: hw72 staged (crowded views: the replay's tables, the game thread's job waits, a pass kept whole; the blue flower)
 
 **The user's run of hw71:** previews, planets, beacons and the sparkle are right. Left: corrupt pixels as the large blue flower

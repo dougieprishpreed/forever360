@@ -565,7 +565,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..987db511 100644
+index f073f327..d8d43dae 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -19,6 +19,7 @@
@@ -1207,7 +1207,7 @@ index f073f327..987db511 100644
 +    const int orec = wdiag && gcm_word_diag_engine_only() && !legacy_state_live && !s_fd_active && !s_fm_on;
      while (s_fifo_getoff != put && budget-- > 0) {
 +        RSX_WHERE(RW_LOOP);   /* forever360 (hw40) */
-+        if (g_rsx_orec_end && orec) {
++        if ((g_rsx_orec_end || s_fifo_getoff == g_rsx_orec_at) && orec) {   /* hw73: and past a word it had to leave */
 +            rsx_orec_walk ow = { .io = s_ea_address_table, .getoff = s_fifo_getoff, .calloff = s_fifo_calloff, .put = put,
 +                                 .last_ring = 0, .budget = budget, .nv309e_sub = s_nv309e.active ? s_nv309e.subch : -1,
 +                                 .x2d = { s_gcm2d.dst_dma, s_gcm2d.color_fmt, s_gcm2d.pitch, s_gcm2d.dst_offset,

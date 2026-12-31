@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..be3e5aa0 100644
+index b09220e2..8faf2aae 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,5112 @@
+@@ -1,3774 +1,5113 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -6843,12 +6843,13 @@ index b09220e2..be3e5aa0 100644
 +extern volatile int g_f360_ab_mode;
 +/* forever360 (hw72): what a worker may take now. The fourth shares its hardware thread with the sound engine, above it:
 + * a job there takes 3 to 4 times as long (hw71: image 2 0.53 ms against 0.17, image 4 0.63 against 0.15), and whoever
-+ * waits for the list waits for it. It leaves the last SPURS_JOB_SLOW_LEAVES jobs (default 4; 0: takes them all) of a
-+ * list, or of the queue, to the others. */
++ * waits for the list waits for it. It leaves the last SPURS_JOB_SLOW_LEAVES jobs (default 12; 0: takes them all) of a
++ * list, or of the queue, to the others. hw73: 12, from 4: in hw72's crowded views its jobs took 0.4 to 0.8 ms against
++ * 0.16 to 0.2 on the others, as long as four other workers take over the last dozen. */
 +static int jc_slow_leaves(void)
 +{
 +    static int v = -1;
-+    if (v < 0) { const char* e = getenv("SPURS_JOB_SLOW_LEAVES"); v = e && *e ? atoi(e) : 4; if (v < 0) v = 0; }
++    if (v < 0) { const char* e = getenv("SPURS_JOB_SLOW_LEAVES"); v = e && *e ? atoi(e) : 12; if (v < 0) v = 0; }
 +    return v;
 +}
 +static inline int jc_may_list(unsigned id) { return s_jcp.next + (id == 4u ? (u32)jc_slow_leaves() : 0u) < s_jcp.count; }
