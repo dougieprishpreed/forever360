@@ -1,0 +1,16 @@
+forever360 (hw76): the layer's own shaders built again with the compiler's wait on the first ALU instruction after a
+fetch (tools/xsdk/patches/0011): depth_back, which puts a depth image back into eDRAM, had it on the second.
+
+diff --git a/src/blit_shaders.c b/src/blit_shaders.c
+index aa34020..015e1d0 100644
+--- a/src/blit_shaders.c
++++ b/src/blit_shaders.c
+@@ -424,7 +424,7 @@ static const uint32_t v4x_depth_back_frag_container[] = {
+ 	0x0004000C, 0x00010001, 0x00010000, 0x00000000, 0x70735F33, 0x5F300078,
+ 	0x6F737400, 0x00000000, 0x0000003C, 0x18000100, 0x00000008, 0x00020000,
+ 	0x00002023, 0x00010007, 0x00000001, 0x00003050, 0x00011002, 0x00001200,
+-	0xC4000000, 0x00082003, 0x00002200, 0x00000000, 0x10081001, 0x1F1FF688,
++	0xC4000000, 0x00022003, 0x00002200, 0x00000000, 0x10081001, 0x1F1FF688,
+ 	0x00004000, 0xC800C000, 0x00000000, 0xE2000000, 0xC801803D, 0x006C6C00,
+ 	0xE2010100,
+ };

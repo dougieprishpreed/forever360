@@ -5,7 +5,8 @@
  *   shader_library <kdp_ps3_os.DAT> <out dir>
  *
  * Writes each distinct program once as <out>/<hash>.<x|y>.hlsl (tools/misses_split.py's form, for tools/hlsl_cache), and
- * index.txt: hash, stage, variant, archive offset, parameters. Fragment variants: as is, and with each alpha test the
+ * index.txt: hash, stage, variant, archive offset, parameters, and for a fragment the id the draw lists give it
+ * (rsx_fp_structural_hash's low word as the console works it out, its counts big-endian: "fp 2F4890A8"). Fragment variants: as is, and with each alpha test the
  * game could ask for (GREATER, GEQUAL, NOTEQUAL; the function comes from each model's material). Vertex variants: as is, and
  * passing the clip w. Game data: never committed. */
 #include <stdio.h>
@@ -23,6 +24,26 @@ static unsigned long long seen[8192];
 static unsigned nseen, nfail, nprog[2];
 static FILE* idx;
 static const char* dir;
+
+static unsigned long long be4(u32 v, unsigned long long h)
+{
+    for (int i = 24; i >= 0; i -= 8) h = (h ^ (u8)(v >> i)) * 1099511628211ull;
+    return h;
+}
+/* rsx_fp_structural_hash (rsx_fp_decompiler.c) on the big-endian console: the draw lists' fp */
+static unsigned console_id(const u8* uc, u32 bytes)
+{
+    unsigned long long h = be4(0x31535046u, 1469598103934665603ull);
+    u32 ni = 0, nc = 0;
+    for (u32 o = 0; o + 16 <= bytes; o += 16) {
+        u32 w[4];
+        for (int k = 0; k < 4; k++) { w[k] = rsx_fp_read_word(uc + o + k * 4); h = (h ^ w[k]) * 1099511628211ull; }
+        ni++;
+        if ((w[1] & 3) == 2 || (w[2] & 3) == 2 || (w[3] & 3) == 2) { nc++; o += 16; }
+        if (w[0] & 1) break;
+    }
+    return (unsigned)be4(nc, be4(ni, h));
+}
 
 static void put(const char* hlsl, int stage, int pass_w, const char* variant, unsigned long long at, const char* params)
 {
@@ -87,6 +108,9 @@ int main(int argc, char** argv)
             const u32 ctrl = 0x400u | (q[19] ? 0u : 0x40u) | (q[20] ? 0xEu : 0u) | (q[21] ? 0x80u : 0u) | (u32)q[18] << 24;
             static const struct { u32 f; const char* n; } al[] = { { 0, "plain" }, { 0x204, "alpha>" }, { 0x206, "alpha>=" }, { 0x205, "alpha!=" } };
             const u8 none[16] = { 0 };
+            if (np + 16 < sizeof params)
+                snprintf(params + np, sizeof params - np, "fp %08X",
+                         console_id(b + uc, usz));
             for (int a = 0; a < 4; a++) {
                 u32 nc = 0;
                 int r = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(b + uc, usz, ctrl, 0, 0, NULL, none, NULL, ps,

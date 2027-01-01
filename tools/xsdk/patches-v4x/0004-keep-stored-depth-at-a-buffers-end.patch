@@ -1,0 +1,16 @@
+forever360 (hw76): the last pass of a command buffer cleared its depth early for the next frame when it began with a depth
+clear, even where it stores the depth. A frame recorded in two command buffers, cut after the pass that clears (the world
+pass, now that its clear is the pass's own), then loaded depth that was gone. Only a depth not stored is cleared early.
+
+--- a/src/queue.c
++++ b/src/queue.c
+@@ -1209,7 +1209,8 @@
+ 	if (!next) {
+ 		*depth = replay->clear_depth;
+ 		*stencil = replay->clear_stencil;
+-		return replay->render_pass->clears_depth;
++		// A stored depth may be loaded by the next command buffer's first pass, a frame recorded in two.
++		return replay->render_pass->clears_depth && !replay->render_pass->stores_depth;
+ 	}
+ 	const Framebuffer *const framebuffer = next->begin.framebuffer;
+ 	*depth = next_clears->depth;

@@ -1,0 +1,40 @@
+forever360 (hw76): the shader compiler puts the wait for a fetch on the first ALU instruction after it. It was on the first
+that needed the result, so plain ALU instructions could run before it in its exec, and on the console such a wait did not
+hold for a slow fetch (a texture drawn much smaller than it is): hw75's black heart beacon, the alpha-tested previews'
+missing pieces. The shader bundle (work/make_pack_hw76.sh) must be rebuilt with it.
+
+diff --git a/src/xsc_program.c b/src/xsc_program.c
+index c7c00ff..e401512 100644
+--- a/src/xsc_program.c
++++ b/src/xsc_program.c
+@@ -454,6 +454,20 @@ static bool run_waits(const XscProgram *p, const XscStage *stage, XscOp *const *
+ 	return false;
+ }
+ 
++// forever360 (hw76): the first ALU instruction after a fetch is the one that waits, whatever it reads. Left to the first
++// that needed the fetch's result, plain ALU instructions ran before it in its exec ("F | ....S." by sequence bits), and
++// on the console such a wait did not hold for a slow fetch: a heart's beacon drawn small read its texel as 0 (black, its
++// alpha, read six instructions later, right) and alpha-tested previews lost 64-pixel groups. Every program that drew
++// right has the wait first after its fetches, and Microsoft's compiler puts one nowhere else (the 77 programs read).
++static bool fetch_outstanding(const uint8_t written[XSC_TEMPS])
++{
++	for (size_t t = 0; t < XSC_TEMPS; t++) {
++		if (written[t] & XSC_WRITTEN_FETCH)
++			return true;
++	}
++	return false;
++}
++
+ static CfEntry exec_entry(
+ 	const XscProgram *p, const XscStage *stage, const Chunk *chunk, bool last, uint8_t written[XSC_TEMPS])
+ {
+@@ -469,8 +483,7 @@ static CfEntry exec_entry(
+ 		const bool run_start = state_fetch(op) && !(before && state_fetch(before));
+ 		const bool waits = (run_start && run_waits(p, stage, chunk->ops + k, written)) ||
+ 			(op->is_fetch ? any_written(written, uses, use_count, XSC_WRITTEN_ANY)
+-						  : any_written(written, uses, use_count, XSC_WRITTEN_FETCH) ||
+-						any_written(written, defs, def_count, XSC_WRITTEN_FETCH));
++						  : fetch_outstanding(written));
+ 		if (waits) {
+ 			seq |= (int64_t)2 << (2 * k);
+ 			memset(written, 0, XSC_TEMPS);

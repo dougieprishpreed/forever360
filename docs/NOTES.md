@@ -2,6 +2,60 @@
 
 Newest first.
 
+## 2027-01-01: hw76 staged (hidden pixels skipped, the last copy left out, letters, the compiler's wait for textures)
+
+**The user's run of hw75:** both test levels. Sound perfect, stars and spiral right, no magenta. "Performance is great now on these test
+levels", but it clogs up when many small objects are picked up quickly by a large katamari, and at the first level's end. Still wrong:
+the heart beacon of the outdoor level is black (the indoor one purple), previews and the balloons on the map's side miss pieces, the
+rainbow is slow (its sound less far off). Wall cut-outs not tried. Seen by the user: the rainbow was at full speed before the builds that
+fixed the blue flower.
+
+**hw75's numbers** (work/hw76/console/f360.log; 29 windows of play, 427-1,445 draws): 28.9 ms + 7.1 us x draws, so 34.6 ms (28.9 fps) at
+800 draws, 36.0 (27.8) at 1,000, 37.4 (26.7) at 1,200. hw74: 38.1, 41.7, 45.3. Most windows of play have 88-100% of their frames at 2
+vblanks; no block of sound was late. At about 1,050 draws: walk 20-22 ms, t1's code 18-26, flag waits 2.3, backend 14-17, GPU 26-28.
+The GPU is now the nearest limit, and the second level's end (1,500-1,800 draws) has walk 33.7, backend 31.2, GPU 39.9.
+
+**Hidden pixels.** The Xenos skips a hidden pixel before its fragment program only through its hierarchical depth buffer, which bounds
+the depth only after a resolve that clears all of it. Since hw19 the game's depth clear was a quad inside the pass, so the buffer was never
+on: both world passes shaded every hidden pixel (8.2 and 3.2-7.2 ms of the GPU in a traced frame).
+
+- The world pass clears its depth as it begins (VK_LD_DEPTH, rsx_vulkan_backend.c). F360_DEPTH_LOAD_CLEAR=0: as before.
+- xsdk patch 0012: the buffer is kept while other tiles are drawn to (the blur passes), so the second world pass has it too.
+- vulkan4xenon patch 0004: a command buffer's last pass no longer clears early a depth it stores.
+- "flips N: hidden pixels (hw76)" counts the clears and the depth states with and without the buffer.
+
+**Copies.**
+
+- The frame's last draw copies the finished picture to the display buffer, mixed with a colour when the game fades. With no fade it is a
+  plain copy (1.7 ms): it is held back and the picture's own target presented (eng_lc_hold, rsx_draw_engine.c). Anything but the flip
+  coming next has it drawn after all. F360_LAST_COPY=1: always drawn.
+- A blend of one and zero is no blending for the first draw that covers a target, and the present no longer clears what it covers:
+  about 0.5-0.75 ms.
+
+**Letters.** Each name that pops up adds letters to a 1 MB texture, which was hashed, copied and made again whole each time: the slowdown
+after many quick pick-ups. Only the changed rows are sent now. F360_TEX_ROWS=0: as before; 2: compared (2,534 comparisons on the PC, no page missed).
+
+**The black beacon and the previews' missing pieces (not confirmed on the console yet).** xsc put the wait for a texture read on the first
+instruction that needs it, with plain ones before it in the same clause. 77 programs had that, the beacon's and the alpha-tested previews'
+among them. xsdk patch 0011 and vulkan4xenon patch 0003 put it on the first instruction after the read, and the shader bundle is made
+again. hw74's second drawing of the previews is gone: it had not helped.
+
+**The rainbow.** It is drawn in the second world pass as point-sampled, clamped sprites. hw71 smoothed every such sprite for the flower,
+the rainbow's too; now only the interface's vertex program is. By the logs the rainbow never ran at full speed from hw70 on:
+
+| | hw70 | hw71 | hw72 | hw73 | hw74 | hw75 |
+|---|---|---|---|---|---|---|
+| frames a second at the first level's end | 12-13.5 | 19.3 | 6-8.5 | 12-14 | 18-19 | 24-28 |
+| its pass, ms of the GPU | 13.5 | 7.9 | 87 | 12.0 | 10-12 | 8.8 |
+
+hw72's sixteen reads a pixel were the flower fix that did slow it, and went in hw73. Logs before hw70 were not compared.
+
+**Checked:** hidden runs into a level on the PC: the last copy left out in every frame (300 of 300 a window, none drawn late), the depth cleared by
+its pass once a frame, the picture right. Nothing of hw76 has run on a console yet.
+
+**To look at on the console:** both RoboKing levels; previews and balloons, the outdoor beacon from afar, name pop-ups when much is picked up
+quickly, the rainbow, a wall in front of the katamari.
+
 ## 2027-01-01: hw75 staged (the sound waits for its blocks, native sound loops and matrix jobs, one-copy textures, magenta; 360convert)
 
 **The user's run of hw74:** both test levels. The doors no longer slow the level down; the spiral's corrupted pixels are gone. Not yet 30
