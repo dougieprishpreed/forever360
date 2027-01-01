@@ -2,6 +2,38 @@
 
 Newest first.
 
+## 2027-01-01: hw78 staged (the blue flower grows and shrinks without a stall, the interface's letters checked whole)
+
+**The user's run of hw77:** "All of the fixes are confirmed." Left: a tiny hitch as the blue flower is about to disappear, which they would like
+gone, its growing and shrinking continuous; the level select's text still flickers or changes slightly.
+
+**hw77's numbers** (work/hw78/console): 32.2 ms + 0.2 us x draws, 32.3 ms (31.0 fps) at 800 draws and 32.4 at 1,200, 26 windows of 478-1,258
+draws. Nearly every 10 s of play has 98-100% of its flips at 2 vblanks; the worst 83% (1,060 draws), 88%, 90%. 4 vblanks or more: 0-2%. Busy a
+frame in play: game code 19-26.5 ms, walk 4.5-21, backend 1-21, sound 7-17.5, flag waits 1-3.
+
+**The flower's hitch.** It is two 880x880 DXT3 textures, 25 pixels wide at first, 2,493 at most, 42 at last (F360_SPRITE_LOG=2 traces every
+interface sprite's size). Drawn small it reads reduced copies (hw74). Those were made all at once in the frame that first needed them, each texture
+decoded whole and halved five times on the walk's thread, and given back after 120 frames without use, so the closing made them again: 168 ms
+without a new picture as it opens, ~100 as it closes. Now (rsx_draw_engine.c, sps_*):
+- Each DXT block is averaged straight into one texel (the sum of its texels' two-bit weights says where between its two colours the average lies; no
+  palette, no loop for a block of one alpha). That is the copy a quarter the size; the smaller ones are halved from it.
+- The half-size copy is made over the next frames, 12,000 blocks a frame, and sent to the backend in a frame of its own; the quarter-size one
+  stands in for it till then. The flower needs it in its ninth frame, and has it in its sixth or seventh.
+- Copies stay while their texture is drawn, so the closing makes nothing. No memory for the half-size one: done without for 1,800 frames.
+- Against the old way on random blocks (DXT1, 3, 5): at most 1 of 255 apart halved once, 3 halved twice.
+
+**The level select's letters.** A string's letters are six vertices each in one array, rewritten in place. Kept in the geometry heap, an array over
+256 bytes was looked at one word of eight a frame and whole every 64 frames: a changed letter showed the old one for up to 8 frames, and where
+none of the eight words changed, for up to 64. Arrays drawn without a depth test (the interface's), up to 8 KB, are now looked at whole each
+frame: 6 KB a frame in the level select. The PC run found 2 there that the eight words had missed. Letters added to the font's texture after a
+frame's first look at it: none in 4,000 later draws (F360_TEX_ROWS=2, PC builds only), so that is not a cause there.
+
+**Log:** "(hw74) small sprites ... copies made N in X ms, the most at once Y ms (hw78)"; "[orec] ... (hw78) the interface's arrays looked at whole
+... changed where the eight words had not".
+
+**PC:** compiled, one hidden run to a level, no errors. Not seen on the console yet. Staged XEX SHA-256
+3b869265a326f6339d49589500b402704ca814b0b152b9ada1362d00fe0925ca.
+
 ## 2027-01-01: hw77 staged (vertex values linked, the twice-a-second stall, green flashes, result screens, walls, draw distance)
 
 **The user's two runs of hw76:** "I can declare the game fully playable". Performance very good but for the late game when large. Still wrong:
