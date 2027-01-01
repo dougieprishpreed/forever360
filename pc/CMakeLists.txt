@@ -168,6 +168,12 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
     set(PS3RECOMP_SPU_EXTRA_FUNCS
         "spu_8b9c69a04641ce1b99867f5c51a48ce5800415a63482433f5f70f9fd7a748cef=0x14E20,0x7D70,0x8800,0x8B88,0x8D98,0x8E98,0x8EF8,0x8F78,0x8FF0,0x91F8,0x93C8")
     ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${PORT_SPU_INPUTS})
+    # hw75: the sound engine as the console builds it (work/spu_elf: its loops handed to f360_native_sound.c)
+    set(_snd "spu_8b9c69a04641ce1b99867f5c51a48ce5800415a63482433f5f70f9fd7a748cef/spu_recomp.c")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu_elf/${_snd}")
+        list(FILTER SPU_GENERATED_SOURCES EXCLUDE REGEX "spu_8b9c[0-9a-f]*/spu_recomp[.]c$")
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../work/spu_elf/${_snd}")
+    endif()
     list(APPEND SPU_SOURCES ${SPU_GENERATED_SOURCES}
          "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
 elseif(PORT_ENABLE_SPU)
@@ -207,6 +213,7 @@ if(PORT_ENABLE_SPU AND F360_JOB_SOURCES AND EXISTS "${F360_SPU_JOBS_DIR}/spu_job
     list(APPEND SPU_SOURCES ${F360_JOB_SOURCES} "${F360_SPU_JOBS_DIR}/spu_jobs.c")
     # hw56b: native versions of the jobs' hottest lifted functions (tools/native_jobs.py renames those it replaces)
     list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../console/native/f360_native_jobs.c")
+    list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../console/native/f360_native_sound.c")   # hw75: the sound engine's
     if(NOT "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c" IN_LIST SPU_SOURCES)
         list(APPEND SPU_SOURCES "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
     endif()

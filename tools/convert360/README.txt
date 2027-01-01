@@ -6,7 +6,8 @@ This prepares your own copy of Katamari Forever (PS3, North American release BLU
 What you need
 - The f360.xex you built.
 - Your disc dump of the game: the whole PS3_GAME folder.
-- The EBOOT.elf your build used, or RPCS3 to make one.
+- The EBOOT.elf your build used, if you have it. Without it, 360convert needs the internet once (37 MB), or the RPCS3
+  you already have.
 - Free space: about 2 GB for English only, about 4 GB for all languages.
 
 Steps
@@ -16,8 +17,9 @@ Steps
 2. Run 360convert.cmd and choose EBOOT.BIN in your game's PS3_GAME\USRDIR folder. (Or drop EBOOT.BIN on
    360convert.cmd.)
 3. Choose the movies: English only, or all languages (English, French, Italian and Spanish).
-4. If it can't find an EBOOT.elf in the forever360 folder or beside EBOOT.BIN, it asks for rpcs3.exe and has RPCS3
-   decrypt a copy.
+4. If it can't find an EBOOT.elf in the forever360 folder or beside EBOOT.BIN, press Enter to let it download RPCS3
+   from its official releases. RPCS3 decrypts a copy of EBOOT.BIN, and 360convert deletes it again. Or type 2 and
+   choose the rpcs3.exe you have.
 5. When it's done, copy the forever360 folder to your console's drive, for example as Apps\forever360, and start
    f360.xex.
 

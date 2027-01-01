@@ -1,8 +1,8 @@
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index b09220e2..308a24af 100644
+index b09220e2..3865382a 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -1,3774 +1,5181 @@
+@@ -1,3774 +1,5268 @@
 -/*
 - * ps3recomp - cellSpurs HLE implementation
 - *
@@ -3793,6 +3793,7 @@ index b09220e2..308a24af 100644
 +#include "../../runtime/platform/win32_compat.h"
 +#include "../../runtime/ps3_log.h"
 +#include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
++#include "spu_coherency.h"  /* forever360 (hw75): spu_coh_watch */
 +#include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 +#include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 +#include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
@@ -6203,6 +6204,7 @@ index b09220e2..308a24af 100644
 + * rest the walker's wake, a worker's wake and this thread's own: ~12 of the frame's 66 ms. */
 +static int jc_take_walk(void);
 +static void jc_flag_wait_from(void);
++static void jc_main_waits(int on);   /* hw75 */
 +s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
 +                           u32 mode)
 +{
@@ -6223,6 +6225,8 @@ index b09220e2..308a24af 100644
 +        if (mode == CELL_SPURS_EVENT_FLAG_AND ? (now & pattern) == pattern : (now & pattern) != 0) break;
 +        if (!jc_take_walk()) break;
 +    }
++    { const u16 now = vm_read16(ea + EF_EVENTS);
++      if (!(mode == CELL_SPURS_EVENT_FLAG_AND ? (now & pattern) == pattern : (now & pattern) != 0)) jc_main_waits(1); }
 +
 +    ef_lock(sync);
 +
@@ -6275,6 +6279,7 @@ index b09220e2..308a24af 100644
 +        }
 +    }
 +
++    jc_main_waits(0);
 +    __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
 +    ef_wait_stats(ea, ef_t0.QuadPart);
 +    ef_account(ea, ef_t0.QuadPart, waits);   /* hw68 */
@@ -6662,13 +6667,22 @@ index b09220e2..308a24af 100644
 +    s_jc_efset_not++;
 +    return 0;
 +}
-+/* forever360 (hw70): a title's own code for a whole job of the binary g_spurs_job_native_bin (console/native/
-+ * f360_native_jobs.c): 1 when it ran the job, 0 when it leaves it to the job's binary. Katamari Forever's image 1, the
-+ * skinning of one mesh part: ~310 jobs a frame at ~90 us each on the console, most of it setting the local store up,
-+ * copying in and out and handing the job to a worker (hw69). */
-+int (*g_spurs_job_native)(u32 job_ea, const u8* desc, u32 size_desc) = 0;
++/* forever360 (hw70): a title's own code for whole jobs of some binaries (console/native/f360_native_jobs.c): 1 when it ran
++ * the job, 0 when it leaves it to the job's binary. Katamari Forever's image 1, the skinning of one mesh part: ~310 jobs a
++ * frame at ~90 us each on the console, most of it setting the local store up, copying in and out and handing the job to a
++ * worker (hw69). hw75: several binaries, for the jobs that build matrices. */
++typedef int (*spurs_job_native_fn)(u32 job_ea, const u8* desc, u32 size_desc);
++enum { JN_BINS = 6 };
++spurs_job_native_fn g_spurs_job_natives[JN_BINS] = { 0 };
++u32 g_spurs_job_native_bins[JN_BINS] = { 0 };   /* up to the first 0 */
 +void (*g_spurs_job_native_report)(void) = 0;
-+u32 g_spurs_job_native_bin = 0;
++static inline spurs_job_native_fn jn_of(u32 ea_bin)
++{
++    for (int i = 0; i < JN_BINS && g_spurs_job_native_bins[i]; i++)
++        if (g_spurs_job_native_bins[i] == ea_bin) return g_spurs_job_natives[i];
++    return 0;
++}
++static inline spurs_job_native_fn jn_job(u32 job_ea) { return jn_of(vm_read32(job_ea + 4u) & ~7u); }
 +extern void f360_spurs_native_init(void) __attribute__((weak));   /* sets them */
 +/* forever360 (hw74): and one so short that whoever walks the chain runs it at once, a list of one or a JOB command, before it
 + * is weighed for the workers: image 4, a line against a mesh's ~17 triangles, ~45 a frame, each one waited for. */
@@ -6681,7 +6695,8 @@ index b09220e2..308a24af 100644
 +}
 +static int jc_native(u32 ea_bin, u32 job_ea, const u8* hd, u32 size_desc)
 +{
-+    return ea_bin == g_spurs_job_native_bin && g_spurs_job_native && g_spurs_job_native(job_ea, hd, size_desc);
++    const spurs_job_native_fn f = jn_of(ea_bin);
++    return f && f(job_ea, hd, size_desc);
 +}
 +static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc)
 +{
@@ -6774,6 +6789,7 @@ index b09220e2..308a24af 100644
 +} s_jps;
 +static unsigned long long s_jps_calls, s_jps_parts, s_jps_by_others, s_jps_refused;
 +static int s_jcp_workers = -1;
++static unsigned long long s_jcp_main_took;   /* hw75: below */
 +static u32 s_jca_bins[JC_ASYNC_BINS];
 +static int s_jca_nbins = -1;
 +
@@ -6832,9 +6848,11 @@ index b09220e2..308a24af 100644
 +        if (s_jw_last > 0.0)
 +            fprintf(stderr, "[jobprof] the chain's walker waited: at a SYNC for the jobs sent off %u times, %.2f s "
 +                    "(woken %.1f ms after the last finished, in all); at a list's end %u times, %.2f s (woken %.1f ms "
-+                    "after); it %s a list's jobs these 10 s; at SYNCs it ran %u queued jobs itself, %.2f s\n",
++                    "after); it %s a list's jobs these 10 s; at SYNCs it ran %u queued jobs itself, %.2f s; beside the "
++                    "waiting main thread %llu (hw75)\n",
 +                    s_jw_n[0], s_jw_t[0], s_jw_wake[0] * 1e3, s_jw_n[1], s_jw_t[1], s_jw_wake[1] * 1e3,
-+                    s_jw_walker_takes ? "took" : "left the workers", s_jw_take_n, s_jw_take_t);
++                    s_jw_walker_takes ? "took" : "left the workers", s_jw_take_n, s_jw_take_t, s_jcp_main_took);
++        s_jcp_main_took = 0;
 +        /* forever360 (hw49): the A/B's turn. hw50: only once 2400 frames are past (the first level's play): hw49's
 +         * load froze the console 5 s after the first turn to "leave" (its cause not found), and a load ran as hw48's. */
 +        if (s_jw_walker_mode == 2)
@@ -6863,21 +6881,62 @@ index b09220e2..308a24af 100644
 +}
 +static inline int jc_may_list(unsigned id) { return s_jcp.next + (id == 4u ? (u32)jc_slow_leaves() : 0u) < s_jcp.count; }
 +static inline int jc_may_queue(unsigned id) { return s_jcp.a_tail - s_jcp.a_head > (id == 4u ? (u32)jc_slow_leaves() : 0u); }
++/* forever360 (hw75): a worker is not interrupted in a job, nor with the pool's lock. They ran below everything else on
++ * their hardware threads (-2): hw74's main thread spent 121 s of the run in flag waits, most of it behind a list whose
++ * last job belonged to a worker the backend's thread, the sound engine or the game had stopped for milliseconds. They
++ * run above those now (rehost_xsdk.c): a job is 0.05 to 0.3 ms. The one on the main thread's hardware thread takes
++ * work only while the main thread waits for a flag (s_jcp_main_waits), so it takes nothing from it; what it is woken
++ * for and may not take it passes on. Work wakes as many workers as it has pieces, that one first. */
++static CONDITION_VARIABLE s_jcp_gate = CONDITION_VARIABLE_INIT;
++static volatile int s_jcp_gated, s_jcp_gate_asleep, s_jcp_main_waits;
++static unsigned long long s_jcp_main_took;   /* jobs and parts run beside the waiting main thread */
++static inline int jc_pool_work(void) { return s_jcp.next < s_jcp.count || s_jcp.a_tail != s_jcp.a_head || (s_jps.fn && s_jps.next < s_jps.count); }
++static void jc_pool_wake(u32 n)   /* s_jcp.lock held */
++{
++    if (n && s_jcp_gate_asleep && s_jcp_main_waits) { WakeConditionVariable(&s_jcp_gate); n--; }
++    if (n > 1u) WakeAllConditionVariable(&s_jcp.work);
++    else if (n) WakeConditionVariable(&s_jcp.work);
++}
++#if defined(F360_XSDK)
++extern unsigned f360_hw_now(void);
++#else
++static inline unsigned f360_hw_now(void) { return 0u; }
++#endif
++static void jc_main_waits(int on)   /* the calling thread starts, or ends, a wait for an event flag */
++{
++    if (!s_jcp_gated || f360_hw_now() != 0u) return;
++    if (!on) { s_jcp_main_waits = 0; return; }
++    AcquireSRWLockExclusive(&s_jcp.lock);
++    s_jcp_main_waits = 1;
++    if (s_jcp_gate_asleep && jc_pool_work()) WakeConditionVariable(&s_jcp_gate);
++    ReleaseSRWLockExclusive(&s_jcp.lock);
++}
 +static DWORD WINAPI jc_pool_worker(LPVOID p)
 +{
 +    const unsigned id = (unsigned)(uintptr_t)p;
++    int gated = 0;
 +#if defined(F360_XSDK)
 +    extern unsigned f360_thread_place_hw(unsigned role);
-+    (void)f360_thread_place_hw(6u);   /* F360_HW_JOB; first, before any SPU run's setjmp */
++    gated = f360_thread_place_hw(6u) == 0u;   /* F360_HW_JOB; first, before any SPU run's setjmp */
++#else
++    { const char* e = getenv("SPURS_JOB_GATE"); gated = e && *e == '1' && id == 1u; }   /* the PC's tests */
 +#endif
++    if (gated) s_jcp_gated = 1;
 +    ps3_thread_name("spurs job %u", id);
 +    { extern void spurs_job_set_spu_num(uint32_t n); spurs_job_set_spu_num(id); }
 +    { extern void spu_stack_track_self(void); spu_stack_track_self(); }   /* its depth at exit, on the test host */
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    for (;;) {
 +        /* hw59's A/B sat this worker out in mode 2 on the main thread's core: the same frame rate either way (hw60) */
-+        while (!(jc_may_list(id) || jc_may_queue(id) || (id != 4u && s_jps.fn && s_jps.next < s_jps.count)))
-+            SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
++        for (;;) {
++            const int any = jc_may_list(id) || jc_may_queue(id) || (id != 4u && s_jps.fn && s_jps.next < s_jps.count);
++            if (!gated) { if (any) break; SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0); continue; }
++            if (any && s_jcp_main_waits) { s_jcp_main_took++; break; }
++            if (any) WakeConditionVariable(&s_jcp.work);
++            s_jcp_gate_asleep = 1;
++            SleepConditionVariableSRW(&s_jcp_gate, &s_jcp.lock, INFINITE, 0);
++            s_jcp_gate_asleep = 0;
++        }
 +        if (id != 4u && s_jps.fn && s_jps.next < s_jps.count) {   /* forever360 (hw62): a part of a job another runner shares */
 +            const u32 k = s_jps.next++;
 +            void (*const fn)(void*, unsigned) = s_jps.fn;
@@ -6922,7 +6981,7 @@ index b09220e2..308a24af 100644
 +    s_jps.fn = fn; s_jps.arg = arg; s_jps.count = count; s_jps.next = 0; s_jps.finished = 0;
 +    s_jps_calls++;
 +    s_jps_parts += count;
-+    WakeAllConditionVariable(&s_jcp.work);
++    jc_pool_wake(count - 1u);
 +    while (s_jps.next < s_jps.count) {
 +        const u32 k = s_jps.next++;
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
@@ -6976,8 +7035,9 @@ index b09220e2..308a24af 100644
 +    /* forever360 (hw27): every idle worker, not one. The one woken can be the worker on the game's threads' hardware
 +     * thread (priority -2 under them): hw26's stop had a job queued (head 235, tail 236) and no runner in a job while
 +     * hardware thread 1 was taken by a priority-0 thread, and a busy frame there leaves the job waiting the same way.
-+     * The first worker to run takes it; the rest find the queue empty and sleep again. */
-+    WakeAllConditionVariable(&s_jcp.work);
++     * The first worker to run takes it; the rest find the queue empty and sleep again. hw75: one again: no worker is
++     * under the game's threads any more (jc_pool_worker). */
++    jc_pool_wake(1u);
 +    ReleaseSRWLockExclusive(&s_jcp.lock);
 +    return 1;
 +}
@@ -7092,7 +7152,8 @@ index b09220e2..308a24af 100644
 +    for (u32 i = k * JN_PART; i < e; i++) {
 +        const u32 ea = j->arr + i * j->stride;
 +        if (i + 1u < e) __builtin_prefetch(vm_base + ea + j->stride);
-+        j->left[i] = (u8)!g_spurs_job_native(ea, vm_base + ea, j->stride);
++        const spurs_job_native_fn f = jn_job(ea);
++        j->left[i] = (u8)!(f && f(ea, vm_base + ea, j->stride));
 +    }
 +}
 +static int jn_parallel(void)
@@ -7108,7 +7169,7 @@ index b09220e2..308a24af 100644
 +    if (!n) return;
 +    /* forever360 (hw23): the game sends images 5 and 4 as lists of one job: SPURS_JOB_ASYNC's binaries go off
 +     * beside the walk there too. hw72: not the last one before a SYNC (last), which the walk would wait for at once. */
-+    if (n == 1 && !last && jc_async_eligible(arr) && jc_async_submit(arr, first_idx, stride)) return;
++    if (n == 1 && !last && !jn_job(arr) && jc_async_eligible(arr) && jc_async_submit(arr, first_idx, stride)) return;
 +    { static volatile long once;
 +      if (!once && _InterlockedCompareExchange(&once, 1, 0) == 0 && f360_spurs_native_init) f360_spurs_native_init(); }
 +    { static int told = -1;   /* PC tests, F360_LIST_TELL=1: which jobs the lists hold */
@@ -7120,9 +7181,9 @@ index b09220e2..308a24af 100644
 +      } }
 +    /* forever360 (hw70): the jobs a title runs itself, here and now, up to the first that is another's: each takes less
 +     * time than handing it over does */
-+    if (n >= 3u * JN_PART && g_spurs_job_native && jn_parallel()) {   /* hw72: in parts, above */
++    if (n >= 3u * JN_PART && jn_parallel()) {   /* hw72: in parts, above */
 +        u32 m = 0;
-+        while (m < n && m < JN_MAX && (vm_read32(arr + m * stride + 4u) & ~7u) == g_spurs_job_native_bin) m++;
++        while (m < n && m < JN_MAX && jn_job(arr + m * stride)) m++;
 +        if (m >= 3u * JN_PART) {
 +            jn_t j;
 +            j.arr = arr; j.stride = stride; j.n = m;
@@ -7133,8 +7194,9 @@ index b09220e2..308a24af 100644
 +            }
 +        }
 +    }
-+    while (n && g_spurs_job_native && (vm_read32(arr + 4u) & ~7u) == g_spurs_job_native_bin &&
-+           g_spurs_job_native(arr, vm_base + arr, stride)) {
++    while (n) {
++        const spurs_job_native_fn f = jn_job(arr);
++        if (!f || !f(arr, vm_base + arr, stride)) break;
 +        arr += stride; first_idx++; n--;
 +    }
 +    if (!n) return;
@@ -7147,7 +7209,7 @@ index b09220e2..308a24af 100644
 +    AcquireSRWLockExclusive(&s_jcp.lock);
 +    s_jcp.base = arr; s_jcp.stride = stride; s_jcp.first_idx = first_idx;
 +    s_jcp.next = 0; s_jcp.finished = 0; s_jcp.count = n;
-+    WakeAllConditionVariable(&s_jcp.work);
++    jc_pool_wake(takes ? n - 1u : n);
 +    while (takes && s_jcp.next < s_jcp.count) {   /* the walker takes jobs too (hw49: unless the A/B's turn says not) */
 +        const u32 k = s_jcp.next++;
 +        ReleaseSRWLockExclusive(&s_jcp.lock);
@@ -8497,8 +8559,25 @@ index b09220e2..308a24af 100644
 + * is the index modulo W3, the element size at +0x10 and the buffer at +0x18. A producer task blocked on a full ring
 + * waits in the same +0x20 waiter group Push wakes consumers from, so a pop wakes one the same way. Blocking pops
 + * poll: the SPU producer runs on its own host thread and advances W1 in guest memory. */
++/* forever360 (hw75): a blocked pop sleeps until the SPU writes the queue's line (spu_coherency.h's watch). It looked
++ * again each 1 ms, 1 to 2 on the console: the sound engine's thread pops twice a round of 10.67 ms, the heavy one of
++ * which its work alone nearly filled in hw74's crowded level. */
++static SRWLOCK s_sq_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_sq_cv = CONDITION_VARIABLE_INIT;
++static volatile u32 s_sq_writes;
++static void sq_written(void* unused)   /* under the lock-line lock */
++{
++    (void)unused;
++    AcquireSRWLockExclusive(&s_sq_lock);
++    s_sq_writes++;
++    WakeAllConditionVariable(&s_sq_cv);
++    ReleaseSRWLockExclusive(&s_sq_lock);
++}
 +s32 cellSpursQueuePopBody(u64 queue_ea, u64 buffer_ea, u32 isPeek, u32 isBlocking)
 +{
++    spu_coh_watch watch;
++    int watching = 0;
++    u32 seen = 0;
 +    if (!queue_ea || !buffer_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 +    if (queue_ea & 0x7F)         return CELL_SPURS_TASK_ERROR_ALIGN;
 +
@@ -8520,6 +8599,7 @@ index b09220e2..308a24af 100644
 +        /* A negative W1 is a push still in progress: its element isn't there yet. */
 +        if (n > 0 && !(w1 < 0 && n == 1)) {
 +            uint32_t slot = (uint32_t)(pop % mod);
++            if (watching) { spu_lockline_lock(); spu_coh_watch_remove(&watch); spu_lockline_unlock(); watching = 0; }
 +            memcpy(vm_base + (uint32_t)buffer_ea, vm_base + buf + (size_t)slot * sz, sz);
 +            if (!isPeek) {
 +                vm_write32(q + 0x00, (uint32_t)((pop + 1) % (2 * mod)));
@@ -8574,12 +8654,19 @@ index b09220e2..308a24af 100644
 +            return CELL_OK;
 +        }
 +        if (!isBlocking) return CELL_SPURS_TASK_ERROR_AGAIN;
-+        /* Back off from a busy spin after the first few checks; 1 ms is well inside a frame. */
-+#ifdef _WIN32
-+        Sleep(++spins < 64 ? 0 : 1);
-+#else
-+        usleep(++spins < 64 ? 0 : 1000);
-+#endif
++        if (!watching) {   /* then one more look: the write may have come before the watch */
++            spu_lockline_lock();
++            spu_coh_watch_add(&watch, q, sq_written, NULL);
++            spu_lockline_unlock();
++            watching = 1;
++            seen = s_sq_writes;
++            continue;
++        }
++        AcquireSRWLockExclusive(&s_sq_lock);
++        if (s_sq_writes == seen) (void)SleepConditionVariableSRW(&s_sq_cv, &s_sq_lock, 4, 0);   /* 4 ms: in case */
++        seen = s_sq_writes;
++        ReleaseSRWLockExclusive(&s_sq_lock);
++        spins++;
 +    }
 +}
 +

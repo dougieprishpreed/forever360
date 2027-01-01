@@ -582,7 +582,13 @@ unsigned f360_thread_place_hw(unsigned role)
      * of 20 ms (xsdk docs/GUIDE.md, Threads), and worker 2 shares 1 with the game's own threads: its render thread
      * (t11), which does the per-frame "finish" the main thread waits for (hw22: 14-26% of the main thread), woke
      * into a busy worker's turn. A worker yields to them now; on 3 it shares with nothing. */
-    if (role == F360_HW_JOB) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, NULL);
+    /* hw75: above them instead: a job is short, and a worker stopped in one holds up whoever waits for its list
+     * (cellSpurs.c jc_pool_worker). Not beside the sound engine, where it stays under it. F360_JOB_PRIO=-2: as before. */
+    if (role == F360_HW_JOB) {
+        const char* e = getenv("F360_JOB_PRIO");
+        (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, hw == 5u ? -2 : e && *e ? atoi(e) : 1, NULL);
+    }
+    if (role == F360_HW_AUDIO) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 2, NULL);   /* hw75: the mixer, above the worker there */
     if (role == F360_HW_CHAIN) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -1, NULL);   /* hw60 */
     f360_watch_register("role", role);
     /* the stack's alignment too: GCC keeps vector spills at r1 + 16n (the SPU helpers' VMX forms spill a lot) */
@@ -590,6 +596,23 @@ unsigned f360_thread_place_hw(unsigned role)
         xsdk_log_write("[rehost] thread (role %u) to hardware thread %u: status 0x%08X, stack %% 16 = %u", role, hw,
                        (unsigned)st, (unsigned)((uintptr_t)__builtin_frame_address(0) & 15u));
     return hw;
+}
+
+unsigned f360_hw_now(void) { return xsdk_thread_hardware_thread(); }   /* hw75 */
+
+/* hw75: a guest thread's priority among the game's threads on hardware thread 1. They all ran at 0, whatever the game gave
+ * them, and two at one priority take turns of 20 ms: the sound engine's thread (the game's 400; it has 5.33 ms a block)
+ * could wait out a turn of the render thread's (1001). The sound's own first, the job worker and the decoders next
+ * (they work for milliseconds at a time, so they stay under the mixing threads, though the game gives them 0), the
+ * rest as before. */
+void f360_guest_priority(int prio, const char* name)
+{
+    const int dec = name && (strstr(name, "Decoder") || strstr(name, "CnuSound"));
+    const int p = dec ? 1 : prio <= 500 && name && (strstr(name, "bnus") || strstr(name, "surMixer")) ? 2 : 0;
+    if (!p) return;
+    (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, p, NULL);
+    static volatile uint32_t told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 12u) xsdk_log_write("[rehost] guest thread %s (the game's priority %d) at %d", name, prio, p);
 }
 
 /* hw62: the backend's worker's hardware thread outside the A/B's mode 2 (F360_BE_HW, else 3), and a move made from the

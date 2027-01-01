@@ -91,7 +91,7 @@ static const char* const k_f360_env_defaults[][2] = {
      * many a second as at 31) go beside the walk, and each frame's lists (images 1, 2, 7, 8) split four ways.
      * hw56b: 4, the fourth on 5 (the SPU threads'), below them: hw55's walker waited for jobs 41% of the time, and
      * the reverb's impulse cut to 250 ms (F360_REVERB_MS) leaves the sound engine much of 5. 3 puts it back. */
-    { "SPURS_JOB_WORKERS", "4" },
+    { "SPURS_JOB_WORKERS", "3" },   /* hw75: none beside the sound engine */
     /* cellAvconfExt.c: the audio output a stereo TV's (LPCM 2 ch, as a PS3 on one reports it). hw21's game opened
      * an 8-channel port for the 7.1 it was offered, which the console folds to stereo anyway, and its SPU sound
      * engine processed all eight channels: a whole hardware thread, falling behind (the distorted sound). */

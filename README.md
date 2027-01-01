@@ -42,7 +42,7 @@ If it stops partway, run it again: it keeps what is done.
 
 **Languages:** each language's movies are in their own folder under `disc\PS3_GAME\USRDIR\Movie`: `OsEn` (English), `OsFr` (French), `OsIt` (Italian) and `OsSp` (Spanish). You can delete the ones you don't use. For Spanish alone, keep `OsSp` and delete the other three. Keep `OPENING.pam` and `OPENING.mpg`: the opening plays in every language.
 
-**The decrypted program:** `EBOOT.BIN` is encrypted, and 360convert holds no keys. It uses the `EBOOT.elf` you made for your build, from the `forever360` folder or from beside `EBOOT.BIN`. Without one, it asks for `rpcs3.exe` and has RPCS3 decrypt a copy.
+**The decrypted program:** `EBOOT.BIN` is encrypted, and 360convert holds no keys. It uses the `EBOOT.elf` you made for your build, from the `forever360` folder or from beside `EBOOT.BIN`. Without one, it offers to download RPCS3 from its official releases (37 MB), has it decrypt a copy, and deletes it again. You can also choose the `rpcs3.exe` you have.
 
 360convert is plain Python: the official Python from python.org, FFmpeg, and the converter's own `.py` files. There is no `.exe` of ours in it.
 

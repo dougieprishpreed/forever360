@@ -25,6 +25,8 @@
 #include "f360_cull.h"
 #include "f360_skin.h"
 #include "f360_ray.h"
+#include "f360_mtx.h"
+#include "f360_bind.h"
 #include "spu_dma.h"
 #undef far    /* windows.h */
 #undef near
@@ -115,6 +117,7 @@ static unsigned long long s_cull_chk, s_cull_chk_bad, s_cull_chk_far;
 static int cull_mode(void);
 void f360_native_report(void (*out)(const char*))
 {
+    { extern void f360_sound_report(void (*out)(const char*)); f360_sound_report(out); }   /* hw75 */
     /* lines under 400 characters: the console's xsdk_log_write cuts a line at 510 */
     char b[512];
     int n = snprintf(b, sizeof b, "[spuprof] native job code (mode %d), calls a 10 s:", s_native_mode);
@@ -1791,9 +1794,9 @@ void J1(000007B0)(spu_context* ctx)
  * one entry is the matrices. The result is one PUT of stride * count bytes. Run on guest memory itself (f360_skin.h) by
  * the thread that walks the chain (cellSpurs.c jc_run_list). F360_SKIN=0: the lifted job. F360_SKIN_CHECK=1: both, the
  * lifted job's result kept, the two compared. */
-extern int (*g_spurs_job_native)(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc);
+extern int (*g_spurs_job_natives[6])(uint32_t job_ea, const uint8_t* desc, uint32_t size_desc);
 extern void (*g_spurs_job_native_report)(void);
-extern uint32_t g_spurs_job_native_bin;
+extern uint32_t g_spurs_job_native_bins[6];
 extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);
 extern int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size, uint32_t job_ea, uint32_t desc_size);
 enum { SKIN_IN_MAX = 49152, SKIN_LISTS = 16 };
@@ -2069,9 +2072,240 @@ static void f360_ray_brief(void)
         fprintf(stderr, "[jobprof] image 4 checked against the lifted job: %llu jobs, %llu records, %llu jobs differ, the furthest "
                 "float %.2g\n", s_ry_chk, s_ry_chk_hits, s_ry_bad, (double)s_ry_worst);
 }
+/* ---- images 8 and 7, their whole jobs (hw75): f360_mtx.h --------------------------------------------------------------
+ * Past the header, the input list and the cache list. Image 8 (0x0055FA00), the placings: how many, the matrices' address
+ * and bytes; its input the objects' addresses. An object's first two words: its placing's address, or how far past the
+ * object it lies. Image 7 (0x0055E480), records through matrices: the output's address, the records', how many, whether the
+ * results are turned (48 bytes instead of 64), and where in the input the records' numbers stand (0: 0, 1, 2...); its input
+ * starts with the matrices, by the same numbers. F360_MTX=0: the lifted jobs; F360_MTX_CHECK=1: both, the lifted one's
+ * result kept, the two compared. */
+typedef struct { unsigned long long jobs, n, ticks, timed, no[5], chk, bad, j0, n0; float worst; } mx_t;
+static mx_t s_mx[3];   /* images 8, 7 and 2; counted by whoever runs the job: roughly */
+static const int k_mx_image[3] = { 8, 7, 2 };
+static unsigned long long s_mx_odd[6];   /* image 2's nodes by what else they need: type 3, type 4, the three bindings; nodes */
+enum { MX_MAX = 256 };
+/* a transfer starts at 16 bytes, a list at any 4: the job's last argument word has a byte for each input piece, from the
+ * lowest, whose low four bits are where in its first 16 bytes the piece starts */
+static inline uint32_t mx_first(const uint8_t* word, uint32_t piece) { return sk_w(word) >> (8u * piece) & 12u; }
+static int mx_no(mx_t* x, int why) { x->no[why]++; return 0; }
+static int mx_place(const uint8_t* d, uint32_t dsz, uint8_t* out, uint32_t* oea, uint32_t* obytes)
+{
+    mx_t* const x = &s_mx[0];
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], at = 0x30u + dl + sk_w(d + 36), nl = dl / 8u;
+    if ((dl & 7u) || !nl || nl > SKIN_LISTS || at + 12u > dsz) return mx_no(x, 0);
+    const uint32_t n = sk_w(d + at), ea = sk_w(d + at + 4u);
+    uint32_t room;
+    *oea = ea; *obytes = 64u * n;
+    if (!n || n > MX_MAX || (ea & 15u) || sk_w(d + at + 8u) != 64u * n || !mfc_ea_range_committed(ea, 64u * n)) return mx_no(x, 1);
+    const uint8_t* const list = at + 20u > dsz ? NULL : sk_at(d, nl, mx_first(d + at + 16u, 0), &room);
+    if (!list || room < 4u * n || !mfc_ea_range_committed((uint32_t)(list - vm_base), 4u * n)) return mx_no(x, 2);
+    uint8_t* const to = out ? out : vm_base + ea;
+    if (!out && g_spu_put_pre_hook) g_spu_put_pre_hook(ea, 64u * n);
+    for (uint32_t i = 0; i < n; i += 8u) {   /* eight at a time: the objects fetched, the placings fetched, the matrices made */
+        const uint32_t e = i + 8u < n ? i + 8u : n;
+        const uint8_t* t[8];
+        for (uint32_t k = i; k < e; k++) { __builtin_prefetch(vm_base + sk_w(list + 4u * k)); __builtin_prefetch(to + 64u * k, 1); }
+        for (uint32_t k = i; k < e; k++) {
+            const uint32_t o = sk_w(list + 4u * k);
+            if (!o || (o & 15u) || !mfc_ea_range_committed(o, 16u)) return mx_no(x, 3);
+            const uint32_t w1 = sk_w(vm_base + o + 4u), s = w1 ? o + w1 : sk_w(vm_base + o);
+            if (!s || (s & 15u) || !mfc_ea_range_committed(s, 224u) || (!out && !sk_apart(s, 224u, ea, 64u * n))) return mx_no(x, 4);
+            t[k - i] = vm_base + s;
+            __builtin_prefetch(t[k - i]); __builtin_prefetch(t[k - i] + 0xC4);
+        }
+        for (uint32_t k = i; k < e; k++) mtx_place(to + 64u * k, t[k - i]);
+    }
+    x->jobs++; x->n += n;
+    return 1;
+}
+static int mx_through(const uint8_t* d, uint32_t dsz, uint8_t* out, uint32_t* oea, uint32_t* obytes)
+{
+    mx_t* const x = &s_mx[1];
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], at = 0x30u + dl + sk_w(d + 36), nl = dl / 8u;
+    if ((dl & 7u) || !nl || nl > SKIN_LISTS || at + 20u > dsz) return mx_no(x, 0);
+    const uint32_t ea = sk_w(d + at), rec = sk_w(d + at + 4u), n = sk_w(d + at + 8u), turned = sk_w(d + at + 12u) == 1u;
+    const uint32_t li = sk_w(d + at + 16u), sz = turned ? 48u : 64u;
+    uint32_t rl, rm;
+    *oea = ea; *obytes = sz * n;
+    if (!n || n > MX_MAX || ((ea | rec) & 15u) || !mfc_ea_range_committed(ea, sz * n)) return mx_no(x, 1);
+    const uint8_t* const list = li ? sk_at(d, nl, li, &rl) : NULL;
+    const uint8_t* const mats = sk_at(d, nl, 0, &rm);
+    if (!mats || ((uintptr_t)mats & 15u) || (li && (!list || rl < 4u * n))) return mx_no(x, 2);
+    if (!out && !sk_apart((uint32_t)(mats - vm_base), rm, ea, sz * n)) return mx_no(x, 3);
+    uint8_t* const to = out ? out : vm_base + ea;
+    if (!out && g_spu_put_pre_hook) g_spu_put_pre_hook(ea, sz * n);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t k = list ? sk_w(list + 4u * i) : i, r = rec + 128u + 224u * k;
+        if (i + 2u < n) {
+            const uint32_t k2 = list ? sk_w(list + 4u * i + 8u) : i + 2u;
+            __builtin_prefetch(vm_base + rec + 128u + 224u * k2);
+            __builtin_prefetch(mats + 64u * k2);
+            __builtin_prefetch(to + sz * (i + 2u), 1);
+        }
+        if (64u * k + 64u > rm || !mfc_ea_range_committed(r, 64u) || (!out && !sk_apart(r, 64u, ea, sz * n))) return mx_no(x, 4);
+        mtx_mul(to + sz * i, vm_base + r, mats + 64u * k, (int)turned);
+    }
+    x->jobs++; x->n += n;
+    return 1;
+}
+/* Image 2 (0x00539E80), a skeleton's nodes: each one's matrix through its parent's. Input pieces: the nodes' own matrices,
+ * the results (in and out: a parent may be an earlier job's), the nodes' addresses, the bindings' addresses. Past them: how
+ * many, a number, the results' address, a size, where the first, third and fourth piece start (mx_first). A node's first two words name its 224-byte record as an object's above; in it
+ * +0xC4 the type (past 2: an IK chain's or an effector's), +0xC6 the parent (-1: none), +0xD2, +0xD4, +0xD8 what binds its
+ * place, its turn and its aim (-1: nothing; f360_bind.h). A job with a node of type 3 or 4 is left to the lifted one. */
+typedef struct { uint32_t a, w, p; uint8_t n, kind; uint16_t node; } mx_bind;   /* one binding: its lists, its aim's numbers */
+enum { MX_BINDS = 192 };
+/* the binding numbered k (its 16-byte head names its 32-byte record as a node's does): read and checked. 0: not one of ours */
+static int mx_bind_of(mx_bind* b, uint32_t list, uint32_t lsz, uint32_t k, uint32_t sz, int kind, uint32_t node)
+{
+    if (4u * k + 4u > lsz) return 0;
+    const uint32_t o = sk_w(vm_base + list + 4u * k);
+    if (!o || (o & 15u) || !mfc_ea_range_committed(o, 16u)) return 0;
+    const uint32_t w1 = sk_w(vm_base + o + 4u), h = w1 ? o + w1 : sk_w(vm_base + o);
+    if (!h || (h & 15u) || !mfc_ea_range_committed(h, 32u)) return 0;
+    const uint8_t* const r = vm_base + h;
+    b->n = r[6]; b->kind = (uint8_t)kind; b->node = (uint16_t)node;
+    b->a = h + sk_w(r + 12); b->w = h + sk_w(r + 16); b->p = kind == 2 ? h + sk_w(r + 20) : 0u;
+    if (!b->n || ((b->a | b->w | b->p) & 3u) || !mfc_ea_range_committed(b->a, 4u * b->n) || !mfc_ea_range_committed(b->w, 4u * b->n)) return 0;
+    for (uint32_t i = 0; i < b->n; i++) if (sk_w(vm_base + b->a + 4u * i) >= sz / 64u) return 0;
+    if (kind == 2) {
+        if (!mfc_ea_range_committed(b->p, 80u)) return 0;
+        const uint32_t how = sk_w(vm_base + b->p + 0x40u);
+        if (how > 3u || (how >= 2u && sk_w(vm_base + b->p + 0x44u) >= sz / 64u)) return 0;
+    }
+    return 1;
+}
+static int mx_nodes(const uint8_t* d, uint32_t dsz, uint8_t* out, uint32_t* oea, uint32_t* obytes)
+{
+    mx_t* const x = &s_mx[2];
+    const uint32_t dl = (uint32_t)d[10] << 8 | d[11], at = 0x30u + dl + sk_w(d + 36);
+    if (dl != 32u || at + 20u > dsz) return mx_no(x, 0);
+    const uint32_t n = sk_w(d + at), ea = sk_w(d + at + 8u), sz = sk_w(d + 0x38u) & 0x7FFFu;
+    const uint32_t lo = mx_first(d + at + 16u, 1), bo = mx_first(d + at + 16u, 2);
+    const uint32_t own = sk_w(d + 0x34u), in = sk_w(d + 0x3Cu), list = sk_w(d + 0x44u) + lo;
+    *oea = ea; *obytes = sz;
+    if (!n || n > MX_MAX || ea != in || ((ea | own) & 15u) || (list & 3u) || sz < 64u * n || (sk_w(d + 0x30u) & 0x7FFFu) < 64u * n ||
+        mx_first(d + at + 16u, 0) || (sk_w(d + 0x40u) & 0x7FFFu) < lo + 4u * n || !mfc_ea_range_committed(ea, sz) || !mfc_ea_range_committed(own, 64u * n) ||
+        !mfc_ea_range_committed(list, 4u * n) || !sk_apart(own, 64u * n, ea, sz)) return mx_no(x, 1);
+    const uint32_t bl = sk_w(d + 0x4Cu) + bo, bsz = (sk_w(d + 0x48u) & 0x7FFFu) - ((sk_w(d + 0x48u) & 0x7FFFu) ? bo : 0u);
+    int16_t par[MX_MAX];
+    mx_bind bind[MX_BINDS];
+    uint32_t nb = 0;
+    int odd = 0;
+    for (uint32_t i = 0; i < n; i += 8u) {
+        const uint32_t e = i + 8u < n ? i + 8u : n;
+        uint32_t t[8];
+        for (uint32_t k = i; k < e; k++) __builtin_prefetch(vm_base + sk_w(vm_base + list + 4u * k));
+        for (uint32_t k = i; k < e; k++) {
+            const uint32_t o = sk_w(vm_base + list + 4u * k);
+            if (!o || (o & 15u) || !mfc_ea_range_committed(o, 16u)) return mx_no(x, 2);
+            const uint32_t w1 = sk_w(vm_base + o + 4u), s = w1 ? o + w1 : sk_w(vm_base + o);
+            if (!s || (s & 15u) || !mfc_ea_range_committed(s, 224u)) return mx_no(x, 2);
+            t[k - i] = s;
+            __builtin_prefetch(vm_base + s + 0xC4u);
+        }
+        for (uint32_t k = i; k < e; k++) {
+            const uint8_t* const r = vm_base + t[k - i];
+            par[k] = (int16_t)(r[0xC6] << 8 | r[0xC7]);
+            if (par[k] >= 0 && 64u * (uint32_t)par[k] + 64u > sz) return mx_no(x, 3);
+            if (r[0xC4] > 2u) { odd |= 1; s_mx_odd[r[0xC4] == 3u ? 0 : 1]++; }
+            else {
+                for (int b = 0; b < 3; b++) {
+                    static const uint8_t k_at[3] = { 0xD2, 0xD4, 0xD8 };
+                    const uint8_t* const q = r + k_at[b];
+                    if ((q[0] & q[1]) == 255u) continue;
+                    s_mx_odd[2 + b]++;
+                    if (nb == MX_BINDS || (bl & 3u) || !mfc_ea_range_committed(bl, bsz) ||
+                        !mx_bind_of(&bind[nb], bl, bsz, (uint32_t)q[0] << 8 | q[1], sz, b, k)) odd |= 2;
+                    else nb++;
+                }
+            }
+        }
+    }
+    s_mx_odd[5] += n;
+    if (odd) return mx_no(x, 4);
+    uint8_t* const to = out ? out : vm_base + ea;
+    if (out) memcpy(out, vm_base + ea, sz);
+    else if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, sz);
+    uint32_t at_b = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        __builtin_prefetch(vm_base + own + 64u * i + 256u); __builtin_prefetch(to + 64u * i + 256u, 1);
+        if (par[i] >= 0) mtx_mul(to + 64u * i, vm_base + own + 64u * i, to + 64u * (uint32_t)par[i], 0);
+        else memcpy(to + 64u * i, vm_base + own + 64u * i, 64u);
+        for (; at_b < nb && bind[at_b].node == i; at_b++) {
+            const mx_bind* const b = &bind[at_b];
+            const uint8_t *const ta = vm_base + b->a, *const tw = vm_base + b->w;
+            if (b->kind == 0) bn_place(to + 64u * i, to, ta, tw, b->n);
+            else if (b->kind == 1) bn_turn(to + 64u * i, to, ta, tw, b->n);
+            else bn_aim(to + 64u * i, to, ta, tw, b->n, vm_base + b->p);
+        }
+    }
+    x->jobs++; x->n += n;
+    return 1;
+}
+typedef int (*mx_fn)(const uint8_t* d, uint32_t dsz, uint8_t* out, uint32_t* oea, uint32_t* obytes);
+static __attribute__((noinline)) int mx_check(mx_t* x, mx_fn f, uint32_t job_ea, const uint8_t* d, uint32_t dsz)
+{
+    uint8_t mine[32768] __attribute__((aligned(16)));
+    uint32_t ea = 0, bytes = 0, at = 0;
+    if (!f(d, dsz, mine, &ea, &bytes)) return 0;
+    spu_workload_dispatch_job(vm_base + (sk_w(d + 4) & ~7u), ((uint32_t)d[8] << 8 | d[9]) << 4, job_ea, dsz);
+    float big = 1e-6f, far = 0.0f;
+    for (uint32_t o = 0; o < bytes; o += 4u) {
+        const uint32_t a = sk_w(mine + o), b = sk_w(vm_base + ea + o);
+        float p, q;
+        memcpy(&p, &a, 4); memcpy(&q, &b, 4);
+        if (fabsf(q) > big) big = fabsf(q);
+        const float e = fabsf(p - q);
+        if (!(e <= far)) { far = e; at = o; }
+    }
+    x->chk++;
+    if (!(far <= x->worst * big)) x->worst = far / big;
+    if (!(far <= 1e-4f * big) && x->bad++ < 8u)
+        fprintf(stderr, "[mtx] image %d, job %08X: %u bytes at %08X: byte %u: mine %08X, the job's %08X; the largest %g\n",
+                k_mx_image[x - s_mx], job_ea, bytes, ea, at, sk_w(mine + at), sk_w(vm_base + ea + at), (double)big);
+    return 1;
+}
+static int mx_run(mx_t* x, mx_fn f, uint32_t job_ea, const uint8_t* desc, uint32_t size_desc)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("F360_MTX");
+        const char* c = getenv("F360_MTX_CHECK");
+        on = e && *e == '0' ? 0 : c && *c == '1' ? 2 : 1;
+    }
+    if (!on || size_desc < 0x30u) return 0;
+    if (on == 2) return mx_check(x, f, job_ea, desc, size_desc);
+    uint32_t a, b;
+    const int timed = !(x->jobs & 15u);
+    const unsigned long long t0 = timed ? sk_ticks() : 0;
+    const int r = f(desc, size_desc, NULL, &a, &b);
+    if (timed && r) { x->ticks += sk_ticks() - t0; x->timed++; }
+    return r;
+}
+static int f360_place_job(uint32_t job_ea, const uint8_t* d, uint32_t dsz) { return mx_run(&s_mx[0], mx_place, job_ea, d, dsz); }
+static int f360_through_job(uint32_t job_ea, const uint8_t* d, uint32_t dsz) { return mx_run(&s_mx[1], mx_through, job_ea, d, dsz); }
+static int f360_nodes_job(uint32_t job_ea, const uint8_t* d, uint32_t dsz) { return mx_run(&s_mx[2], mx_nodes, job_ea, d, dsz); }
+static void f360_mtx_brief(void)
+{
+    fprintf(stderr, "[jobprof] image 2's nodes (hw75): %llu, of them type 3: %llu, type 4 or past it: %llu, a place bound: %llu, a turn: "
+            "%llu, an aim: %llu\n", s_mx_odd[5], s_mx_odd[0], s_mx_odd[1], s_mx_odd[2], s_mx_odd[3], s_mx_odd[4]);
+    for (int i = 0; i < 3; i++) {
+        mx_t* const x = &s_mx[i];
+        const unsigned long long j = x->jobs - x->j0;
+        fprintf(stderr, "[jobprof] image %d by the kernel (hw75, F360_MTX): %llu jobs since the last, %.1f matrices a job, %.2f us a "
+                "job by one in 16; since the start left to the lifted job: %llu %llu %llu %llu %llu\n", k_mx_image[i], j,
+                j ? (double)(x->n - x->n0) / (double)j : 0.0, x->timed ? (double)x->ticks / 49.875 / (double)x->timed : 0.0,
+                x->no[0], x->no[1], x->no[2], x->no[3], x->no[4]);
+        x->j0 = x->jobs; x->n0 = x->n; x->ticks = x->timed = 0;
+        if (x->chk) fprintf(stderr, "[jobprof] image %d checked against the lifted job: %llu jobs, %llu differ, the worst %.2g of the "
+                            "job's largest\n", k_mx_image[i], x->chk, x->bad, (double)x->worst);
+    }
+}
 static void f360_jobs_brief(void)
 {
     f360_ray_brief();
+    f360_mtx_brief();
     static unsigned long long j0, v0;
     fprintf(stderr, "[jobprof] image 1 by the kernel (hw70, F360_SKIN): %llu jobs since the last, %.1f vertices a job, %.2f us "
             "a job by one in 16; since the start: %llu with their input gathered, %llu with an odd influence, left to the "
@@ -2099,8 +2333,10 @@ static void f360_jobs_brief(void)
 void f360_spurs_native_init(void)   /* cellSpurs.c, before the first list */
 {
     g_spurs_job_native_report = f360_jobs_brief;
-    g_spurs_job_native_bin = 0x00538D80u;
-    g_spurs_job_native = f360_skin_job;
+    g_spurs_job_natives[0] = f360_skin_job;    g_spurs_job_native_bins[0] = 0x00538D80u;
+    g_spurs_job_natives[1] = f360_place_job;   g_spurs_job_native_bins[1] = 0x0055FA00u;
+    g_spurs_job_natives[2] = f360_through_job; g_spurs_job_native_bins[2] = 0x0055E480u;
+    g_spurs_job_natives[3] = f360_nodes_job;   g_spurs_job_native_bins[3] = 0x00539E80u;
     g_spurs_job_quick_bin = 0x00541900u;
     g_spurs_job_quick = f360_ray_job;
 }

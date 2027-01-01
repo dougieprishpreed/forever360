@@ -404,6 +404,10 @@ static void time_report(void)
 #endif
 }
 
+/* forever360 (hw75): xsdk's own switch for the GPU's "largest copy only" filter (tools/xsdk/patches/0010), for the boot
+ * card's test of textures drawn small; not there on the test host */
+extern unsigned xsdk_gpu_base_filter __attribute__((weak));
+static void rh_base_filter(int on) { xsdk_gpu_base_filter = on != 0; }
 /* forever360 (hw31): the title's free memory in MB, for the draw engine (g_rsx_free_mb_fn): short of it, idle
  * textures give their images back sooner. hw30's first RoboKing level ran it to 3 MB and a guest page could not be
  * committed. */
@@ -616,6 +620,7 @@ int main(int argc, char** argv)
     pthread_t th;
 #if defined(F360_XSDK)
     { extern unsigned (*g_rsx_free_mb_fn)(void); g_rsx_free_mb_fn = rh_title_free_mb; }   /* hw31: rsx_draw_engine.c */
+    { extern void (*g_rsx_base_filter)(int on); if (&xsdk_gpu_base_filter) g_rsx_base_filter = rh_base_filter; }   /* hw75: rsx_vulkan_backend.c */
     { extern unsigned (*g_rsx_commits_fn)(void); g_rsx_commits_fn = rh_demand_commits; }   /* hw73 */
     pthread_create(&th, NULL, heartbeat, NULL);
     {   /* the renderer runs on this thread: a stack of its own size */

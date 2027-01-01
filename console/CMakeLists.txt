@@ -134,6 +134,7 @@ endforeach()
 # hw56b: native versions of the jobs' hottest lifted functions (tools/native_jobs.py renames those it replaces)
 if(EXISTS "${F360_WORK}/spu_jobs/spu_jobs.c")
     list(APPEND F360_SPU_SOURCES "${F360_ROOT}/console/native/f360_native_jobs.c")
+    list(APPEND F360_SPU_SOURCES "${F360_ROOT}/console/native/f360_native_sound.c")   # hw75: the sound engine's
     list(APPEND F360_SPU_SOURCES "${F360_ROOT}/console/native/f360_box.c")   # hw70: rehost.c puts it in the game's code
 endif()
 list(LENGTH F360_SPU_IMAGES _nspu)

@@ -1,0 +1,29 @@
+diff --git a/src/gpu_draw.c b/src/gpu_draw.c
+index aac7a02..b06ca9d 100644
+--- a/src/gpu_draw.c
++++ b/src/gpu_draw.c
+@@ -619,15 +619,20 @@ void xsdk_gpu_invalidate(uint32_t address, uint32_t size_bytes)
+ // Xe_SetTexture's fetch constant, as a whole group (xe.c:1748), without the fetch constant flush libxenon writes after
+ // it: textures changed every draw came out right without it, and it cost the GPU 0.03 us a change (docs/HARDWARE.md,
+ // "The GPU's cost of a draw").
++// forever360 (hw75): where a texture or its sampler leaves the base level alone, the mip filter is Xenos's own for that,
++// TextureFilter's kBaseMap, 2 (xenia:src/xenia/gpu/xenos.h): always from level 0. 0 turns it off, for its boot check.
++unsigned xsdk_gpu_base_filter = 1;
+ void xsdk_gpu_set_texture(uint32_t slot, const XsdkTexture *texture, const XsdkSamplerState *sampler)
+ {
+ 	assert(slot < TEXTURE_SLOTS);
+ 	GpuPackets packets = gpu_reserve_packets(TEXTURE_DWORDS);
+ 	gpu_put_type0(&packets, SHADER_CONSTANT_FETCH_00_0 + slot * FETCH_GROUP_DWORDS, FETCH_GROUP_DWORDS);
+-	for (uint32_t i = 0; i < FETCH_GROUP_DWORDS; i++)
+-		gpu_put(&packets,
+-			i == TEXTURE_LEVELS_DWORD ? xsdk_texture_levels(texture->fetch[i], sampler->fetch[i])
+-									  : texture->fetch[i] | sampler->fetch[i]);
++	const uint32_t levels = xsdk_texture_levels(texture->fetch[TEXTURE_LEVELS_DWORD], sampler->fetch[TEXTURE_LEVELS_DWORD]);
++	const bool base_only = xsdk_gpu_base_filter && !(levels >> 6 & 0xF);
++	for (uint32_t i = 0; i < FETCH_GROUP_DWORDS; i++) {
++		const uint32_t both = texture->fetch[i] | sampler->fetch[i];
++		gpu_put(&packets, i == TEXTURE_LEVELS_DWORD ? levels : i == 3 && base_only ? (both & ~(3u << 23)) | 2u << 23 : both);
++	}
+ 	gpu_packets_done(&packets);
+ }
+ 

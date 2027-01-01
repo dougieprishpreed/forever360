@@ -2,6 +2,76 @@
 
 Newest first.
 
+## 2027-01-01: hw75 staged (the sound waits for its blocks, native sound loops and matrix jobs, one-copy textures, magenta; 360convert)
+
+**The user's run of hw74:** both test levels. The doors no longer slow the level down; the spiral's corrupted pixels are gone. Not yet 30
+fps. Music and effects crackle whenever the frame rate drops. Still to do: the rainbow at a level's end is slow (its sound ends
+first), the spiral a little slow with small dark squares on its right side, a black heart beacon, object previews dropping pixels,
+white and green blocks at the stars of the first results screen, and for moments a magenta box behind the size indicator's icon
+and the King's head.
+
+**hw74's numbers** (work/hw74/console/f360.log; 29 windows of play, 534-1,482 draws): 23.5 ms + 18.2 us x draws, so 38.1 ms (26.3
+fps) at 800 draws, 41.7 (24.0) at 1,000, 45.3 (22.1) at 1,200. hw73: 41.1, 43.7, 46.1.
+
+| draws | windows | 2 vblanks | 3 | 4+ | walk | t1's game code | flag waits | syscalls | jobs | backend | sound |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 400-800 | 27 | 86% | 12 | 2 | 14.0 ms | 21.2 | 6.1 | 5.8 | 5.9 | 7.8 | 17.0 |
+| 800-1,000 | 20 | 72% | 22 | 5 | 28.4 | 24.3 | 7.3 | 12.7 | 6.3 | 12.1 | 27.2 |
+| 1,000-1,300 | 11 | 58% | 33 | 9 | 30.1 | 25.7 | 9.3 | 9.6 | 7.9 | 16.7 | 25.7 |
+| over 1,300 | 7 | 53% | 33 | 15 | 37.5 | 22.9 | 11.2 | 11.4 | 7.9 | 23.6 | 33.9 |
+
+**The crackle.** The sound engine took 4.6 to 6.1 ms for each 5.33 ms block in the crowded level. The mixer took a block when the device
+had room, finished or not, so a late one became a hole and its samples landed on a later block, with 43 ms of finished sound
+still waiting in the device. Now:
+
+- A block is taken once the guest has written it (marks in every 128 bytes), while the device has sound left (cellAudio.c,
+  AUDIO_WAIT=0: as before). "[cellAudio] the last 1875 blocks (hw75)" counts what was late or missing every 10 s.
+- The sound engine's inner loops are native (console/native/f360_sound.h, f360_native_sound.c): resampler, mix, volume, pan, clip,
+  ADPCM, clears, about half its time. F360_NATIVE_SOUND=0: lifted; 2: compared; F360_NATIVE_SOUND_OFF=<addresses>.
+- No job worker runs beside the sound engine any more (SPURS_JOB_WORKERS 3, was 4). The mixer runs above the worker on its
+  hardware thread, and the game's own thread priorities count on hardware thread 1 (they all ran at 0).
+
+**The main thread's flag waits.** Workers ran below everything else, and the last job of a list often sat in one that had been
+stopped for milliseconds. They run above the others now (F360_JOB_PRIO=-2: as before), are woken one per piece of work, and the
+one on the main thread's hardware thread takes work only while the main thread waits.
+
+**Images 8, 7 and 2 natively (f360_mtx.h, f360_bind.h, f360_native_jobs.c):** the jobs that build matrices, about 15 ms a frame summed in
+the crowded level. F360_MTX=0: lifted; F360_MTX_CHECK=1: both, compared.
+
+- A PC level: 145 jobs of each image against the lifted job, none different (worst 4e-7).
+- That level has no bound nodes, so image 2's bindings were checked on 48 made-up skeletons against the original SPU code in an
+  interpreter (work/hw75/spusim.py, bind_test.py): worst 2.2e-4. It found one term the native aim lacked: the job multiplies a 3x3
+  as a 4x4 whose fourth row is another matrix's first.
+- **SPU job arguments:** after the buffers' words comes a word with one byte per input list from the lowest; its low nibble is where in
+  the first 16 bytes the list starts (DMA is 16-aligned, lists start at any 4). Without it image 8 was wrong in every job.
+- promote_regs.py must run with hw58's options: `--barrier --skip=work/prm_skip58.txt` (sound), `--skip=work/prm_skip58_jobs.txt`
+  (jobs), after `--restore` and native_jobs.py. Without them the sound engine hangs.
+
+**Textures drawn small read wrong on the console.** The beacon's 256x1024 layers go black from about 5 texels a pixel, though the game
+samples the largest copy alone. Very likely the previews and planets, the spiral's squares and the stars' blocks too.
+
+- Where the game samples one copy, only that one is made (less memory, less to upload: 124 textures in the PC level), and the GPU gets
+  its own "base level only" filter (tools/xsdk/patches/0010, rsx_draw_engine.c).
+- The boot card draws test textures small both ways ("small textures (hw75)") and falls back to copies picked by size if one copy
+  still reads wrong. F360_TEX_LEVELS=0/1/2: one copy, by size, as before.
+
+**The magenta boxes were missing memory, not wrong pictures.** In the crowded level about 350 texture allocations failed (flips 20,100 to
+23,900, 0 to 3 MB free), and the stand-in was magenta. A draw whose texture can't be made is now left out until it can be; the
+count is in the "textures kept as" line. The one-copy rule should free enough that it is rare.
+
+**Does the game cut a hole through walls?** It has one: captures 20981 and 21177 of a RoboKing level clear the stencil, draw an unseen disc
+around the katamari (about 424 pixels' radius at 1280x720) and then one object tested against it. No hole shows in 20981's picture.
+Whether ours draws it wrong or the game cuts only some objects isn't known yet. A screenshot's draw list now has each draw's
+stencil settings: one with a wall in front of the katamari settles it.
+
+**360convert fetches its own decrypter.** With an EBOOT.BIN it offers to download RPCS3 (pinned version, size and SHA-256 checked), makes
+EBOOT.elf with it and deletes it again; choosing one's own rpcs3.exe stays. The user still supplies everything from their own copy.
+
+**Not checked:** hw75 has not run on a console. 360convert's steps were run one by one, not as a whole from its menu.
+
+**To read first in hw75's log:** "the last 1875 blocks"; flag waits (9.3 ms at 1,000-1,300 draws); sound (25.7); jobs (7.9); "small textures
+(hw75)"; the draws left out; free memory in the crowded level.
+
 ## 2026-12-31: hw74 staged (the slowdown that never ended, texture churn, new letters, the flower; 360convert)
 
 **The user's runs of hw73:** two. The first, the baseline (the crowded indoor RoboKing level). The second, a large outdoor

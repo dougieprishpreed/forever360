@@ -1,4 +1,5 @@
-"""forever360 (hw56b): hand over lifted SPU job functions to their native versions (console/native/f360_native_jobs.c).
+"""forever360 (hw56b): hand over lifted SPU job functions to their native versions (console/native/f360_native_jobs.c;
+hw75: and the sound engine's, console/native/f360_native_sound.c).
 
 usage: python -I tools/native_jobs.py [<lifted jobs dir>]   (default work/spu_jobs/lifted; tools/lift_spu_jobs.py runs it)
 
@@ -23,10 +24,15 @@ REDIRECT = [
     ("kfjob_00547200", "00000D18", "000014D8"),
 ]
 
+# hw75: the sound engine, an SPU program of its own (work/spu_elf), lifted once (docs/NOTES.md)
+SOUND = "spu_8b9c69a04641ce1b99867f5c51a48ce5800415a63482433f5f70f9fd7a748cef"
+NATIVE[SOUND] = ["00008FF0", "00008E98", "000091F8", "00013280", "000123EC", "000122D4", "00011F14", "00005720", "00005760"]
+SOUND_BLOCKS = ["000123EC", "000122D4", "00011F14", "00005720", "00005760"]   # wherever a function runs into one of them
+
 here = os.path.dirname(os.path.abspath(__file__))
 lifted = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "..", "work", "spu_jobs", "lifted")
 for job, funcs in NATIVE.items():
-    p = os.path.join(lifted, job, "spu_recomp.c")
+    p = os.path.join(here, "..", "work", "spu_elf", job, "spu_recomp.c") if job == SOUND else os.path.join(lifted, job, "spu_recomp.c")
     if not os.path.exists(p):
         print(f"{job}: not lifted here ({p})")
         continue
@@ -57,6 +63,17 @@ for job, funcs in NATIVE.items():
             sys.exit(f"{job}: label {blk} found {body.count(label)} times in {fn}")
         s = s[:a] + body.replace(label, label + go) + s[b:]
         done += 1
+    for blk in SOUND_BLOCKS if job == SOUND else []:
+        label = f"\nloc_{blk}:\n"
+        go = f"        {{ SPU_DIRECT(ctx, 0x{int(blk, 16):X}, {job}_spu_func_{blk}); }}   /* native_jobs.py */\n"
+        at = 0
+        while (at := s.find(label, at)) >= 0:
+            own = s.rindex("\nvoid ", 0, at)
+            at += len(label)
+            if s.startswith(f"\nvoid {job}_spu_func_{blk}_lifted(", own) or s.startswith(go, at):
+                continue
+            s = s[:at] + go + s[at:]
+            done += 1
     if done:
         open(p, "w", encoding="latin-1", newline="\n").write(s)
     print(f"{job}: {len(funcs)} functions native ({done} renamed now)")

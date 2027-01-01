@@ -12,10 +12,11 @@ f360.xex comes from your own build; 360convert does not touch it. Run again afte
 files copied and movies converted already are kept.
 
 EBOOT.BIN is encrypted, and 360convert holds no keys. It takes the EBOOT.elf your build used (step 1 of the README's
-"Building") from the forever360 folder or from beside EBOOT.BIN; with neither, it asks for rpcs3.exe and has RPCS3
-decrypt a copy of EBOOT.BIN (rpcs3.exe --decrypt).
+"Building") from the forever360 folder or from beside EBOOT.BIN; with neither, RPCS3 decrypts a copy of EBOOT.BIN
+(rpcs3.exe --decrypt). With your OK 360convert downloads RPCS3 for that from its official releases, one version whose
+SHA-256 is below, into its work folder, and deletes it afterwards; or you choose the rpcs3.exe you have.
 
-    360convert.cmd [path to EBOOT.BIN] [--languages en|all] [--elf <EBOOT.elf>] [--rpcs3 <rpcs3.exe>]
+    360convert.cmd [path to EBOOT.BIN] [--languages en|all] [--elf <EBOOT.elf>] [--rpcs3 <rpcs3.exe> | --download]
                    [--out <folder>] [--keep-work] [--no-pause]
 
 From a source checkout, with ffmpeg on the PATH: python tools/convert360/360convert.py ...
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for _d in (os.path.join(HERE, ".."), HERE):
@@ -43,6 +45,14 @@ SEGMENTS_SHA1 = "dc6e2ccca3aad4ddb778a47ee04adfae02aa5e04"
 LANGUAGES = [("OsEn", "English"), ("OsFr", "French"), ("OsIt", "Italian"), ("OsSp", "Spanish")]
 MOVIES_A_LANGUAGE = 15
 MB = 1 << 20
+# What decrypts EBOOT.BIN when the player has nothing that does: RPCS3's official Windows build, and 7-Zip's own small
+# unpacker for it (Windows' tar can't open every .7z). (address, bytes, SHA-256); any other file is refused.
+RPCS3_VERSION = "0.0.44-20816"
+RPCS3_7Z = ("https://github.com/RPCS3/rpcs3-binaries-win/releases/download/build-726ef09504caf7c6f39311bfaccc845e7862b69b/"
+            "rpcs3-v0.0.44-20816-726ef095_win64_msvc.7z", 36710524,
+            "892547bec5caaf6266d8fb77bf8369190fdbd24620fd8216a59f33906613923e")
+SEVEN_ZIP = ("https://github.com/ip7z/7zip/releases/download/26.07/7zr.exe", 601600,
+             "62eaefc9b69b9e9946438f552ba465521988c10611ed5e703e6bbb15747f2beb")
 
 
 class Stop(Exception):
@@ -152,6 +162,87 @@ def right_elf(path):
     return is_elf(path) and segments_sha1(path) == SEGMENTS_SHA1
 
 
+def fetch(what, dst, log, show=False):
+    """One of the files above, downloaded to dst and checked. False: it couldn't be had (the log says why)."""
+    url, size, sha = what
+
+    def good():
+        if not os.path.isfile(dst) or os.path.getsize(dst) != size:
+            return False
+        with open(dst, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest() == sha
+    if good():
+        return True
+    log.write("\n==== %s -> %s\n" % (url, dst))
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "360convert"}), timeout=60) as r, \
+                open(dst, "wb") as f:
+            got = 0
+            while got <= size:
+                b = r.read(1 << 18)
+                if not b:
+                    break
+                f.write(b)
+                got += len(b)
+                if show:
+                    print("\r    downloading RPCS3: %d of %d MB" % (got // MB, size // MB), end="", flush=True)
+        if show:
+            print(flush=True)
+    except OSError as e:                # no network, a proxy, a certificate Windows hasn't fetched yet: its own curl, once
+        log.write("%s; trying curl\n" % e)
+        log.flush()
+        curl = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "curl.exe")
+        if os.path.isfile(curl):
+            subprocess.run([curl, "-L", "-f", "-s", "-S", "-A", "360convert", "-o", dst, url], stdin=subprocess.DEVNULL,
+                           stdout=log, stderr=subprocess.STDOUT, timeout=1800)
+    if good():
+        return True
+    log.write("not the file expected: %s\n" % (os.path.getsize(dst) if os.path.isfile(dst) else "nothing there"))
+    return False
+
+
+def download_rpcs3(work, log):
+    """rpcs3.exe, downloaded and unpacked into the work folder, or None."""
+    d = os.path.join(work, "rpcs3")
+    os.makedirs(d, exist_ok=True)
+    seven, pack, to = os.path.join(d, "7zr.exe"), os.path.join(d, "rpcs3.7z"), os.path.join(d, "app")
+    try:
+        if not fetch(SEVEN_ZIP, seven, log) or not fetch(RPCS3_7Z, pack, log, True):
+            return None
+        log.flush()
+        r = subprocess.run([seven, "x", "-y", "-o" + to, pack], stdin=subprocess.DEVNULL, stdout=log,
+                           stderr=subprocess.STDOUT, timeout=600)
+        log.write("exit %d\n" % r.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.write("%s\n" % e)
+        return None
+    exe = os.path.join(to, "rpcs3.exe")
+    return exe if r.returncode == 0 and os.path.isfile(exe) else None
+
+
+def ask_decrypter():
+    """True: download RPCS3; False: the player chooses the one they have."""
+    print("\nEBOOT.BIN is encrypted, and there is no EBOOT.elf from your build in the forever360 folder or beside it.\n"
+          "RPCS3, the PS3 emulator, can decrypt it.\n"
+          "  1  Download RPCS3 %s from its official releases on GitHub (%d MB) and delete it when it's done\n"
+          "  2  Use the RPCS3 on this PC: choose rpcs3.exe in the next window\n" % (RPCS3_VERSION, RPCS3_7Z[1] // MB), flush=True)
+    while True:
+        try:
+            answer = input("1 or 2 (Enter for 1): ").strip()
+        except EOFError:
+            answer = "2"                # nobody there to agree to a download
+        if answer in ("", "1", "2"):
+            return answer != "2"
+
+
+def choose_rpcs3():
+    p = choose_file("360convert: choose rpcs3.exe (it decrypts EBOOT.BIN)",
+                    "RPCS3 (rpcs3.exe)\0rpcs3.exe\0Programs\0*.exe\0\0")
+    if not p or not os.path.isfile(p):
+        raise Stop("No rpcs3.exe chosen. Decrypt EBOOT.BIN yourself, put EBOOT.elf beside it and run 360convert again.")
+    return p
+
+
 def rpcs3_decrypt(rpcs3, eboot, work, log):
     """EBOOT.BIN decrypted by the player's RPCS3, from a copy in work: the .elf it writes beside it, or None."""
     d = os.path.join(work, "eboot")
@@ -165,6 +256,9 @@ def rpcs3_decrypt(rpcs3, eboot, work, log):
         r = subprocess.run([rpcs3, "--decrypt", copy], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                            cwd=os.path.dirname(os.path.abspath(rpcs3)), timeout=300)
         log.write("exit %d\n" % r.returncode)
+        if r.returncode & 0xFFFFFFFF == 0xC0000135:
+            raise Stop("RPCS3 needs Microsoft's Visual C++ runtime, which isn't on this PC. Install it from\n"
+                       "https://aka.ms/vs/17/release/vc_redist.x64.exe and run 360convert again.")
     except (OSError, subprocess.TimeoutExpired) as e:
         log.write("%s\n" % e)
     return next((p for p in glob.glob(os.path.join(d, "*")) if right_elf(p)), None)
@@ -265,17 +359,14 @@ def convert(a):
                 if p and right_elf(p)), None)
     if a.elf and elf != a.elf:
         raise Stop("%s isn't %s's decrypted EBOOT." % (a.elf, TITLE_ID))
-    rpcs3 = None
+    rpcs3, download = a.rpcs3, False
     if not elf:
-        rpcs3 = a.rpcs3
+        if rpcs3 and not os.path.isfile(rpcs3):
+            raise Stop("%s isn't there." % rpcs3)
         if not rpcs3:
-            print("\nEBOOT.BIN is encrypted, and there is no EBOOT.elf from your build in the forever360 folder or beside\n"
-                  "it. RPCS3 can decrypt it: choose rpcs3.exe in the next window.\n", flush=True)
-            rpcs3 = choose_file("360convert: choose rpcs3.exe (it decrypts EBOOT.BIN)",
-                                "RPCS3 (rpcs3.exe)\0rpcs3.exe\0Programs\0*.exe\0\0")
-        if not rpcs3 or not os.path.isfile(rpcs3):
-            raise Stop("No rpcs3.exe chosen. Decrypt EBOOT.BIN yourself, put EBOOT.elf beside it and run 360convert "
-                       "again.")
+            download = a.download or ask_decrypter()
+            if not download:
+                rpcs3 = choose_rpcs3()
 
     files = game_files(game)
     base = os.path.dirname(out) if os.path.normcase(out) != os.path.normcase(here) else out
@@ -305,6 +396,12 @@ def convert(a):
             log.write("%s -> %s, languages %s, elf %s\n" % (game, out, languages, elf))
             t0 = step("1/4 The game's program")
             if not elf:
+                if download:
+                    rpcs3 = download_rpcs3(work, log)
+                    if not rpcs3:
+                        print("    RPCS3 couldn't be downloaded (360convert.log says why): choose the rpcs3.exe you have in the\n"
+                              "    next window, or cancel and try again later.", flush=True)
+                        rpcs3 = choose_rpcs3()
                 elf = rpcs3_decrypt(rpcs3, eboot, work, log)
                 if not elf:
                     raise Stop("RPCS3 didn't decrypt this EBOOT.BIN to %s's program. 360convert.log has what it said." %
@@ -312,6 +409,8 @@ def convert(a):
             target = os.path.join(out, "EBOOT.elf")
             if os.path.normcase(os.path.abspath(elf)) != os.path.normcase(target):
                 shutil.copyfile(elf, target)
+            if download and not a.keep_work:
+                shutil.rmtree(os.path.join(work, "rpcs3"), ignore_errors=True)
             print("    done in %s" % took(t0), flush=True)
 
             t0 = step("2/4 Finding what the console version patches")
@@ -372,6 +471,7 @@ def main():
     ap.add_argument("--languages", choices=["en", "all"], help="the movies: English only, or all four languages")
     ap.add_argument("--elf", help="the decrypted EBOOT, when it isn't in the forever360 folder or beside EBOOT.BIN")
     ap.add_argument("--rpcs3", help="rpcs3.exe, to decrypt EBOOT.BIN with")
+    ap.add_argument("--download", action="store_true", help="download RPCS3 for that without asking")
     ap.add_argument("--out", help="the forever360 folder")
     ap.add_argument("--keep-work", action="store_true", help="keep the intermediate files")
     ap.add_argument("--no-pause", action="store_true", help="no \"Press Enter to close\" at the end")
