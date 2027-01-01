@@ -56,10 +56,10 @@ index 5b8a4d5b..01f0d740 100644
          list(APPEND command --input "${input}")
 diff --git a/libs/video/rsx_be_thread.c b/libs/video/rsx_be_thread.c
 new file mode 100644
-index 00000000..4285e74f
+index 00000000..8d91a357
 --- /dev/null
 +++ b/libs/video/rsx_be_thread.c
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1317 @@
 +/*
 + * forever360 (hw34): the draw engine's backend on a thread of its own.
 + *
@@ -1316,6 +1316,9 @@ index 00000000..4285e74f
 +                    "queue empties (F360_HW34_OFF=16: off)\n", (unsigned)(Q_BYTES >> 20));
 +    return x;
 +}
++
++/* forever360 (hw79): the worker's time making calls so far, rsx_engine_ticks (the low word: differences are taken) */
++unsigned int rsx_be_thread_busy(void) { return (unsigned int)s_busy_ticks; }
 +
 +void rsx_be_thread_report(unsigned flip, double ticks_per_us)
 +{

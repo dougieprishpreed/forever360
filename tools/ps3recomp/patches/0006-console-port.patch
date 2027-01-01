@@ -825,7 +825,7 @@ index 4aeaee66..e6659741 100644
      slot_unlock();
  
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index f073f327..9902c3ca 100644
+index f073f327..69966f9f 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -19,6 +19,7 @@
@@ -869,7 +869,7 @@ index f073f327..9902c3ca 100644
  
  u32 cellGcm_flip_request_count(void)
  {
-@@ -165,6 +192,290 @@ static void gcm_set_current_display_buffer(u32 bufferId)
+@@ -165,6 +192,366 @@ static void gcm_set_current_display_buffer(u32 bufferId)
          rsx_draw_engine_note_flip(bufferId);
  }
  
@@ -971,22 +971,40 @@ index f073f327..9902c3ca 100644
 +    fprintf(stderr, "%s (%u events)\n", line, m);
 +#undef TL_MS
 +}
-+/* ---- forever360 (hw77): how far the game draws its objects -------------------------------------------------------
-+ * The game shows an object whole to near = its distance from the camera to the katamari + R x k1 and not at all past
-+ * the same + R x k2 (R the katamari's radius; both scaled by the object's size against the katamari's), fading between
-+ * the two: EBOOT 0xB9BC0. k1 and k2 come from a table by level and size (0x14E578), and in many rows they are half a
-+ * radius apart (11.5 and 12), so things appear close in front of the player. A kept draw costs this renderer little, so
-+ * while the walk's thread has time left the table's rows are stretched, far up to F360_DRAW_DIST percent (135; 100: the
-+ * game's own) and near by half as much, which makes the fade wider; a little each flip, back towards the game's own
-+ * values when the walk fills its time or a flip comes late, never under them. */
++/* ---- forever360 (hw77, made anew in hw79): how far the game draws its objects ------------------------------------
++ * EBOOT 0xB9BC0, every frame: an object of size ratio r (its size against the katamari's) is whole to scale x (C + k1 R)
++ * from the camera and not drawn past scale x (C + k2 R): C the camera's distance to the katamari, R its radius, scale
++ * the larger of r and 0.7; between the two it fades. k1 and k2 come from a table by level and size (0x14E578), often
++ * only half a radius or one apart: a fifth of a second of rolling. So everything of the katamari's size and larger
++ * appears at about 1/7 of the picture's height, all but at once: the pop-in. Small things appear at 1/30.
++ *
++ * Here the far distance is stretched by s_dd_f (1 to F360_DRAW_DIST percent, 250) and the 0.7 lowered by as much, so the
++ * small things keep the game's own distance and what is stretched is what appears large; counted over the object
++ * lists of both test levels, twice as far is then 35% and 75% more objects in view. The fade is at least the last 16%
++ * of the distance, whatever the stretch. The 0.7 is a constant that other code reads as well, so the one instruction
++ * that loads it here takes it from a word of the TOC nothing uses (rehost.c).
++ *
++ * The stretch follows the time left in a frame on the three threads that could be late: the game's own (what it slept
++ * waiting for its vblanks: rehost_main.c points at the count), the walk's and the backend worker's. hw77's first try
++ * watched the walk alone, but the late flips were the game thread's, and one of them shut the stretch for minutes. */
 +typedef struct { u32 at; float k1, k2; } gcm_dd_row;
++enum { DD_WIN = 8 };                       /* flips looked at together */
++#define DD_FLOOR_AT 0x005CAD64u            /* r2 + 0x1C: the 0.7 of 0xBABE0 (rehost.c) */
++#define DD_C        5.0f                   /* C / R, as both levels have it (3.7 to 5.9) */
++#define DD_FADE     0.84f                  /* near, of far, at most */
++#define DD_START    1.5f                   /* a level's first value */
++const volatile u32* g_f360_t1_idle;        /* rehost_main.c: the game thread's time in its sleeps, timebase ticks */
 +static gcm_dd_row s_dd_row[512];
-+static u32 s_dd_rows, s_dd_hold, s_dd_back = 600u, s_dd_late;
-+static int s_dd_on = -1, s_dd_fixed;
-+static float s_dd_f = 1.0f, s_dd_max = 1.35f, s_dd_cap = 1.35f, s_dd_wrote = 1.0f, s_dd_busy, s_dd_lo = 9.0f, s_dd_hi;
-+/* (a late flip with the game's own distances changes nothing here) */
++static u32 s_dd_rows, s_dd_n, s_dd_late, s_dd_other, s_dd_hold, s_dd_back = 60u, s_dd_calm;
++static u32 s_dd_r_late, s_dd_r_other, s_dd_r_down, s_dd_r_why[3];
++static int s_dd_on = -1, s_dd_fixed, s_dd_floor;
++static float s_dd_f = DD_START, s_dd_max = 2.5f, s_dd_wrote, s_dd_soft = 9.0f, s_dd_lo = 9.0f, s_dd_hi, s_dd_room;
++static float s_dd_idle[DD_WIN], s_dd_walk[DD_WIN], s_dd_back_ms[DD_WIN];
++static double s_dd_sum;
++static u32 s_dd_sum_n;
 +static float gcm_dd_rf(u32 a) { const u32 w = vm_read32(a); float f; memcpy(&f, &w, 4); return f; }
 +static void gcm_dd_wf(u32 a, float f) { u32 w; memcpy(&w, &f, 4); vm_write32(a, w); }
++extern unsigned long long rsx_draw_engine_draws(void);
 +static void gcm_draw_dist_init(void)
 +{
 +    const char* e = getenv("F360_DRAW_DIST");
@@ -995,15 +1013,19 @@ index f073f327..9902c3ca 100644
 +    if (e && *e) s_dd_max = (float)atoi(e) / 100.0f;
 +    s_dd_fixed = x && *x == '1';
 +    if (!(s_dd_max > 1.0f)) { fprintf(stderr, "[draw distance] the game's own (F360_DRAW_DIST)\n"); return; }
-+    if (s_dd_max > 2.0f) s_dd_max = 2.0f;
-+    s_dd_cap = s_dd_max;
++    if (s_dd_max > 3.0f) s_dd_max = 3.0f;
 +    /* the table of this EBOOT only: its address in the TOC, and the row used when a level has none */
 +    if (vm_read32(0x005CA0A8u) != 0x00583C80u || vm_read32(0x004B9ADCu) != 99990u || gcm_dd_rf(0x004B9AE0u) != 15.0f ||
 +        gcm_dd_rf(0x004B9AE4u) != 20.0f) { fprintf(stderr, "[draw distance] not the table expected; left alone\n"); return; }
++#if !defined(F360_XSDK)
++    if (!vm_read32(DD_FLOOR_AT)) gcm_dd_wf(DD_FLOOR_AT, 0.7f);   /* the PC build's lift reads it there (docs/NOTES.md, hw79) */
++#endif
++    s_dd_floor = gcm_dd_rf(DD_FLOOR_AT) == 0.7f;
++    if (!s_dd_floor && s_dd_max > 1.35f) s_dd_max = 1.35f;   /* everything is stretched then, the small things too */
 +    for (u32 lv = 0; lv < 40u; lv++) {
 +        u32 a = vm_read32(0x00583C80u + 4u * lv);
 +        if (a < 0x004B9000u || a >= 0x004BB000u) continue;
-+        for (u32 k = 0; k < 40u && s_dd_rows < 512u; k++, a += 12u) {
++        for (u32 k = 0; k < 40u && s_dd_rows < 511u; k++, a += 12u) {
 +            const int size = (int)vm_read32(a);
 +            const float k1 = gcm_dd_rf(a + 4u), k2 = gcm_dd_rf(a + 8u);
 +            if (size < 0) break;
@@ -1013,77 +1035,131 @@ index f073f327..9902c3ca 100644
 +        }
 +    }
 +    s_dd_row[s_dd_rows].at = 0x004B9ADCu; s_dd_row[s_dd_rows].k1 = 15.0f; s_dd_row[s_dd_rows].k2 = 20.0f;
-+    s_dd_rows += s_dd_rows < 511u;
++    s_dd_rows++;
 +    s_dd_on = 1;
-+    fprintf(stderr, "[draw distance] %u rows of the game's table, far up to x%.2f while there is time%s (hw77, "
-+            "F360_DRAW_DIST)\n", s_dd_rows, s_dd_max, s_dd_fixed ? ", fixed" : "");
++    fprintf(stderr, "[draw distance] %u rows of the game's table, far up to x%.2f while there is time%s; the small things %s; the "
++            "game thread's spare time %s (hw79, F360_DRAW_DIST)\n", s_dd_rows, s_dd_max, s_dd_fixed ? ", fixed" : "",
++            s_dd_floor ? "at the game's own distance" : "as well (no constant of its own)", g_f360_t1_idle ? "known" : "not known");
++}
++#if !defined(F360_XSDK)
++/* PC builds: the first story level (9) becomes another one, by number, as it is chosen: 24 and 27 are the two test levels */
++static void gcm_force_level(void)
++{
++    static int lvl = -1;
++    if (lvl < 0) { const char* e = getenv("F360_FORCE_LEVEL"); lvl = e ? atoi(e) & 255 : 0; }
++    const u32 w = lvl ? vm_read32(0x0074033Cu) : 0u;
++    if (lvl && (w >> 24) == 9u) {
++        vm_write32(0x0074033Cu, (w & 0xFFFFFFu) | (u32)lvl << 24);
++        fprintf(stderr, "[level] 9 -> %d (F360_FORCE_LEVEL)\n", lvl);
++    }
++}
++#endif
++/* the second largest of a window's values: one odd flip says nothing */
++static float gcm_dd_second(const float* v)
++{
++    float a = -1e9f, b = -1e9f;
++    for (u32 i = 0; i < DD_WIN; i++) {
++        if (v[i] > a) { b = a; a = v[i]; }
++        else if (v[i] > b) b = v[i];
++    }
++    return b;
++}
++static void gcm_dd_write(void)
++{
++    const float d = s_dd_f - s_dd_wrote;
++    if (d > -0.004f && d < 0.004f) return;
++    s_dd_wrote = s_dd_f;
++    for (u32 i = 0; i < s_dd_rows; i++) {
++        const float k1 = s_dd_row[i].k1, k2 = s_dd_row[i].k2;
++        const float q = (DD_C + k1) / (DD_C + k2), reach = (DD_C + k2) * s_dd_f;
++        gcm_dd_wf(s_dd_row[i].at + 4u, reach * (q < DD_FADE ? q : DD_FADE) - DD_C);
++        gcm_dd_wf(s_dd_row[i].at + 8u, reach - DD_C);
++    }
++    if (s_dd_floor) gcm_dd_wf(DD_FLOOR_AT, 0.7f / s_dd_f);
 +}
 +/* Once a flip, on the walk's thread: vbl the vblanks since the flip before. */
 +static void gcm_draw_dist_flip(u32 vbl)
 +{
++#if !defined(F360_XSDK)
++    gcm_force_level();
++#endif
 +    extern unsigned long long g_eng_fifo_ticks;
-+    extern unsigned long long rsx_draw_engine_draws(void);
-+    static unsigned long long last;
++    extern unsigned int rsx_be_thread_busy(void);
++    static unsigned long long walk0, draws0;
++    static u32 idle0, back0, level = ~0u, looks;
++    static unsigned free_mb = ~0u;
++    extern unsigned (*g_rsx_free_mb_fn)(void);   /* rsx_draw_engine.c */
 +    if (s_dd_on < 0) gcm_draw_dist_init();
 +    if (!s_dd_on) return;
-+    const unsigned long long t = g_eng_fifo_ticks;
-+    const double tpus = g_rsx_tpus > 0.0 ? g_rsx_tpus : 49.875;
-+    if (t >= last) {   /* (the 600-flip report sets it back to 0) */
-+        float ms = (float)((double)(t - last) / tpus / 1000.0);
-+        if (ms > 60.0f) ms = 60.0f;
-+        s_dd_busy += (ms - s_dd_busy) * 0.1f;
-+    }
-+    last = t;
-+    static unsigned long long draws0;
-+    static u32 level = ~0u, since;
-+    const unsigned long long dr = rsx_draw_engine_draws();
-+    const u32 draws = (u32)(dr - draws0), lv = vm_read32(0x0074033Cu) >> 24;
-+    draws0 = dr;
-+    since++;
-+    if (lv != level) { level = lv; s_dd_cap = s_dd_max; s_dd_hold = 0u; s_dd_back = 600u; }
-+    if (s_dd_fixed) s_dd_f = s_dd_max;
-+    else if (draws < 160u) s_dd_f -= 0.02f;   /* menus and loading: a level begins at the game's own distances */
-+    else {
-+        if (vbl == 3u || vbl == 4u) {   /* (longer: a load, not the drawing) */
-+            if (s_dd_f > 1.005f) {   /* late with more drawn than the game asks: half of it is the limit for a while, longer each time */
-+                s_dd_late++;
-+                if (since > 60u) {
-+                    since = 0u;
-+                    s_dd_cap = 1.0f + (s_dd_f - 1.0f) * 0.5f;
-+                    if (s_dd_cap < 1.03f) s_dd_cap = 1.0f;
++    const double per_ms = (g_rsx_tpus > 0.0 ? g_rsx_tpus : 49.875) * 1000.0;
++    const unsigned long long walk = g_eng_fifo_ticks, dr = rsx_draw_engine_draws();
++    const u32 idle = g_f360_t1_idle ? *g_f360_t1_idle : 0u, back = rsx_be_thread_busy(), draws = (u32)(dr - draws0);
++    const u32 lv = vm_read32(0x0074033Cu) >> 24;
++    /* (the 600-flip report sets the walk's count back to 0) */
++    const float walk_ms = walk >= walk0 ? (float)((double)(walk - walk0) / per_ms) : 0.0f;
++    const float back_ms = (float)((double)(u32)(back - back0) / per_ms);
++    const float idle_ms = g_f360_t1_idle ? (float)((double)(u32)(idle - idle0) / per_ms) : 33.0f;
++    walk0 = walk; draws0 = dr; idle0 = idle; back0 = back;
++    if (s_dd_fixed) { s_dd_f = s_dd_max; gcm_dd_write(); return; }
++    if (lv != level) { level = lv; s_dd_soft = 9.0f; s_dd_hold = 0u; s_dd_back = 60u; }
++    if (draws < 160u || vbl > 4u) {   /* menus and loading: towards the value a level begins with */
++        const float to = s_dd_max < DD_START ? s_dd_max : DD_START;
++        s_dd_f += s_dd_f < to - 0.02f ? 0.02f : s_dd_f > to + 0.02f ? -0.02f : to - s_dd_f;
++        s_dd_n = s_dd_late = s_dd_other = 0u;
++    } else {
++        s_dd_idle[s_dd_n] = -idle_ms; s_dd_walk[s_dd_n] = walk_ms; s_dd_back_ms[s_dd_n] = back_ms;
++        if (vbl >= 3u) {   /* late: by one of the three threads, or by something else (the GPU, a file, a sound) */
++            if (idle_ms < 1.5f || walk_ms > 28.0f || back_ms > 28.0f) { s_dd_late++; s_dd_r_late++; }
++            else { s_dd_other++; s_dd_r_other++; }
++        }
++        if (s_dd_hold) s_dd_hold--;
++        if (++s_dd_calm > 1200u) { s_dd_calm = 0u; s_dd_back = 60u; }
++        if (++s_dd_n == DD_WIN) {
++            const float a = -gcm_dd_second(s_dd_idle) - 1.2f, b = 28.0f - gcm_dd_second(s_dd_walk),
++                        c = 28.0f - gcm_dd_second(s_dd_back_ms);
++            const float room = a < b ? (a < c ? a : c) : (b < c ? b : c);
++            const int late = s_dd_late != 0u || s_dd_other >= 2u;
++            if (++looks % 4u == 0u && g_rsx_free_mb_fn) free_mb = g_rsx_free_mb_fn();   /* more in view is more textures */
++            s_dd_room = room;
++            s_dd_sum += s_dd_f; s_dd_sum_n++;
++            if (late && s_dd_f > 1.0f) {   /* fewer at once, and a wait before more: 2 s, longer when it comes again */
++                if (!s_dd_hold) {
++                    s_dd_soft = s_dd_f;
 +                    s_dd_hold = s_dd_back;
-+                    s_dd_back = s_dd_back * 2u > 3600u ? 3600u : s_dd_back * 2u;
++                    s_dd_back = s_dd_back * 2u > 480u ? 480u : s_dd_back * 2u;
 +                }
++                s_dd_calm = 0u;
++                s_dd_f -= 0.12f * (float)(s_dd_late + s_dd_other > 3u ? 3u : s_dd_late + s_dd_other);
++                s_dd_r_down++;
++            } else if (room < 0.0f || free_mb < 5u) {
++                s_dd_f += free_mb < 5u ? -0.1f : 0.1f * (room < -3.0f ? -3.0f : room);
++                s_dd_r_down++;
++            } else if (room > 1.0f && !s_dd_hold && free_mb > 7u) {
++                const float up = 0.03f * (room > 4.0f ? 3.0f : room - 1.0f);
++                s_dd_f += s_dd_f > s_dd_soft - 0.1f ? up * 0.25f : up;   /* slowly past where it was last too much */
 +            }
-+        } else if (s_dd_hold) s_dd_hold--;
-+        else if (s_dd_cap < s_dd_max) s_dd_cap += 0.0003f;
-+        if (s_dd_busy < 14.0f && s_dd_back > 600u) s_dd_back--;   /* an easy stretch: the tries may come sooner again */
-+        if (s_dd_busy < 21.0f && s_dd_f < s_dd_cap) s_dd_f += 0.003f;
-+        if (s_dd_f > s_dd_cap) s_dd_f = s_dd_f - 0.01f > s_dd_cap ? s_dd_f - 0.01f : s_dd_cap;
-+        if (s_dd_busy > 24.5f) s_dd_f -= 0.005f;
++            if (s_dd_f < s_dd_max && room < 1.0f) s_dd_r_why[room == a ? 0 : room == b ? 1 : 2]++;
++            if (s_dd_soft < 9.0f) s_dd_soft += 0.005f;
++            s_dd_n = s_dd_late = s_dd_other = 0u;
++        }
++        if (s_dd_f < 1.0f) s_dd_f = 1.0f;
++        if (s_dd_f > s_dd_max) s_dd_f = s_dd_max;
++        if (s_dd_f < s_dd_lo) s_dd_lo = s_dd_f;
++        if (s_dd_f > s_dd_hi) s_dd_hi = s_dd_f;
 +    }
-+    if (s_dd_f < 1.0f) s_dd_f = 1.0f;
-+    if (s_dd_f > s_dd_max) s_dd_f = s_dd_max;
-+    if (s_dd_f < s_dd_lo) s_dd_lo = s_dd_f;
-+    if (s_dd_f > s_dd_hi) s_dd_hi = s_dd_f;
-+    const float d = s_dd_f - s_dd_wrote;
-+    if (d > -0.004f && d < 0.004f && !(s_dd_f == 1.0f && d != 0.0f)) return;
-+    s_dd_wrote = s_dd_f;
-+    const float near_f = 1.0f + (s_dd_f - 1.0f) * 0.5f;
-+    for (u32 i = 0; i < s_dd_rows; i++) {
-+        gcm_dd_wf(s_dd_row[i].at + 4u, s_dd_row[i].k1 * near_f);
-+        gcm_dd_wf(s_dd_row[i].at + 8u, s_dd_row[i].k2 * s_dd_f);
-+    }
++    gcm_dd_write();
 +}
 +static void gcm_draw_dist_report(void)
 +{
-+    if (s_dd_on <= 0) return;
++    if (s_dd_on <= 0 || (!s_dd_sum_n && !s_dd_fixed)) return;
 +    /* the level by the number 0x14E578 takes (the game's own variable, where 0xB9EC0 reads it) */
-+    fprintf(stderr, "[draw distance] x%.2f now, x%.2f to x%.2f these 10 s, limit x%.2f; the walk %.1f ms a frame; flips late with "
-+            "it stretched %u; level %u (hw77)\n", s_dd_f, s_dd_lo, s_dd_hi, s_dd_cap, s_dd_busy, s_dd_late,
-+            vm_read32(0x0074033Cu) >> 24);
++    fprintf(stderr, "[draw distance] x%.2f now, x%.2f on average, x%.2f to x%.2f; room %.1f ms; held back by the game's thread %u, "
++            "the walk %u, the worker %u of %u looks, lowered %u times; flips late by them %u, by something else %u; level %u (hw79)\n",
++            s_dd_f, s_dd_sum_n ? s_dd_sum / s_dd_sum_n : s_dd_f, s_dd_lo, s_dd_hi, s_dd_room, s_dd_r_why[0], s_dd_r_why[1],
++            s_dd_r_why[2], s_dd_sum_n, s_dd_r_down, s_dd_r_late, s_dd_r_other, vm_read32(0x0074033Cu) >> 24);
 +    s_dd_lo = s_dd_hi = s_dd_f;
-+    s_dd_late = 0;
++    s_dd_sum = 0.0; s_dd_sum_n = 0u;
++    s_dd_r_late = s_dd_r_other = s_dd_r_down = s_dd_r_why[0] = s_dd_r_why[1] = s_dd_r_why[2] = 0u;
 +}
 +static void gcm_frames_note(void)
 +{
@@ -1160,7 +1236,7 @@ index f073f327..9902c3ca 100644
  
  /* The two JUMP encodings of the RSX FIFO: the old 0x20000000 | offset, and the new offset | 1 (the low two bits are 01
   * and the top three are 000, so the offset is the whole word with those bits cleared). Returns 1 and the target for
-@@ -217,7 +528,11 @@ static CellGcmControl s_control;
+@@ -217,7 +604,11 @@ static CellGcmControl s_control;
   * 0xFFFF means "not mapped", as it does in the host tables. */
  /* Default home for the HLE-visible GCM window; a port overrides it before
   * running guest code when its title claims this address range. */
@@ -1172,7 +1248,7 @@ index f073f327..9902c3ca 100644
  
  static u16 s_io_address_table[65536];
  static u16 s_ea_address_table[65536];
-@@ -416,6 +731,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
+@@ -416,6 +807,12 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
   * routes back into cellGcm_fifo_recycle(). Lives in the injected control page,
   * never real guest code. MUST match GCM_FIFO_CALLBACK_SENTINEL_EA there. */
  #define GCM_FIFO_CALLBACK_SENTINEL_EA (VM_HLE_INJECT_BASE + 0x2F00u)
@@ -1185,7 +1261,7 @@ index f073f327..9902c3ca 100644
  
  /* EA the ticker's RSX drain has consumed up to. Exposed so the wrap callback can
   * wait for the RSX to catch up before recycling the ring (else the frame's
-@@ -471,6 +792,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
+@@ -471,6 +868,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
      u32 pages = (size + 0xFFFFFu) >> 20;  /* number of 1MB pages, rounded up */
      u32 ea_page = ea >> 20;
      u32 io_page = io >> 20;
@@ -1193,7 +1269,7 @@ index f073f327..9902c3ca 100644
  
      for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
          s_io_address_table[ea_page + i] = (u16)(io_page + i);
-@@ -485,6 +807,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
+@@ -485,6 +883,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
      u32 pages = size >> 20;
      u32 ea_page = ea >> 20;
      u32 io_page = io >> 20;
@@ -1201,7 +1277,7 @@ index f073f327..9902c3ca 100644
  
      for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
          s_io_address_table[ea_page + i] = 0xFFFF;
-@@ -572,7 +895,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+@@ -572,7 +971,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       * Populate a plausible configuration.
       * In a real implementation these would reflect actual allocated memory.
       */
@@ -1210,7 +1286,7 @@ index f073f327..9902c3ca 100644
      s_config.localSize       = 0x0F900000u;  /* 249 MB: retail PS3 value; 256 MB overflows 28-bit heap size field */
      s_config.ioAddress       = ioAddress;
      s_config.ioSize          = ioSize;
-@@ -693,7 +1016,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
+@@ -693,7 +1092,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
           * ring never recycles and the FIFO wedges once `current` reaches `end`. */
          u32 opd = galloc ? galloc(8, 8) : 0;
          if (opd) {
@@ -1220,7 +1296,7 @@ index f073f327..9902c3ca 100644
              gwrite32(opd + 0x4, 0);                              /* toc (unused) */
              gwrite32(cdata + 0xC, opd);                          /* callback OPD */
          } else {
-@@ -838,13 +1162,52 @@ static volatile LONG s_gcm_pumping = 0;
+@@ -838,13 +1238,52 @@ static volatile LONG s_gcm_pumping = 0;
  #else
  #include <stdatomic.h>
  static atomic_int s_gcm_pending = 0;
@@ -1274,7 +1350,7 @@ index f073f327..9902c3ca 100644
  /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
   * and mark a vblank+flip tick pending for the main thread to deliver. */
  static u32 s_fifo_getoff;   /* tentative: defined below */
-@@ -955,6 +1318,7 @@ void ppu_gcm_pump(void)
+@@ -955,6 +1394,7 @@ void ppu_gcm_pump(void)
       * lines the ticker thread writes. A notification posted just after this
       * read is delivered by the next pump, as one posted while another thread
       * holds the pump is. */
@@ -1282,7 +1358,7 @@ index f073f327..9902c3ca 100644
      if (!s_gcm_pending && !s_user_pending) return;
      if (gcm_handler_thread_on() && (unsigned long)GetCurrentThreadId() != s_gcm_intr_tid) {
          static volatile long started = 0;
-@@ -976,10 +1340,19 @@ void ppu_gcm_pump(void)
+@@ -976,10 +1416,19 @@ void ppu_gcm_pump(void)
                 if ((calls % 20000) == 0)
                     fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
                             calls, nv, nf, s_vblank_count, 10); } }
@@ -1304,7 +1380,7 @@ index f073f327..9902c3ca 100644
      }
      if (p & 2) {
          /* Delivery waits for a guest thread to reach an HLE call or a timer
-@@ -1008,7 +1381,12 @@ void ppu_gcm_pump(void)
+@@ -1008,7 +1457,12 @@ void ppu_gcm_pump(void)
  
  /* Back-compat: the old direct entry points now just mark a tick pending (so any
   * caller other than the ticker still works) -- delivery stays on the main thread. */
@@ -1318,7 +1394,7 @@ index f073f327..9902c3ca 100644
  /* Only deliver a flip completion when a flip is actually outstanding.
   *
   * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
-@@ -1050,6 +1428,39 @@ static u32 gcm_io2ea(u32 io)
+@@ -1050,6 +1504,39 @@ static u32 gcm_io2ea(u32 io)
      return ((u32)ea_page << 20) | (io & 0xFFFFFu);
  }
  
@@ -1358,7 +1434,7 @@ index f073f327..9902c3ca 100644
  /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
  u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
  
-@@ -1238,6 +1649,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
+@@ -1238,6 +1725,7 @@ static void gcm_store(u32 d, const u8* src, u32 n)
      const u32 l0 = d & ~127u, l1 = (d + n - 1) & ~127u;
      int reserved = 0;
      for (u32 a = l0; a <= l1 && !reserved; a += 128) reserved = spu_coh_is_reserved(a);
@@ -1366,7 +1442,7 @@ index f073f327..9902c3ca 100644
      if (!reserved) { memmove(vm_base + d, src, n); return; }
      spu_lockline_lock();
      memmove(vm_base + d, src, n);
-@@ -1617,6 +2029,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1617,6 +2105,8 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                  return;
              }
              vm_write32(base + py * dst_pitch + px * 4, data);
@@ -1375,7 +1451,7 @@ index f073f327..9902c3ca 100644
              return;
          }
          return;
-@@ -1662,6 +2076,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1662,6 +2152,26 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                 subch, method);
  }
  
@@ -1402,7 +1478,7 @@ index f073f327..9902c3ca 100644
  /* Present gate for the ticker: a flip is ready once the drain has consumed
   * everything up to put. The guest blocks in its own WaitFlip right after
   * flipping, so the FIFO holds EXACTLY the completed frame -- no guest-side
-@@ -2179,7 +2613,12 @@ void cellGcm_rsx_process_fifo(void)
+@@ -2179,7 +2689,12 @@ void cellGcm_rsx_process_fifo(void)
      g_gcm_drain_tid = GetCurrentThreadId();
      const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
      AcquireSRWLockExclusive(&s_gcm_fifo_lock);
@@ -1416,7 +1492,7 @@ index f073f327..9902c3ca 100644
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
          const uint64_t t1 = ps3_ft_now();
-@@ -2225,6 +2664,55 @@ static int gcm_word_diag(void)
+@@ -2225,6 +2740,55 @@ static int gcm_word_diag(void)
      return on;
  }
  
@@ -1472,7 +1548,7 @@ index f073f327..9902c3ca 100644
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
-@@ -2310,9 +2798,70 @@ static int gcm_report_hold(void)
+@@ -2310,9 +2874,70 @@ static int gcm_report_hold(void)
      return 0;
  }
  
@@ -1543,7 +1619,7 @@ index f073f327..9902c3ca 100644
  static void gcm_rsx_process_fifo_unlocked(void)
  {
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
-@@ -2359,6 +2908,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2359,6 +2984,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * own command ring, so everything after the jump (including the reference
       * writes its waits spin on) silently never executed. */
      u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
@@ -1551,7 +1627,7 @@ index f073f327..9902c3ca 100644
      /* The words behind `put` were stored by another thread (the title, or the
       * recycle below) before it stored `put`. On x86 the hardware keeps loads
       * in order; on arm64 it does not, so without an acquire here the ring
-@@ -2389,6 +2939,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2389,6 +3015,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -1559,7 +1635,7 @@ index f073f327..9902c3ca 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2450,7 +3001,74 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2450,7 +3077,74 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -1634,7 +1710,7 @@ index f073f327..9902c3ca 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -2477,7 +3095,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2477,7 +3171,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -1651,7 +1727,7 @@ index f073f327..9902c3ca 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -2524,16 +3150,36 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2524,16 +3226,36 @@ static void gcm_rsx_process_fifo_unlocked(void)
           * skip is a faster decode, not a bigger tick, and VF5 depends on the
           * walker yielding at the cap (it lost 7 milestones when a whole run
           * cost one word). */
@@ -1690,7 +1766,7 @@ index f073f327..9902c3ca 100644
          /* The walker is reading something other than the park it waited on:
           * it has left it, by the patched word (a JUMP elsewhere, or commands
           * written over the park) or by a resync. Forget the park here. Kept,
-@@ -2555,6 +3201,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2555,6 +3277,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * on would mix the next frame's head into the batch (wave: every
               * frame split across 4 presents, layout flashing/zooming). */
              extern s32 cellGcmSetFlipCommand(u32 bufferId);
@@ -1702,7 +1778,7 @@ index f073f327..9902c3ca 100644
              s_fifo_getoff += 4;
              gcm_fifo_flip_resets_state(&s_state);
              /* Count the flip WORDS the title actually writes into the FIFO,
-@@ -2597,11 +3248,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2597,11 +3324,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * then crawled ~1 KB a tick while the title wrote over the
               * commands ahead of it. */
              if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
@@ -1716,7 +1792,7 @@ index f073f327..9902c3ca 100644
              { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
                if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                 s_fifo_getoff, jump_tgt, put); }
-@@ -2655,6 +3307,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2655,6 +3383,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
@@ -1724,7 +1800,7 @@ index f073f327..9902c3ca 100644
                s_fifo_getoff = tgt;
                /* get is the RSX's fetch pointer: a title polling it sees the
                 * GPU leave a segment as soon as the JUMP out of it is taken.
-@@ -2667,19 +3320,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2667,19 +3396,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
                if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
@@ -1751,7 +1827,7 @@ index f073f327..9902c3ca 100644
              /* TCONST_FIFO=1: how the title actually streams vertex constants.
               * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
               * arrives NON-INCREMENTING then every dword carries the same method
-@@ -2716,6 +3376,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2716,6 +3452,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  break;
              }
              if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
@@ -1759,7 +1835,7 @@ index f073f327..9902c3ca 100644
                  int sem_blocked = 0;
                  for (u32 i = 0; i < count; i++) {
                      u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-@@ -2746,6 +3407,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2746,6 +3483,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
                          atomic_thread_fence(memory_order_release);
                          vm_write32(la, v);
@@ -1767,7 +1843,7 @@ index f073f327..9902c3ca 100644
                          { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                              fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                      }
-@@ -2791,6 +3453,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2791,6 +3529,108 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * which can match, are skipped. Most of a frame's words come this
               * way (God of War HD: about five million vertex-program microcode and
               * constant words a second). */
@@ -1876,7 +1952,7 @@ index f073f327..9902c3ca 100644
              if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
                  ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                  const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
-@@ -2806,6 +3570,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2806,6 +3646,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      continue;
                  }
              }
@@ -1884,7 +1960,7 @@ index f073f327..9902c3ca 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -2924,7 +3689,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2924,7 +3765,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                   * It wants the raw method with its subchannel bits for the
                   * same reason the live engine does, and masks them itself. */
@@ -1894,7 +1970,7 @@ index f073f327..9902c3ca 100644
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
  
-@@ -2966,6 +3732,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2966,6 +3808,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
      }
@@ -1909,7 +1985,7 @@ index f073f327..9902c3ca 100644
  
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
-@@ -3514,7 +4288,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -3514,7 +4364,13 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * fence release in its tail, and the title then waited for it forever. */
      const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
      const u32 cb_opd = vm_read32(ctx + 0xC);

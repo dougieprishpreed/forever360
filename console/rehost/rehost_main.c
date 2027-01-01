@@ -215,6 +215,7 @@ static void* frame_clock(void* arg)
       g_rsx_be_thread_start_hook = place_backend_thread; }
 #if defined(F360_XSDK)
     { extern void (*g_rsx_be_idle_hook)(void); g_rsx_be_idle_hook = be_idle_poll; }   /* hw62 */
+    { extern const volatile uint32_t* g_f360_t1_idle; g_f360_t1_idle = &g_rh_prof[1].sc_ticks; }   /* hw79: cellGcmSys.c's draw distance */
 #endif
 #if defined(F360_XSDK)
     { extern void* (*g_rsx_be_alloc)(size_t);   /* forever360 (hw36): the backend queue in 64 KB pages */

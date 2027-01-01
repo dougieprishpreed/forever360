@@ -331,6 +331,16 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
             }
         }
     }
+    /* hw79: the draw distance's smallest scale, 0.7 (0xBABE0: lfs f11,-0x41D8(r2)), from a word of its own, so
+     * cellGcmSys.c can lower it while it stretches the distance: two other functions read the shared constant. r2 + 0x1C
+     * holds 0 and no instruction of either TOC's code names it. */
+    {   const uint32_t at = 0x000BABE0u, own = 0x005CAD64u;
+        if (at >= img->code_va && at + 4u <= img->code_va + img->code_size && be32(img->pool + (at - img->code_va)) == 0xC162BE28u &&
+            g32(own) == 0u && g32(0x005CAD48u - 0x41D8u) == 0x3F333333u) {
+            s32(own, 0x3F333333u);
+            put32(img->pool + (at - img->code_va), 0xC162001Cu);   /* lfs f11,0x1C(r2) */
+        } else fprintf(stderr, "[rehost] 0x%08X is not the draw distance's smallest scale; left alone\n", (unsigned)at);
+    }
 #if defined(F360_XSDK)
     /* hw70: the game's own box test, 0x36A668 (a box through a matrix, corner by corner) and 0x36A4A0 (that box against
      * the six planes), called on its frame thread for every object it may draw: vector kernels in their place

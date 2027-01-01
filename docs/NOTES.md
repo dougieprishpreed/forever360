@@ -2,6 +2,38 @@
 
 Newest first.
 
+## 2027-01-01: hw79 staged (pop-in: what appears large appears from up to 2.5 times as far, and fades in)
+
+**The user on hw77** (hw78 not run yet): pop-in "was still quite noticeable"; to be removed as much as possible without costing performance.
+
+**Why hw77's stretch did little** (its console log): it was at x1.00 in most 10 s windows of both levels. One late flip halved its limit and held it
+for 20-120 s. It watched the walk, 5-14 ms there, but the late flips were the game thread's: 27-28.5 ms of game code in the outdoor level at 160-190
+s. The time that thread sleeps for its vblanks is the measure: 14-16 ms a frame at 70-140 s, 4-9 at 240-360, 1-2.5 at 160-220; indoors 1.4-6.
+
+**What pops** (0xB9BC0, read whole): an object of size ratio r to the katamari is whole to scale x (C + k1 R), gone at scale x (C + k2 R), scale = the
+larger of r and 0.7. So everything from 0.7 up appears at one size on the picture, about 70-120 pixels, in a fade of half a radius or one: 0.1-0.2
+s of rolling. Small things appear at about 25 pixels, which hardly shows; hw77 stretched those as well, and they are most of the objects.
+
+**Now** (cellGcmSys.c, gcm_draw_dist_*):
+- The far distance is stretched x1 to x2.5 and the 0.7 lowered by as much: the small things stay at the game's own distance, and what appeared large
+  appears at down to 2/5 of that size. Object lists of both levels on the PC: x2 is 35% (27) and 75% (24) more objects in view, 1.3-1.4 draws each.
+- The fade is at least the last 16% of the distance, also at x1: 4 radii instead of 1, 8 at x2.
+- The stretch follows the time left: each 8 flips, the second worst of the game thread's sleep less 1.2 ms, and of 28 ms less the walk and less the
+  worker. Over 1 ms left: up by at most 0.09. None left: down by up to 0.3. A late flip: down at once, then 2 s before more (up to 16 when it
+  repeats), and slowly past the value that was too much. Less than 8 MB free: no more; less than 5: down.
+- A level begins at x1.5, so things don't grow into view at its start.
+- 0.7 is a constant two other functions read as well: the instruction at 0xBABE0 takes it from r2 + 0x1C (0x5CAD64), which nothing used (every
+  instruction of both TOCs' code looked through). rehost.c patches it. The PC's lift is patched by hand: work/lift/ppu_recomp_000.cpp,
+  func_000B9BC0, `vm_read32(ctx->gpr[2] + -0x41D8)` before the division becomes `+ 0x1C`; to be done again after a new lift.
+
+**Settings:** F360_DRAW_DIST (percent, 250; 100: the game's own), F360_DRAW_DIST_FIXED=1 (that much always).
+**Log:** "[draw distance] x now, on average, lowest to highest; room; held back by ...; flips late by them, by something else (hw79)".
+
+**PC:** compiled; hidden runs of levels 24 and 27 (F360_FORCE_LEVEL=24 or 27, new, PC builds: the first story level becomes that one):
+the stretch reached x2.5, no error, no draw lost; the game's draw lists hold 6,144 objects each and had 407 at most.
+Not seen on the console yet. Staged XEX SHA-256
+be11ccbbd011c3a084fdcb69087f32df46615ef3b1cc76e18696907861ee8008.
+
 ## 2027-01-01: hw78 staged (the blue flower grows and shrinks without a stall, the interface's letters checked whole)
 
 **The user's run of hw77:** "All of the fixes are confirmed." Left: a tiny hitch as the blue flower is about to disappear, which they would like
