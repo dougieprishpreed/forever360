@@ -2,6 +2,55 @@
 
 Newest first.
 
+## 2027-01-01: hw77 staged (vertex values linked, the twice-a-second stall, green flashes, result screens, walls, draw distance)
+
+**The user's two runs of hw76:** "I can declare the game fully playable". Performance very good but for the late game when large. Still wrong:
+previews (flickering on the pause screen) and balloons miss pieces, the outdoor beacon is black, single letters of the level list blink out,
+green flashes from about the beacon on (both boots), small black rectangles in the opening video and the blue spiral (second boot only), walls in
+front of the katamari vanish whole, the new katamari is missing on the King's result screen and when it is shot to Stardust, the rainbow is slow
+on the outdoor level only. Some levels' objects appear close in front; the book's opening effect may be wrong (no capture).
+
+**hw76's numbers** (work/hw77/console; f360.prev.log is the first boot): 27.6 ms + 9.8 us x draws, so 35.4 ms (28.2 fps) at 800 draws and 39.4 at
+1,200; second boot 29.1 + 6.2, so 34.0 (29.4) and 36.5. Outdoor play: 86-94% of flips at 2 vblanks, 0-1% at 3, 6-12% at 4 or more; its end 15 fps at
+1,510 draws. Indoor: 30-31 fps, 21.8-28 late. Walk 20-27 ms (peaks 42-56), the game 19-26, backend worker 13-18, sound 15-18.
+
+**Missing pieces, the black beacon, letters, black rectangles: one cause.** GLSL programs are paired by location. Every vertex program sent 13
+values to the pixel program, which had registers reserved only up to its own last location (4-12). The console wrote the rest over the first
+registers of pixels still being worked on: their colour became 0, 0, 0, 1 and their texture coordinates 0. Nothing like it can show on a PC.
+
+- xsdk patch 0013: `pack_locations`, a location is a linkable semantic and takes the lowest free register.
+- vulkan4xenon patch 0005: each pair goes through `xsdk_shader_link`; tools/build_shaders.py has `--pack-locations`. The bundle is made again.
+- Values sent: 13 before; now 3 for previews, beacon and text, 4 for the world, 1 for the passes after it. That is less GPU work as well.
+- Checked over all 65,036 pairs of the bundle: nothing sent outside a program's registers, nothing it needs left out; the same instruction counts.
+- hw76's theory (the compiler's wait for textures, patch 0011) was wrong: the pieces were still missing. The patch stays, it does no harm.
+
+**The stall, twice a second** (the flips at 4 vblanks or more, and the slow rainbow). The draw records (hw70) were thrown away together when one of a
+draw's texture offsets, its scissor or its viewport changed. Those are now sent late, outside the record's identity. F360_OREC_LATE=0: as before.
+A PC run that compares every draw (F360_OREC=2): 744,254 draws, no difference but 3 textures, not explained (likely remade between the two looks).
+
+**Green flashes.** When the game is late the last picture is shown again, and by then the next frame was being drawn in the same memory. It is held
+back while the next frame is in it, for 3 s at most; "last picture shown again N times, held back M" in the log.
+
+**Result screens.** The game draws the new katamari into a picture in main memory (640x360) and reads it as a texture; ours stayed on the GPU. Such
+pictures are stored for the game before the label, reference or flip that says they are done. F360_MAIN_TARGETS=0: as before.
+
+**Walls.** The game clears the stencil, draws a disc of ones around the katamari and then the wall where there is no one. It never sets the stencil
+write mask, which is 0xFF after a reset; ours began at 0, so the disc was never written. Both faces' reset values are set now.
+
+**Draw distance.** The game shows an object whole up to (camera to katamari) + R x k1, and not at all past + R x k2 (R: the katamari's radius; both
+times the object's size against the katamari's), EBOOT 0xB9BC0. k1 and k2 come from a table by level and size (0x583C80, read by 0x14E578); in many rows
+they are half a radius apart, so things appear all at once. While the walk's thread has time left the table's rows are stretched, far up to 1.35
+times and near by half as much (a wider fade): a little each flip, back towards the game's own values above 24.5 ms a frame or after a late flip,
+never under them. F360_DRAW_DIST=100: the game's own; "[draw distance]" in the log.
+By hw76's log the walk takes 14-19 ms at 550-750 draws and 23-26 at 1,000-1,200, so the stretch belongs to the lighter parts of a level. A late flip
+halves what may be stretched for 20 s, then 40, up to 2 minutes; menus and loading (under 160 draws) go back to 1. Levels that draw everything already
+(the Cosmos, 100 radii; the storybook map, 40-55) are left alone. Checked on the PC: 217 rows found, the level's number read, the control rising in
+play and not in menus. Not checked: what it adds in a level that uses it, as the PC route only plays a Cosmos level.
+
+**To look at on the console:** previews and balloons, the beacon, the level list's letters, black rectangles in the opening video, a wall in front of
+the katamari, green flashes, the result screen and Stardust, the rainbow's speed, objects appearing in the outdoor level, and a capture of the
+book's opening effect if it still looks wrong.
+
 ## 2027-01-01: hw76 staged (hidden pixels skipped, the last copy left out, letters, the compiler's wait for textures)
 
 **The user's run of hw75:** both test levels. Sound perfect, stars and spiral right, no magenta. "Performance is great now on these test

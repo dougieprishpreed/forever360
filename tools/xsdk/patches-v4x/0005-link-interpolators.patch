@@ -1,0 +1,75 @@
+forever360 (hw77): each pipeline's vertex shader is linked to its pixel shader (xsdk_shader_link), and shaders are compiled
+with their locations packed (xsdk patch 0013); tools/build_shaders.py --pack-locations builds the app's bundle so.
+
+diff --git a/src/pipeline.c b/src/pipeline.c
+index ebc1345..999fed1 100644
+--- a/src/pipeline.c
++++ b/src/pipeline.c
+@@ -162,6 +162,13 @@ static VkResult load_shaders(Pipeline *pipeline)
+ 	}
+ 	if (pipeline->vertex.type != XSDK_SHADER_VERTEX || pipeline->pixel.type != XSDK_SHADER_PIXEL)
+ 		return v4x_host_unsupported("a shader module in a stage other than the one it was compiled for");
++	// The vertex shader, this pipeline's own copy, exports what the pixel shader reads and no more, where both were
++	// compiled with their locations packed (xsdk:include/xsdk/xsc.h, pack_locations); others meet by location.
++	status = xsdk_shader_link(&pipeline->vertex, &pipeline->pixel);
++	if (!NT_SUCCESS(status)) {
++		xsdk_log_write("vulkan4xenon: xsdk_shader_link failed: 0x%08X", (unsigned)status);
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
+ 	return VK_SUCCESS;
+ }
+ 
+diff --git a/src/shader.c b/src/shader.c
+index 3fd30c8..248336e 100644
+--- a/src/shader.c
++++ b/src/shader.c
+@@ -368,6 +368,8 @@ static V4xShader *compile(VkDevice device, const uint32_t *code, uint32_t size_b
+ 	xsdk_xsc_default_options(&options);
+ 	options.optimize = true;
+ 	options.instanced = instanced;
++	// As tools/build_shaders.py --pack-locations builds the app's bundle; load_shaders links each pair.
++	options.pack_locations = true;
+ 	XsdkXscShader compiled;
+ 	const uint64_t start = now_us();
+ 	const XsdkXscStatus status = xsdk_xsc_compile(code, size_bytes / sizeof(uint32_t), &options, &compiled);
+diff --git a/tools/build_shaders.py b/tools/build_shaders.py
+index 8f7b662..40522c4 100644
+--- a/tools/build_shaders.py
++++ b/tools/build_shaders.py
+@@ -76,7 +76,7 @@ def stage_suffix(source):
+     return Path(source.stem).suffix if source.suffix in SPIRV_SUFFIXES else source.suffix
+ 
+ 
+-def lower(xost, spirv_bytes, source, optimize=False, instanced=False):
++def lower(xost, spirv_bytes, source, optimize=False, instanced=False, pack=False):
+     """The container, xost's pooled literals, where its blocks, samplers and instance group landed, and the clip
+     planes it reads; instanced lowers a vertex shader for instanced draws."""
+     sys.path.insert(0, str(xost))
+@@ -87,7 +87,8 @@ def lower(xost, spirv_bytes, source, optimize=False, instanced=False):
+     # refuses a shader past its kind's share, which would hang the GPU.
+     try:
+         container, manifest, resources = native.compile_spirv(spirv_bytes, XSDK_REGISTERS.pixel,
+-                                                              XSDK_REGISTERS.vertex, optimize, instanced=instanced)
++                                                              XSDK_REGISTERS.vertex, optimize, instanced=instanced,
++                                                              pack_locations=pack)
+     except native.CompileError as error:
+         sys.exit(f"{source}: xost didn't compile it: {error}")
+     # Each resource as include/vulkan4xenon.h's V4xShaderResource, a start and step of 0 but for a block loop.
+@@ -190,6 +191,8 @@ def main():
+     parser.add_argument("--bundle", default=DEFAULT_BUNDLE, help=f"the bundle's name, by default {DEFAULT_BUNDLE}")
+     parser.add_argument("--prefix", default="", help="put before each shader's C names")
+     parser.add_argument("--optimize", action="store_true", help="have xost rewrite each program's instructions first")
++    parser.add_argument("--pack-locations", action="store_true",
++                        help="number each shader's interpolators from 0, so a pixel shader is sent only those it reads")
+     parser.add_argument("sources", type=Path, nargs="+")
+     args = parser.parse_args()
+     glslang = args.glslang or args.xost / "tools" / "glslang" / "bin" / "glslang.exe"
+@@ -206,7 +209,7 @@ def main():
+                 spirv_bytes = compile_spirv(glslang, source, directory)
+             for instanced in (False, True):
+                 container, literals, resources, clip_planes = lower(args.xost.resolve(), spirv_bytes, source,
+-                                                                    args.optimize, instanced)
++                                                                    args.optimize, instanced, args.pack_locations)
+                 shaders.append({"name": c_name(source, args.prefix) + ("_instanced" if instanced else ""),
+                                 "spirv": spirv_bytes, "hash": fnv1a_64(spirv_bytes), "container": container,
+                                 "literals": literals, "resources": resources, "clip_planes": clip_planes,

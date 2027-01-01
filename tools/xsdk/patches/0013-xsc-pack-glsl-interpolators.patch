@@ -1,0 +1,144 @@
+forever360 (hw77): a GLSL pair's interpolators packed and linked by what the pixel shader reads, as HLSL's pairs are
+(XsdkXscOptions.pack_locations). By location, a pixel shader was sent every value its vertex shader exports, 13 here, and had
+registers only to its highest location, 4 to 12 of them: the rest were written over another pixel vector's registers, which
+showed as holes in pictures whose program read the vertex colour late (object previews, balloons, single letters).
+
+diff --git a/include/xsdk/xsc.h b/include/xsdk/xsc.h
+index 5b64b41..a039e22 100644
+--- a/include/xsdk/xsc.h
++++ b/include/xsdk/xsc.h
+@@ -49,6 +49,11 @@ typedef struct {
+ 	bool group_fetches;
+ 	// Lowers a vertex shader for instanced draws, as one reading gl_InstanceIndex always is (XSDK_XSC_INSTANCE).
+ 	bool instanced;
++	// Numbers a GLSL shader's interpolators by order from 0, as HLSL's are, so a pixel shader declares only those it
++	// reads; the pair is then linked by xsdk_shader_link, each location as TEXCOORD's index, both stages or neither.
++	// Left off, a pixel shader takes a register for every location to its highest, and is sent every one the vertex
++	// shader exports: one sent more than the registers it has gets another pixel vector's written over.
++	bool pack_locations;
+ } XsdkXscOptions;
+ 
+ // What a shader needs the runtime to set besides its blocks and samplers.
+diff --git a/src/xsc_compile.c b/src/xsc_compile.c
+index 9350f51..66cc3aa 100644
+--- a/src/xsc_compile.c
++++ b/src/xsc_compile.c
+@@ -32,7 +32,8 @@ void xsdk_xsc_default_options(XsdkXscOptions *options)
+ 		.vertex_registers = XSDK_VERTEX_REGISTERS,
+ 		.optimize = false,
+ 		.group_fetches = true,
+-		.instanced = false };
++		.instanced = false,
++		.pack_locations = false };
+ }
+ 
+ static bool has_opcode(const XscModule *m, uint32_t opcode)
+@@ -198,7 +199,7 @@ static XsdkXscStatus compile_once(
+ 	const uint32_t *spirv, size_t spirv_words, const XsdkXscOptions *options, XsdkXscShader *shader)
+ {
+ 	memset(shader, 0, sizeof *shader);
+-	Xsc x = { .status = XSDK_XSC_OK };
++	Xsc x = { .status = XSDK_XSC_OK, .pack_locations = options->pack_locations };
+ 	XscModule m;
+ 	XscInterface si;
+ 	XscLowered lowered = { .instance = XSC_NONE };
+diff --git a/src/xsc_private.h b/src/xsc_private.h
+index e1b2d25..10de988 100644
+--- a/src/xsc_private.h
++++ b/src/xsc_private.h
+@@ -17,6 +17,8 @@ typedef struct {
+ 	XscChunk *chunks;
+ 	XsdkXscStatus status;
+ 	char message[XSDK_XSC_MESSAGE_BYTES];
++	// XsdkXscOptions.pack_locations.
++	bool pack_locations;
+ } Xsc;
+ 
+ // Zeroed memory that lives till xsdk_xsc_release; NULL, with the error set, if there's none.
+diff --git a/src/xsc_resolve.c b/src/xsc_resolve.c
+index 97387e7..2c6f2e6 100644
+--- a/src/xsc_resolve.c
++++ b/src/xsc_resolve.c
+@@ -299,6 +299,16 @@ static bool interpolator_semantic(Xsc *x, const XscVar *v, const Semantic *s, ui
+ 	return true;
+ }
+ 
++// A GLSL location as a semantic, TEXCOORD at its index, where the options pack locations
++// (include/xsdk/xsc.h, pack_locations).
++static bool location_semantic(Xsc *x, const XscVar *v, uint32_t location, uint32_t *semantic)
++{
++	static const Semantic texcoord = { .name = "TEXCOORD" };
++	Semantic s = texcoord;
++	s.index = location;
++	return interpolator_semantic(x, v, &s, semantic);
++}
++
+ // A stage's interpolators with semantics, sorted by them, take interpolators from 0 in that order, so it declares only
+ // those it reads or writes; xsdk links the two stages by semantic when a title pairs them (src/shader.c,
+ // xsdk_shader_link). One with a semantic beside one without, or two of one semantic, is refused.
+@@ -518,9 +528,12 @@ static bool resolve_input(
+ 	}
+ 	// A semantic sorts by itself until pack_semantics numbers them.
+ 	uint32_t semantic = usage_for_vector(m, types, v->pointee);
++	const bool packed = !hlsl && x->pack_locations;
+ 	if (hlsl && !interpolator_semantic(x, v, &s, &semantic))
+ 		return false;
+-	const uint32_t r = hlsl ? semantic : location_or_zero(v);
++	if (packed && !location_semantic(x, v, location_or_zero(v), &semantic))
++		return false;
++	const uint32_t r = hlsl || packed ? semantic : location_or_zero(v);
+ 	if (!add_varying(x, m, types, &si->interp_in, &si->interp_in_count, &capacity->interp_in, v, r, semantic))
+ 		return false;
+ 	return set_role(x, si, v->vid, (XscRole){ XSC_ROLE_INTERP_IN, r, 0, 0 });
+@@ -574,9 +587,12 @@ static bool resolve_output(
+ 	uint32_t loc = location_or_zero(v);
+ 	if (!si->pixel) {
+ 		uint32_t semantic = usage_for_vector(m, types, v->pointee);
++		const bool packed = !hlsl && x->pack_locations;
+ 		if (hlsl && !interpolator_semantic(x, v, &s, &semantic))
+ 			return false;
+-		loc = hlsl ? semantic : loc;
++		if (packed && !location_semantic(x, v, loc, &semantic))
++			return false;
++		loc = hlsl || packed ? semantic : loc;
+ 		if (!add_varying(x, m, types, &si->interp_out, &si->interp_out_count, &capacity->interp_out, v, loc, semantic))
+ 			return false;
+ 		return set_role(x, si, v->vid, (XscRole){ XSC_ROLE_INTERP_OUT, loc, 0, 0 });
+diff --git a/xenos-toolchain/xsc/native.py b/xenos-toolchain/xsc/native.py
+index 5753a7f..f2aad7e 100644
+--- a/xenos-toolchain/xsc/native.py
++++ b/xenos-toolchain/xsc/native.py
+@@ -26,7 +26,8 @@ EXPORT_COUNT_SHIFT, EXPORT_COUNT_MASK = 20, 0xF << 20
+ 
+ class Options(ctypes.Structure):
+     _fields_ = [("pixel_registers", ctypes.c_uint32), ("vertex_registers", ctypes.c_uint32),
+-                ("optimize", ctypes.c_bool), ("group_fetches", ctypes.c_bool), ("instanced", ctypes.c_bool)]
++                ("optimize", ctypes.c_bool), ("group_fetches", ctypes.c_bool), ("instanced", ctypes.c_bool),
++                ("pack_locations", ctypes.c_bool)]
+ 
+ 
+ class Need(ctypes.Structure):
+@@ -218,7 +219,8 @@ def loop_passes(start: int, step: int, n: int) -> int:
+ 
+ 
+ def compile_spirv(spirv: bytes, pixel_registers: int, vertex_registers: int, optimize: bool = False,
+-                  group_fetches: bool = True, instanced: bool = False):
++                  group_fetches: bool = True, instanced: bool = False,
++                  pack_locations: bool = False):
+     """(container, manifest, resources) as lower.py's lower_ex gives the first two and build_shaders.py the last:
+     the manifest [(register, (f0, f1, f2, f3))], with ("array", reg, regs, name) and ("loop", id, name) for a
+     hardware loop a bare uniform counts, ("block_loop", id, kind, set, binding, offset_bytes, start, step) for one an
+@@ -227,10 +229,11 @@ def compile_spirv(spirv: bytes, pixel_registers: int, vertex_registers: int, opt
+     registers)], blocks, samplers, comparisons, then an instanced vertex shader's group, the float constant the runtime
+     writes before each piece of a draw (xsdk:include/xsdk/xsc.h, XSDK_XSC_INSTANCE), then the vertex base of one
+     reading gl_VertexIndex, the float constant the runtime writes before each draw (XSDK_XSC_VERTEX_BASE). instanced
+-    lowers a vertex shader for instanced draws, as one reading gl_InstanceIndex always is."""
++    lowers a vertex shader for instanced draws, as one reading gl_InstanceIndex always is; pack_locations numbers a
++    GLSL shader's interpolators from 0 for xsdk_shader_link (include/xsdk/xsc.h)."""
+     library = _load()
+     words = (ctypes.c_uint32 * (len(spirv) // 4)).from_buffer_copy(spirv[:len(spirv) // 4 * 4])
+-    options = Options(pixel_registers, vertex_registers, optimize, group_fetches, instanced)
++    options = Options(pixel_registers, vertex_registers, optimize, group_fetches, instanced, pack_locations)
+     shader = Shader()
+     status = library.xsdk_xsc_compile(words, len(words), ctypes.byref(options), ctypes.byref(shader))
+     if status != OK:
